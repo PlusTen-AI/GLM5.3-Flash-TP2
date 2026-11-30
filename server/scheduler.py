@@ -7,7 +7,7 @@ MTP's carried hidden row — what the caches hold that is not one row per positi
 reasoning back, an agent rewrote an earlier message) needs a checkpoint (P146 prefix_ckpt, engine ckpt_*): a copy of
 that state at one point of the slot's history, taken at every prompt's end and after a prefill chunk at least
 server.checkpoint_every tokens past the slot's last one, at most server.checkpoints a slot (when full, the one adding
-the fewest tokens over the one below it goes; its size is the engine's ckpt_need, KV pool chunks, taken only when the
+the fewest tokens over the one below it goes — a tie: the lower one; never the newest; its size is the engine's ckpt_need, KV pool chunks, taken only when the
 pool has them beyond the running requests' reservations). Such a prompt restores the slot's longest checkpoint at or
 below the common prefix (the slot's entries above it go) and reads the rest — or, when only a busy slot has one, an
 empty slot takes it (that slot's rows below it copied); else the slot idle longest starts over. The same bits as
@@ -268,6 +268,7 @@ class Req:
         self.reuse = "reset"
         self.error = None  # why the server refused it (sent to the client)
         self.cp, self.cp_nodraft = None, False  # P168: copy state (copy_draft.State); a copy went on: no drafter drafts
+        self.cpn = [0, 0, 0, 0]  # P168 copy rounds of this request: rounds, accepted whole, rows verified, tokens emitted
         self.cend = None  # server.decode_chunk: the end of the prompt chunk being read in pieces
 
     @property
@@ -538,13 +539,20 @@ class Scheduler:
         # reply's reasoning unless thinking is preserved — and the chunks come back first when the pool is short)
         if not self.ck_n or q < 1 or any(p == q for p, _ in s.ck.values()):
             return
+        need, old = self.peek.ckpt_need(q), 0
         if len(s.ck) >= self.ck_n:
+            # the one adding the fewest positions over the one below goes; a tie: the lower one, and never the newest
+            # (a resent or edited prompt returns to the newest checkpoint below its end — the end's own can't serve
+            # it, its last row runs again). The new one is saved over it (the engine keeps its chunks mapped).
             ps = sorted((p, k) for k, (p, _) in s.ck.items())
-            self._ck_drop(s, min((p - (ps[j - 1][0] if j else 0), k) for j, (p, k) in enumerate(ps))[1])
-        need = self.peek.ckpt_need(q)
-        if self.kv is not None and not self.kv.ckpt_room(self, need):
+            k = min((p - (ps[j - 1][0] if j else 0), p, k) for j, (p, k) in enumerate(ps[:-1] or ps))[2]
+            old = s.ck.pop(k)[1]
+        else:
+            k = next(k for k in range(self.ck_n) if k not in s.ck)
+        if self.kv is not None and not self.kv.ckpt_room(self, max(0, need - old)):
+            if old:
+                self.eng.ckpt_drop(s.i, k)
             return
-        k = next(k for k in range(self.ck_n) if k not in s.ck)
         if self.eng.ckpt_save(s.i, k):
             s.ck[k] = (q, need)
 
@@ -596,7 +604,7 @@ class Scheduler:
             self.eng.step(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False)
             t = self._begin(r)
         else:
-            t = self.eng.run(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
+            t = self.eng.run(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]), n > 16)[0]
         s.hist += P[c0:c1]
         r.pf = c1
         if self.copy:
@@ -608,6 +616,7 @@ class Scheduler:
         self._deliver(r, t)
         if self.block:
             self._forced(r, t)
+        self._flush()  # the first token goes out before the checkpoint's copies
         self._ck_take(s)  # P146: the prompt's end (after its first token: the caches change only with the next step)
 
     # ---- decode -------------------------------------------------------------------------------------------------
@@ -823,6 +832,7 @@ class Scheduler:
         r.slot.hist.append(r.last)
         r.slot.hist += toks[:-1]
         cp.after(r, src, k, toks, go)
+        r.cpn[0] += 1; r.cpn[1] += len(toks) == k + 1; r.cpn[2] += k + 1; r.cpn[3] += len(toks)
         self._take(r, toks)
         self._forced(r, toks[-1])
         return True
@@ -939,13 +949,18 @@ class Scheduler:
         via = f" {r.reuse}" if r.cached else ""
         line = (f"#{r.id}{' ' + r.label if r.label else ''} · prompt {len(r.prompt):,} (reused {r.cached:,}{via}) · "
                 f"first token {ttft:.2f} s · output {r.n_out:,} · {tps:.1f} tok/s · {why}"
-                + (f" · thinking closed ({r.forced})" if r.forced else ""))
+                + (f" · placed after {r.t_place - r.t0:.2f} s" if r.t_place and r.t_place - r.t0 >= 0.05 else "")
+                + (f" · thinking closed ({r.forced})" if r.forced else "")
+                + (f" · copy {r.cpn[0]} rounds ({r.cpn[1]} whole, {r.cpn[3]:,} tokens of {r.cpn[2]:,} rows)" if r.cpn[0] else ""))
         (qlog.ok if why in ("stop", "length") else qlog.warn)("req", line)
         if r.marks and r.t_place:  # server.prefill_marks: time to first token of a cold prompt of each length
             want = [L for L in (8192, 32768, 131072, 262144, 524288) if r.cached < L < r.marks[-1][0]] + [r.marks[-1][0]]
             pts = [next(m for m in r.marks if m[0] >= L) for L in want]
+            ts = [r.t_place] + [t for _, t in r.marks]
+            ms = sorted(1e3 * (b - a) for a, b in zip(ts, ts[1:]))
             qlog.info("prefill", f"#{r.id} read from {r.cached:,}: " + " · ".join(
-                f"{p:,} {t - r.t_place:.1f} s ({(p - r.cached) / max(t - r.t_place, 1e-9):,.0f} tok/s)" for p, t in pts))
+                f"{p:,} {t - r.t_place:.1f} s ({(p - r.cached) / max(t - r.t_place, 1e-9):,.0f} tok/s)" for p, t in pts)
+                + f" · {len(ms)} chunks, ms min {ms[0]:.0f} / median {ms[len(ms) // 2]:.0f} / max {ms[-1]:.0f}")
 
     # ---- loop ------------------------------------------------------------------------------------------------
     def run(self):
@@ -966,8 +981,10 @@ class Scheduler:
                 if block:
                     self._flush(True)
                 while True:  # (kvguard: idle, the loop still wakes for the memory watch)
-                    r = self.inbox.get(block=block, timeout=self.kv.poll_s if block and self.kv is not None else
-                                       (0.05 if block and self.waiting else None))
+                    # (a request waiting to be placed: retried within 50 ms — the memory watch alone would sleep
+                    # kv.poll_s before the next try)
+                    r = self.inbox.get(block=block, timeout=0.05 if block and self.waiting else
+                                       self.kv.poll_s if block and self.kv is not None else None)
                     if r is not None:  # None: a wake-up (drain)
                         self.waiting.append(r)
                     block = False

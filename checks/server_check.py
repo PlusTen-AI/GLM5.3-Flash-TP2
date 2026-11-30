@@ -402,7 +402,7 @@ def thinking():
         c, j, m = think("hi", reasoning_effort=bad)
         say(c == 400, "bad effort", f"{bad}: {c} {json.dumps(j)[:100]}")
 
-    c, j, m = think("What is 6*7?", reasoning_effort="low", include_reasoning=False)
+    c, j, m = think("What is 17*3?", include_reasoning=False)  # one the model thinks about at the default level
     rt = ((j.get("usage") or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
     say(c == 200 and m.get("reasoning_content") is None and rt > 0, "include_reasoning",
         f"reasoning_content {m.get('reasoning_content')!r} · reasoning_tokens {rt}")
@@ -669,7 +669,9 @@ def needle():
                 break
             k = int(k * n / got * 0.999)
         t0 = time.time()
-        r = chat(msgs, max_tokens=64, temperature=0)
+        # thinking off, yet at ~1M the model may reason in its reply before the codes (GLM: thinking is always on
+        # officially) — room for that
+        r = chat(msgs, max_tokens=1024, temperature=0)
         ans = r["choices"][0]["message"]["content"] or ""
         found = [code in ans for _, _, code in facts]
         say(all(found), "needle", f"{r['usage']['prompt_tokens']:,} tokens · depth 10/50/90%: "

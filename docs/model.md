@@ -5,7 +5,8 @@ main @ `1b9e16f` (`ref/upstream-vllm/repo`: `vllm/models/glm5next/{common,nvidia
 `vllm/model_executor/kernels/mhc/`). How the checkpoint's formats are applied (csf scale decode, NVFP4 W4A16, MXFP8
 W8A16, FP8-block activation quantization) follows the NVIDIA card's stack, `local-inference-lab/vllm` `dev/karmic-kraken`
 @ `8244d1c4` with b12x (`local-inference-lab/flashinfer` @ `9873d7a3`). Checkpoint `nvidia/GLM-5.3-Flash-FP4-Local` @
-`76348ddb`. Text only.
+`76348ddb`. Text, images and video: the vision tower follows upstream's module
+(`tools/ref/glm53f_vision_ref.py`).
 
 Implementation is free (accumulation order, fusion, where a bf16 rounding sits, M-dependent switches) as long as it is
 lossless (never below the precision listed here), deterministic and batch-invariant; where upstream leaves a choice
@@ -196,7 +197,7 @@ Tensors: `q_a_proj` [1536, 4096], `kv_a_proj_with_mqa` [512, 4096] (no rope rows
 
 ```
 q_a, c_raw = split(x·[Wq_a; Wkv_a]ᵀ)        bf16 1536 | 512
-q_c = RMSNorm(q_a);  c = RMSNorm(c_raw)        bf16; c = the latent KV cache row (bf16 cache)
+q_c = RMSNorm(q_a);  c = RMSNorm(c_raw)        bf16; c = the latent KV cache row (cached as fp8_ds_mla)
 q   = q_c·Wq_bᵀ                               bf16 [64, 256]
 tokens = Indexer(x, q_c, t)                    (below)
 per head h:  W_UK_h = kv_b[512h : 512h+256], W_UV_h = kv_b[512h+256 : 512h+512]     ([256, 512] each)
@@ -327,7 +328,7 @@ computes something different, and what the engine follows.
 | MTP input embedding at position 0 | zeroed (`GN:nvidia/ops/fused_eh_norm.py:39-41`) | not zeroed (`F:models/glm5next/nvidia/mtp.py:101-104`) | zeroed |
 | mHC mixer input | unrounded post sum at ≤ 32 tokens, bf16 R' above (TileLang) | bf16 R' at every M (b12x `B:norm/mhc/_kernels.py:927-958`) | implementation choice: unrounded for decode/verify, bf16 R' for prefill |
 | layer-0 mHC | pre over the 4 expanded copies | b12x pre with `Σ_s fn_s` on e (same math, other fp32 order) | either (same math) |
-| MLA KV cache | bf16 (`kv_cache_dtype` auto) | `fp8_ds_mla` required by b12x (`F:v1/attention/backends/mla/b12x_mla_sparse.py:1277-1282`) | bf16 |
+| MLA KV cache | bf16 (`kv_cache_dtype` auto) | `fp8_ds_mla` required by b12x (`F:v1/attention/backends/mla/b12x_mla_sparse.py:1277-1282`) | `fp8_ds_mla` (Z.ai's Blackwell recipe, `--kv-cache-dtype fp8`): 512 e4m3 + 4 fp32 scales |
 | indexer scale | `amax · (1/448)` | `amax / 448` | upstream (differs only at exact power-of-two boundaries) |
 | indexer logits | `Σ_h w_h relu(q8·k8·sk)` (DeepGEMM) | `sk · Σ_h w_h relu(q8·k8)` (b12x) | same math; any fixed order |
 | NVFP4 expert activation scale | one `G₁`, one `G₂` per layer (max over experts; FlashInfer CUTLASS on sm12x) | per expert (b12x A4 prefill; W4A16 decode) | upstream: W4A4, one per layer |

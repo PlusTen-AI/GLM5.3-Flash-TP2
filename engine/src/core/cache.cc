@@ -354,15 +354,19 @@ void Caches::move(int slot, long q, uint8_t* ck, bool save, cudaStream_t s) {
 
 bool Caches::ckpt_save(int slot, int k, long q, cudaStream_t s) {
   auto& e = ck_.at(slot).at(k);
-  if (e.pos >= 0) ckpt_drop(slot, k);
+  // an entry still mapped for this checkpoint's bytes is overwritten in stream order, its chunks kept (no unmap / map /
+  // access call a save: only a restore or a copy reads a checkpoint, both on this stream); else it starts over
+  const size_t b = ckpt_bytes(q);
+  if (e.pos >= 0 && (!b || pool_->mapped(e.id) < b)) ckpt_drop(slot, k);
+  e.pos = -1;
   if (q < 1 || q > cover_.at(slot)) qlog::fail("ckpt", "slot %d at %ld: %ld positions mapped", slot, q, cover_[slot]);
   bool pend = false;  // record kinds: the checkpoint holds the state with the kept records replayed
   for (auto& x : k_) pend = pend || (x.rec_rows && x.hkeep[slot]);
   if (pend && !flush) qlog::fail("ckpt", "slot %d: records pending and no flush", slot);
   if (pend) flush({slot}, s);
-  const size_t b = ckpt_bytes(q);
   if (b) {
-    if (KvPool::chunks_for(b) > pool_->free_chunks() || !pool_->grow(e.id, b, s)) return false;
+    const size_t have = pool_->mapped(e.id) / KvPool::kChunk, want = KvPool::chunks_for(b);
+    if ((want > have && want - have > pool_->free_chunks()) || !pool_->grow(e.id, b, s)) return false;
     move(slot, q, static_cast<uint8_t*>(pool_->ptr(e.id)), true, s);
   }
   e.pos = q;
