@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""test_gemm.py — the format GEMMs (engine/src/kernels/gemm) on the GLM-5.3-Flash per-rank shapes (TP2), random weights
+quantized the checkpoint's way (MXFP8 e4m3 · ue8m0 [1, 32]; FP8 block e4m3 · fp32 [128, 128]).
+  python3 engine/tests/test_gemm.py [--build] [--no-time] [--only name,…]
+Per shape (one run each, brief's scope):
+  1. vs torch (fp32, TF32 off) of the official op: mxfp8 x · dequant(W)ᵀ; fp8b the official per-token-group activation
+     quantization (our act quant must be bitwise the torch one), then Σ_g (q_x,g · q_w,gᵀ) · sa · sw — bf16 outputs within
+     1 bf16 ulp of bf16(ref) (fp32: rel 1e-5), at M 1 (decode), 64 (mid), 4096 (prefill); SwiGLU through the same ref
+  2. dec kind: M = 128 (mid) rows == the same rows alone (M = 1) and == an M = 16 call (decode) — bitwise
+  3. prefill kind: M = 4096 == rows [0, 1000) + [1000, 4096) as two calls — bitwise
+  4. ms per call at decode M 1, mid M 64 (weights cold), prefill M 4096, vs floor = max(bytes / 273 GB/s,
+     FLOPs / (90 TFLOPS bf16 MMA | 180 assumed for fp8 MMA))"""
+import argparse
+import os
+import sys
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ext  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--build", action="store_true", help="compile only")
+ap.add_argument("--no-time", action="store_true")
+ap.add_argument("--only", default="")
+ap.add_argument("--iters", type=int, default=20)
+a = ap.parse_args()
+m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc"], log=os.environ.get("G53_EXT_CACHE", "/tmp") + "/gemm-build.log")
+if a.build:
+    print("[gemm] build OK")
+    sys.exit(0)
+
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.manual_seed(0)
+MX, FB = 1, 2
+DEC, PF = 0, 1
+BF16, F32, ADD, GLU, GLUQ = 0, 1, 2, 3, 4
+E4 = torch.float8_e4m3fn
+
+# GLM per-rank shapes: (name, fmt, parts as [(rows, glu)], k, epilogue). Multi-part rows = one call, one launch.
+SHAPES = [
+    ("kda.q+k+v", MX, [4096, 4096, 4096], 4096, BF16),
+    ("kda.o", MX, [4096], 4096, BF16),
+    ("dense.gate_up", MX, [12288], 4096, GLU),
+    ("dense.down", MX, [4096], 6144, BF16),
+    ("lm_head", MX, [77440], 4096, F32),
+    ("dsa.q_a+kv_a", FB, [1536, 512], 4096, BF16),
+    ("dsa.q_b", FB, [8192], 1536, BF16),
+    ("dsa.o", FB, [4096], 8192, BF16),
+    ("shared.gate_up", FB, [2048], 4096, GLUQ),
+    ("shared.down", FB, [4096], 1024, BF16),
+]
+
+
+def quant_mx(w):
+    """bf16 [n, k] → e4m3 bytes, ue8m0 [n, k/32] (scale 2^ceil(log2(amax/448))), exact dequant fp32"""
+    n, k = w.shape
+    g = w.float().view(n, k // 32, 32)
+    am = g.abs().amax(-1).clamp(min=1e-30)
+    e = torch.ceil(torch.log2(am / 448)).clamp(-127, 127)
+    q = (g / torch.exp2(e)[..., None]).clamp(-448, 448).to(E4)
+    s = (e + 127).to(torch.uint8)
+    dq = q.float() * torch.exp2(e)[..., None]
+    return q.view(n, k).view(torch.uint8), s, dq.view(n, k)
+
+
+def quant_fb(w):
+    """bf16 [n, k] → e4m3 bytes, fp32 [n/128, k/128] block scales (amax / 448: not powers of two), q fp32 values"""
+    n, k = w.shape
+    b = w.float().view(n // 128, 128, k // 128, 128)
+    s = b.abs().amax((1, 3)) / 448
+    q = (b / s[:, None, :, None]).clamp(-448, 448).to(E4)
+    return q.view(n, k).view(torch.uint8), s.contiguous(), q.float().view(n, k)
+
+
+def act_q_ref(x):
+    """official per_token_group_quant_fp8 (use_ue8m0 = False): amax from eps, s = amax / 448, q = e4m3(clamp(x / s))"""
+    M, k = x.shape
+    g = x.float().view(M, k // 128, 128)
+    am = g.abs().amax(-1).clamp(min=1e-10)
+    s = am / torch.full_like(am, 448.0)  # a true division (tensor / scalar is a reciprocal multiply in torch)
+    q = (g / s[..., None]).clamp(-448, 448).to(E4)
+    return q.view(M, k), s
+
+
+def swiglu_ref(hg, hu, lim=10.0):
+    g = hg.float().clamp(max=lim)
+    u = hu.float().clamp(-lim, lim)
+    sl = (g / (1 + torch.exp(-g))).bfloat16().float()
+    return (sl * (u + 0.0)).bfloat16()
+
+
+def ulps(y, r):
+    """max |y − r| in bf16 ulps of r (both bf16)"""
+    r = r.float()
+    ulp = 2.0 ** (torch.floor(torch.log2(r.abs().clamp(min=2.0 ** -126))) - 7)
+    return ((y.float() - r).abs() / ulp).max().item()
+
+
+def err(y, ref, A, f32):
+    """max |y − ref| / (ulp_bf16(ref) + 2^-20 · Σ|x·w|) (fp32 outputs: / 2^-20 · Σ|x·w|) — pass ≤ 1"""
+    tol = A * 2.0 ** -20
+    if not f32:
+        tol = tol + 2.0 ** (torch.floor(torch.log2(ref.abs().clamp(min=2.0 ** -126))) - 7)
+    return ((y.float() - ref).abs() / tol).max().item()
+
+
+def floor_ms(fmt, rows, k, M, out_bytes):
+    """bytes: weights + scales + bf16 activation + output; FLOPs 2·M·n·k"""
+    n = sum(rows)
+    wb = n * k + (n * k // 32 if fmt == MX else (n // 128) * (k // 128) * 4)
+    by = wb + M * k * 2 + out_bytes
+    return max(by / 273e9, 2 * M * n * k / (90e12 if fmt == MX else 180e12)) * 1e3
+
+
+class Shape:
+    def __init__(self, name, fmt, rows, k, epi):
+        self.name, self.fmt, self.rows, self.k, self.epi = name, fmt, rows, k, epi
+        self.glu = 1 if epi in (GLU, GLUQ) else 0
+        self.h, self.hp, self.wq = [], [], []  # hp: glu weights' plain twins (bf16 h for the SwiGLU checks)
+        for n in rows:
+            w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+            qb, sc, dq = quant_mx(w) if fmt == MX else quant_fb(w)
+            qb, scl = qb.cpu(), [sc.cpu()]
+            self.h.append(m.make(fmt, qb, scl, [n], self.glu, 0))
+            if self.glu:
+                self.hp.append(m.make(fmt, qb, scl, [n], 0, 0))
+            self.wq.append(dq if fmt == MX else (dq, sc))
+        self.epis = [epi] * len(rows)
+
+    def ref(self, x):
+        """per weight: the official op in fp32 before the epilogue (y) and Σ|x·w| (A)"""
+        outs = []
+        for i, n in enumerate(self.rows):
+            if self.fmt == MX:
+                y, A = x.float() @ self.wq[i].T, x.float().abs() @ self.wq[i].abs().T
+            else:
+                qx, sa = act_q_ref(x)
+                qw, sw = self.wq[i]
+                y = torch.zeros(x.shape[0], n, device="cuda")
+                A = torch.zeros_like(y)
+                for gi in range(self.k // 128):
+                    sl = slice(gi * 128, gi * 128 + 128)
+                    sab = sa[:, gi, None] * sw[:, gi].repeat_interleave(128)[None, :n]
+                    y += (qx[:, sl].float() @ qw[:, sl].T) * sab
+                    A += (qx[:, sl].float().abs() @ qw[:, sl].abs().T) * sab
+            outs.append((y, A))
+        return outs
+
+    def run(self, kind, x, M, epis=None):
+        return m.run(kind, self.h, epis or self.epis, x, M)
+
+    def plain(self, kind, x, M):  # bf16 h (glu shapes: the twins), else the shape's own epilogue
+        if self.glu:
+            return m.run(kind, self.hp, [BF16] * len(self.hp), x, M)
+        return self.run(kind, x, M)
+
+
+def check_ref(S, kind, M, x):
+    ys = S.plain(kind, x, M)
+    return max(err(y, r, A, S.epi == F32) for y, (r, A) in zip(ys, S.ref(x)))
+
+
+def check_glu(S, kind, M, x):
+    """the SwiGLU epilogue vs torch's SiluAndMulWithClamp on our own h: ulps"""
+    h = S.plain(kind, x, M)[0]
+    d = h.shape[1] // 2
+    return ulps(S.run(kind, x, M, [GLU])[0], swiglu_ref(h[:, :d], h[:, d:]))
+
+
+def bits_equal(a_, b_):
+    return all(torch.equal(u.view(torch.uint8) if u.dtype != torch.uint8 else u,
+                           v.view(torch.uint8) if v.dtype != torch.uint8 else v) for u, v in zip(a_, b_))
+
+
+only = set(a.only.split(",")) - {""}
+rows_out = []
+fails = 0
+for name, fmt, rows, k, epi in SHAPES:
+    if only and name not in only:
+        continue
+    S = Shape(name, fmt, rows, k, epi)
+    info = [m.info(h) for h in S.h]
+    X = (torch.randn(4096, k, device="cuda")).bfloat16()
+    notes = []
+    # 1. vs torch per regime
+    e1 = check_ref(S, DEC, 1, X[:1].contiguous())
+    e64 = check_ref(S, DEC, 64, X[:64].contiguous())
+    e4k = check_ref(S, PF, 4096, X)
+    ok1 = all(e <= 1.0 for e in (e1, e64, e4k))
+    if S.glu:
+        gu = max(check_glu(S, DEC, 64, X[:64].contiguous()), check_glu(S, PF, 4096, X))
+        ok1 = ok1 and gu <= 1.0
+        notes.append(f"SwiGLU vs torch on our h {gu:.0f} ulp")
+    if fmt == FB:  # our activation quantization == the official one, bitwise
+        q, s = m.act_quant(X)
+        qr, sr = act_q_ref(X)
+        aq = torch.equal(q, qr.view(torch.uint8)) and torch.equal(s, sr)
+        ok1 = ok1 and aq
+        notes.append("act quant " + ("bitwise" if aq else "DIFFERS"))
+    if epi == GLUQ:  # the fused SwiGLU + quantization == the official quantization of the SwiGLU output, bitwise
+        for kind, M in ((DEC, 64), (PF, 4096)):
+            xx = X[:M].contiguous()
+            yq = S.run(kind, xx, M)
+            yg = S.run(kind, xx, M, [GLU])
+            qr, sr = act_q_ref(yg[0])
+            gq = torch.equal(yq[0], qr.view(torch.uint8)) and torch.equal(yq[1], sr)
+            ok1 = ok1 and gq
+            notes.append(f"{'dec' if kind == DEC else 'pf'} GluQ " + ("bitwise" if gq else "DIFFERS"))
+    # 2. dec kind: batched == alone
+    yb = S.run(DEC, X[:128].contiguous(), 128)
+    y16 = S.run(DEC, X[:16].contiguous(), 16)
+    ok2 = bits_equal([t[:16] for t in yb], y16)
+    for r in (0, 37, 127):
+        y1 = S.run(DEC, X[r:r + 1].contiguous(), 1)
+        ok2 = ok2 and bits_equal([t[r:r + 1] for t in yb], y1)
+    # 3. prefill: chunk invariance
+    yp = S.run(PF, X, 4096)
+    ya = S.run(PF, X[:1000].contiguous(), 1000)
+    yc = S.run(PF, X[1000:].contiguous(), 3096)
+    ok3 = bits_equal([t[:1000] for t in yp], ya) and bits_equal([t[1000:] for t in yp], yc)
+    ok = ok1 and ok2 and ok3
+    fails += not ok
+    print(f"[gemm] {'OK ' if ok else 'FAIL'} {name:15s} {'mxfp8' if fmt == MX else 'fp8b '} n {'+'.join(map(str, rows))} "
+          f"k {k} split {'/'.join(str(i[4]) for i in info)} · ref err {e1:.2f} / {e64:.2f} / {e4k:.2f} (M 1 / 64 / 4096; ≤ 1)"
+          f" · batched == alone {'yes' if ok2 else 'NO'} · chunks {'yes' if ok3 else 'NO'}"
+          + (" · " + ", ".join(notes) if notes else ""))
+    if not a.no_time:
+        ob = {F32: 4 * sum(rows), GLU: sum(rows), GLUQ: sum(rows) // 2}.get(epi, 2 * sum(rows))  # bytes a row
+        t = []
+        for kind, M, cold in ((DEC, 1, True), (DEC, 64, True), (PF, 4096, False)):
+            ms = m.bench(kind, S.h, S.epis, X[:M].contiguous(), M, a.iters, cold)
+            fl = floor_ms(fmt, rows, k, M, M * ob)
+            t.append((M, ms, fl, m.path(kind, S.h[0], M, epi)))
+        rows_out.append((name, t))
+        print("        " + " · ".join(f"M {M}: {ms:.4f} ms (floor {fl:.4f}, {ms / fl:.2f}×) [{p}]" for M, ms, fl, p in t))
+    for h in S.h + S.hp:
+        m.release(h)
+    del S
+    torch.cuda.empty_cache()
+
+if rows_out:
+    print("[gemm] ms vs floor (per rank, per call)")
+    print(f"  {'shape':16s} {'M 1':>16s} {'M 64':>16s} {'M 4096':>16s}")
+    for name, t in rows_out:
+        print(f"  {name:16s} " + " ".join(f"{ms:7.4f} {ms / fl:5.2f}× " for _, ms, fl, _ in t))
+print(f"[gemm] {'all OK' if not fails else f'{fails} FAILED'}")
+sys.exit(1 if fails else 0)

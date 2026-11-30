@@ -1,0 +1,116 @@
+// moe.h — GLM-5.3-Flash routed MoE on this rank (TP2, intermediate split): routing + routed experts + combine.
+//
+// Behaviour = zai upstream (vLLM main @1b9e16f, vllm/models/glm5next/common/model.py: Glm5NextMoE → FusedMoE with
+// GroupedTopKRouter, n_group = topk_group = 1, routed_scale_mode ROUTER; shared_experts = Glm5NextMLP joined by the
+// runner); expert format numerics = nvidia's NVFP4 card (local-inference-lab vLLM @8244d1c4 + b12x W4A16 @9873d7a3).
+// Rounding placement is ours (lossless, never below upstream's precision, deterministic, batch-invariant):
+//   router   l = x · Wrᵀ                         bf16 x, bf16 Wr [288, 4096], fp32 accumulate, fp32 logits (router_dtype
+//            float32: GateLinear bf16×bf16→fp32)
+//   routing  s = σ(l) = 1 / (1 + __expf(−l)) (NaN/Inf → 0), choice = s + e_score_correction_bias (noaux_tc, fp32),
+//            ids = top-8 of 288 by choice (argmax rounds, ties → lower id), slot k = the k-th round, weights from the
+//            unbiased s: w_k = s_k · (2.5 / Σ_k s_k) (norm_topk_prob, ×routed_scaling_factor in the router; Σ in slot
+//            order; upstream grouped_topk: s · (2.5 / (Σ + 1e-20)), the same value up to Σ's summation order)
+//   experts  NVFP4 W4A16: w = e2m1 · e4m3 (per 16 k) · fp32 global, dequantized exactly to bf16 (fp4·s ≤ 6 significant
+//            bits), bf16 MMA, fp32 accumulate, the global scale on the fp32 sum (b12x: fp4·2^-126 × s·2^119, global ×128)
+//            g = bf16(acc_g · gs_g), u = bf16(acc_u · gs_u)                  (gate_up output, bf16 as upstream)
+//            h = bf16(silu(min(g, 10)) · clamp(u, −10, 10)), silu(x) = x / (1 + exp(−x)) in fp32
+//                                                     (upstream clamp: gate max only, up both sides; one bf16 rounding)
+//            y_k = bf16(acc_d · gs_d)                                        (down output, bf16, unweighted)
+//   combine  routed = bf16(Σ_k fl(w_k · y_k)) — fp32 router weights, fp32 sum in slot order k = 0 … 7, one rounding
+//            (≥ upstream's precision; b12x's bf16(bf16(y)·bf16(w·gs)) mode is not used)
+//            out = shared ? bf16(routed + shared) : routed                  (upstream runner: shared_output + fused, bf16)
+//   This rank's partial; the caller all-reduces. Shared expert (FP8 block, kernels/gemm) is not here: pass its partial
+//   output as `shared` to join as upstream does (the bf16 add is commutative), or nullptr and add it later (same bits).
+//   Gate and up have their own weight_scale_2; nvidia's ModelOpt loader uses w13_weight_scale_2[:, 0] (gate's) for both
+//   and warns when they differ — we apply each matrix's own (exact). In this checkpoint they are equal (layers 3, 10, 25,
+//   44: 1152 / 1152 experts), so both read the same.
+//
+// Regimes (one entry, the caller's step kind picks the path; M only picks tiles inside a kind):
+//   kDec (decode ≤ 16 and mid 17 … 128 rows): one persistent launch — router chains, routing tail, plan, gate/up items,
+//        down items, slot-order combine; each distinct expert's weights read once from DRAM (row groups of 16 > 1 → L2).
+//   kPrefill (any M): router tiles → top-k + row masks → scan → place → gate/up 256×64 tiles → down 256×64 tiles with
+//        the combine in the epilogue (last of a row's 8 slots per 256-column block sums them in slot order).
+// Bits: every output element is one fp32 MMA chain over all of K in k order (router: 32 parts of 128 k, summed in part
+// order) on exactly dequantized operands, the same in both paths — so a row's result depends only on its own data:
+// dec == mid == prefill == rows alone, bitwise; chunk-size invariant; deterministic (integer tickets only order work).
+//
+// Day-1 checklist (docs/ladder.md):
+//   Family: MoE experts + routing  Format: fmt_nvfp4 (W4A16)  Regimes: decode ≤16 | mid 17–128 | prefill >128
+//   - One entry per regime with a step-kind flag from the model (dec / prefill); M picks tiles only inside a kind.    ✓
+//   - Floor per regime from tools/floor.py (bytes, FLOPs); stop within 20–25 %.                       test_moe.py ✓
+//   - Bits: decode + mid = base chains and fold order (rows alone == batched); prefill uses the same chains.         ✓
+//   - v1 hooks: PDL entry (launch_dependents early, router weights before griddepcontrol.wait) ✓, deep loads (two
+//     2304-B super-chunks in flight a warp) ✓, widest lane load (16 B a lane: 512-B weight requests, gate+up / two down
+//     tiles word-interleaved at pack) ✓, K split: none needed (items = 16-row pairs × full K; fold fixed) ✓,
+//     multi-matrix: gate + up as one pair tile ✓, epilogues: SwiGLU in the gate/up store, global scale, combine in the
+//     down store ✓, shared-expert join ✓, graph-capturable (no host sync, device plan, counters self-reset) ✓,
+//     side-stream safe (scratch per stream) ✓.
+//   - Mid: weights from DRAM once across row groups (adjacent items) ✓; per-shape winner table: later (tools/tune.py).
+//   - Prefill: 256×64 tiles, 4-stage cp.async, 2 CTAs/SM, expert tiles adjacent in launch order (L2 sharing) ✓.
+//   - Tests: torch reference (official op), mixed batch == rows alone, prefill chunk split, ms vs floor. test_moe.py
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+#include "core/common.h"
+
+namespace glm53f::moe {
+
+// MODEL shapes (config.json; per rank at TP2)
+constexpr int kH = 4096;          // hidden_size: K of gate/up, N of down
+constexpr int kI = 1024;          // moe_intermediate_size 2048 / 2: this rank's gate rows, up rows, down K
+constexpr int kE = 288;           // n_routed_experts
+constexpr int kTopK = 8;          // num_experts_per_tok
+constexpr float kRouteScale = 2.5f;   // routed_scaling_factor (applied to the renormalised weights)
+constexpr float kSwigluLimit = 10.f;  // swiglu_limit
+constexpr int kDecMax = 128;      // kDec rows (decode + mid)
+
+enum Kind : int { kDec = 0, kPrefill = 1 };
+
+// fmt_nvfp4 expert block of one expert on this rank (bytes): gate/up 64 pairs × 32 super-chunks of 2304 B, then down
+// 128 pairs × 8 super-chunks (fmt_nvfp4.cuh has the layout)
+constexpr size_t kUpBytes = size_t(64) * 32 * 2304;   // 4,718,592
+constexpr size_t kDnBytes = size_t(128) * 8 * 2304;   // 2,359,296
+constexpr size_t kExpertBytes = kUpBytes + kDnBytes;  // 7,077,888
+constexpr size_t kRouterBytes = size_t(kE) * kH * 2;  // 2,359,296
+
+struct MoeW;        // one layer's experts + router on this rank (opaque, moe.cu)
+struct MoeScratch;  // per-stream scratch (opaque): calls sharing one must be stream-ordered
+
+MoeW* moe_alloc();  // 2.04 GB experts + router, contents undefined until packed
+void moe_free(MoeW* w);
+// One expert's matrices for this rank, device pointers in the checkpoint's layout (e2m1 pairs, lower k in the low
+// nibble; e4m3 scales one per 16 k, already decoded from csf by the loader), row strides in bytes:
+//   gate / up  [1024 rows (this rank's inter rows)] × 2048 B (4096 k), scales [1024] × 256
+//   down       [4096 rows] × 512 B (this rank's 1024 k), scales [4096] × 64
+// g_* = weight_scale_2 (fp32). Packed on the stream (device kernel).
+struct ExpertSrc {
+  const uint8_t *gate, *gate_s, *up, *up_s, *down, *down_s;
+  int ld_gate, ld_gate_s, ld_up, ld_up_s, ld_down, ld_down_s;
+  float g_gate, g_up, g_down;
+};
+void moe_pack_expert(MoeW* w, int e, const ExpertSrc& src, cudaStream_t s);
+// router bf16 [288][4096] row-major, e_score_correction_bias fp32 [288] (device)
+void moe_set_router(MoeW* w, const bf16* router, const float* bias, cudaStream_t s);
+
+// max_pf_rows: prefill rows per internal pass (workspace: ~65 KB a row; longer calls run in passes of this many rows —
+// rows are independent, so the bits do not change); kDec scratch is always reserved (whatever the call kinds).
+MoeScratch* moe_scratch(int max_pf_rows, cudaStream_t s);
+void moe_scratch_free(MoeScratch* sc);
+
+// x [M][4096] bf16 (row stride ldx elements) → out [M][4096] bf16 (stride ldo) = this rank's partial (+ shared [M][ldo]
+// if given). kind kDec needs M ≤ 128. ids / wts (optional, tests): [M][8] slot order. Graph-capturable.
+void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ldx, int M, bf16* out, int ldo,
+                 const bf16* shared, int* ids, float* wts, cudaStream_t s);
+
+// Tests: fp32 router logits [M][288] of the last call on sc (device, valid until the next call), distinct experts.
+const float* moe_last_logits(const MoeScratch* sc);
+int moe_last_distinct(const MoeScratch* sc, cudaStream_t s);
+// Tests: the last kDec call's phases, µs from its start: logits of rows 0…31, tail items done, plan ready, last
+// gate/up item done, last warp out.
+void moe_last_phases(const MoeScratch* sc, double us[5], cudaStream_t s);
+// Tests: one kPrefill call (M ≤ max_pf_rows) timed per stage with events: ms = routing (router … place), gate/up,
+// down + combine, and the router GEMM alone (part of ms[0]).
+void moe_prefill_prof(const MoeW* w, MoeScratch* sc, const bf16* x, int M, bf16* out, float ms[4], cudaStream_t s);
+
+}  // namespace glm53f::moe

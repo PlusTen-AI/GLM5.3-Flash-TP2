@@ -1,0 +1,92 @@
+# Load plan — GLM-5.3-Flash FP4-Local on two GB10 (TP = 2)
+
+Source: `tools/tensor_table.py` (the table and its summary; the placement rules are its docstring) over
+`nvidia/GLM-5.3-Flash-FP4-Local` @ 76348dd: 295,041 tensors, 177.42 GB in 42 files (40 shards,
+`model-inputscales.safetensors`, `tensors/native-QB.safetensors` (bf16 KDA b/f/g, DSA kv_b, indexer)). GiB = 2^30.
+
+## What a rank holds
+
+Both ranks hold the same amounts (every split is a half; nothing is rank-owned). "kept" = resident after load;
+"read" = bytes read from the files (csf planes are read whole on both ranks, then decoded and halved).
+
+```
+block          formats                      stored   kept a rank   read a rank   placement
+expert         nvfp4_csf  (42 layers)      151.36        79.74          80.49   intermediate halved (gate/up rows, down cols)
+  · weights    E2M1 packed                 141.75        70.88          70.88
+  · scales     csf → E4M3 [N, K/16]          9.61         8.86           9.61   decoded at load (csf.h), csf staging freed
+kda            mxfp8 · bf16 · fp32 (34)      4.61         2.34           2.34   heads 32/64; f_a, g_a, o_norm replicated
+mtp_expert     nvfp4_w4a16 (layer 45)        3.80         1.90           1.90   as expert (plain E4M3 scales, no csf)
+dsa            fp8_pb · bf16 (11)            1.38         0.73           0.73   q_b/kv_b heads 32/64, o in-split; q_a/kv_a rep
+embed          bf16                          1.18         0.59           0.59   vocab half (77,440 rows)
+shared         fp8_pb (42)                   0.98         0.49           0.49   intermediate halved
+lm_head        mxfp8                         0.61         0.30           0.30   vocab half
+dense          mxfp8 (layers 0–2)            0.44         0.22           0.22   intermediate 6144 a rank
+indexer        bf16 (11)                     0.15         0.15           0.15   replicated
+router · mhc · norms                         0.16         0.16           0.16   replicated
+mtp (head, dsa, shared, indexer, router)     0.21         0.15           0.15   eh_proj (64 MiB) replicated, rest as above
+visual         nvfp4_w4a16 · mxfp8 · bf16    0.36         0              0      skipped (text only)
+expert input_scale (36,288 fp32 scalars)     0.00         0              0      skipped (A4 only; W4A16 everywhere)
+total                                      165.24        86.76          87.52
+```
+
+A layer a rank: KDA + MoE 2,030 MiB (experts 1,944 · KDA 70.4 · shared 12 · router 2.3 · mHC 1.5), DSA + MoE
+2,042 MiB (DSA 68 · indexer 14.3), dense layer 0 146 MiB, MTP layer 2,092 MiB.
+
+Load: 87.5 GiB read a rank at ~5 GB/s ≈ 19 s (16 threads, `Weights::read_many`), the page cache dropped after.
+csf decode: 0.52 ms a whole plane on one thread (measured, A, layer 10 expert 0); a rank decodes 36,288 half planes
+(~0.3 ms each) ≈ 11 s on one thread, ≈ 1 s on 16 (`csf_load_many`).
+
+## Copies beyond the checkpoint's bytes
+
+| copy | a rank | status |
+|---|---:|---|
+| csf → plain E4M3 scales (routed experts) | +4.05 GiB vs the compressed half (8.86 kept vs 4.81) | planned (decided: decode at load). Keeping csf and decoding in the MoE kernel would give the 4 GiB back — only if the pool falls short |
+| 12-bit copies of bf16 linears (base P013 / P098): KDA b/f_a/f_b/g_a/g_b 145 MiB, indexer wq_b/wk/weights_proj 146 MiB, DSA kv_b 176 MiB, MTP eh_proj 64 MiB (0.52 GiB) | −0.13 GiB with P098 (12-bit only, lossless, checked at upload) | planned where the kernel reads them as a Lin (kv_b only if MLA keeps it a Lin; absorbed W_UK/W_UV are bmm operands) |
+| MTP kv_b_proj → bf16 (layer 45 only; the 11 main DSA layers' kv_b is bf16 in the checkpoint): MXFP8 [32768, 512], E8M0 per 32 → bf16(fp32(e4m3) · 2^(s−127)) as upstream's scaled_dequantize, exact (a power-of-two scale on 3 mantissa bits fits bf16), so the same MLA kernels run it | +7.75 MiB (bf16 half 16 MiB replaces the MXFP8 half 8 + 0.25 MiB) | planned (agent mla) |
+| draft lm_head NVFP4 (MTP draft passes only; official `VLLM_MTP_NVFP4_LM_HEAD`, Qwen P006) | +0.17 GiB (151 MiB codes + 19 MiB scales) | planned for the drafter; target head and accept test unchanged |
+| fusions at upload: KDA q‖k‖v (MXFP8) and b‖f_a‖g_a (bf16), DSA q_a‖kv_a (FP8 blocks), expert gate‖up, kernel tile layouts | 0 (re-laid, not copied) | per family agent |
+| vision tower | 0.36 GiB (+ its activation peak, ~2–3 GiB on one rank, Qwen Plus measured 2.7) | skipped by default |
+
+Net with the planned copies: **≈ 86.8 GiB a rank**.
+
+## Cache bytes
+
+**Growing, per token** (DSA layers 3, 7, …, 43 and the MTP layer 45 = 12 layers):
+- MLA latent row: kv_lora 512 × bf16 = 1,024 B a layer (rope 0; no fp8 KV).
+- Indexer pooled key: one per 4 tokens, 128 fp8 + 4 B ue8m0 scale = 132 B (upstream vLLM 1b9e16f
+  `glm5next/common/attention.py`: head_dim + head_dim / 128 × 4; the fp8 key is the indexer's own arithmetic, q is
+  FWHT-rotated and fp8 too — not the excluded fp8 KV) = 33 B a token a layer.
+- Total 1,057 B a layer, **12,684 B a token over the pair**. Split by position (HY4's scheme: a 256-token page lives
+  on one rank; the brief's position-split selection): **6,342 B a token a rank**, a 1M request (1,048,576) =
+  **6.19 GiB a rank**. Replicated instead: 12,684 B, 12.39 GiB a rank.
+- (bf16 pooled keys would be 64 B a token a layer: 6,528 B a token a rank split.)
+
+**Fixed, per sequence a rank** (34 KDA layers, 32 heads a rank):
+- S: 32 × 128 × 128 × fp32 = 2 MiB a layer → 68 MiB.
+- Short conv (q, k, v; kernel 4): 3 × 4,096 channels × (3 + drafts) columns × bf16 = 72 KiB a layer at 0 drafts
+  (+24 KiB a draft) → 2.4 MiB (+0.8 a draft).
+- ≈ **70.4 MiB a sequence a rank**; verify keeps no per-draft S (replay of the kept rows at commit, Qwen P020);
+  pending rows ~0.1 MiB. A prefix checkpoint costs the same 70.4 MiB from the pool. 16 slots: 1.10 GiB.
+- Open indexer pool (≤ 3 tokens) and the MTP's carried hidden row: < 1 MiB a sequence.
+
+## 1M context on a 128 GB GB10
+
+```
+a node (the one with less free decides)                         GiB
+free before start (B measured: MemAvailable 118.5, MemTotal 123.2)  118.0
+weights + planned copies                                          −86.8
+runtime reserve (estimate, below)                                  −5.1
+memory_free_gib (serve.toml default)                              −15.0
+KV pool                                                            ≈ 11.1
+```
+
+Runtime reserve (estimate; to be replaced by `engine/tests/mem_report.py` at the first start): CUDA context + engine
+module 0.7 · prefill workspaces at 8,192-row chunks (MoE gate/up/down rows, KDA chunk tensors, MLA / indexer tiles)
+2.5 · step graphs (LRU 256) 0.4 · RDMA staging 0.3 · logit rows (128 × 77,440 fp32) + sampling + draft 0.1 · KDA
+state of 16 slots 1.1 → **≈ 5.1 GiB** (ERNIE measured ~2.3 GiB at load with 4 slots; mem_report's default is 4.0).
+
+- Position-split caches: **a 1M request fits** — 6.19 GiB of an ≈ 11.1 GiB pool, ≈ 1.88M tokens in the pool
+  (one 1M request + ~0.8M), prefix checkpoints from what is left.
+- Replicated caches: 12.39 GiB > 11.1 — 1M does not fit at memory_free_gib 15 (fits at ≤ 13.7).
+- Node A is the hub (llama-swap and the router idle there): if its free memory before start is below B's, A decides;
+  each GiB less is ~170K tokens less.
