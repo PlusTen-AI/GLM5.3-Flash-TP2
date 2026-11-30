@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "core/log.h"
+#include "kernels/dflash/dflash.h"
 #include "kernels/glue/glue.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
@@ -62,6 +63,7 @@ void Engine::build_program() {
   b.bV = p.buf("V", b.V, 8192 * 2), b.bHN = p.buf("HN", b.HN, H * 2), b.bHEAD = p.buf("HEAD", b.HR, 0);
   b.bMLA = p.buf("mla", nullptr, 0, true, true), b.bIDXC = p.buf("idxc", nullptr, 0, true, true);
   b.bKDA = p.buf("kda", nullptr, 0, true, true);
+  if (aux_) b_aux_ = p.buf("AUX", aux_, long(kDflAux) * H * 2);
   (void)MR, (void)LR;
 
   // ---- step-time views
@@ -509,9 +511,27 @@ void Engine::build_program() {
   const int k_km = p.kind("kda_moe", make(false, false, false));
   const int k_dm = p.kind("dsa_moe", make(true, false, false));
   const int k_kl = p.kind("kda_moe_last", make(false, false, true));
+  // the DFlash2 drafter's aux rows (model/dflash.h): after layers 5 14 24 33 42 (KDA + MoE layers) the completed mHC
+  // stream entering the next layer (R after mhc.attn), its mean over the 4 streams → AUX slot l (row-wise: SP-able)
+  int k_ka = -1;
+  if (aux_) {
+    auto v = make(false, false, false);
+    POp o = op("dfl.aux", {b.bR}, {b_aux_}, Rows::kRep);
+    o.run = [=](const PCtx& c) {
+      dfl::aux_mean(b_->R + size_t(c.r0) * 4 * kHidden, c.n, dfl_aux_index(c.layer),
+                    aux_ + size_t(c.r0) * kDflAux * kHidden, c.s);
+    };
+    v.push_back(o);
+    k_ka = p.kind("kda_moe_aux", v);
+  }
   std::vector<int> kinds(kLayers);
-  for (int L = 0; L < kLayers; L++)
+  for (int L = 0; L < kLayers; L++) {
     kinds[L] = L == kLayers - 1 ? k_kl : is_dsa(L) ? k_dm : is_dense(L) ? k_kd : k_km;
+    if (k_ka >= 0 && dfl_aux_layer(L)) {
+      if (kinds[L] != k_km) qlog::fail("model", "aux layer %d is not a KDA + MoE layer", L);
+      kinds[L] = k_ka;
+    }
+  }
   if (is_dsa(kLayers - 1) || is_dense(kLayers - 1)) qlog::fail("model", "the last layer's kind");
   p.layers(kinds);
 
@@ -546,6 +566,12 @@ void Engine::build_program() {
   // ---- post: the head
   {
     std::vector<POp> post;
+    if (aux_) {  // the aux rows read whole after the step (the drafter): a non-SP reader, so prefill lanes + SP gather them
+      POp o = op("dfl.aux_rows", {b_aux_}, {}, Rows::kRep);
+      o.run = [](const PCtx&) {};
+      o.sp = false;
+      post.push_back(o);
+    }
     {
       POp o = op("head.mhc", {b.bO, b.bR, b.bPO, b.bCO}, {b.bHN}, Rows::kRep);
       o.run = [=](const PCtx& c) {

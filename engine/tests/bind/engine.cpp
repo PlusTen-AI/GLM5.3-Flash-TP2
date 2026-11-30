@@ -83,13 +83,22 @@ torch::Tensor rows_out(const float* lg, int R) {
   return out;
 }
 
+int drafter_of(const std::string& d) {
+  if (d == "mtp") return kDraftMtp;
+  if (d == "dflash") return kDraftDflash;
+  if (d == "both") return kDraftBoth;
+  qlog::fail("init", "drafter %s (mtp | dflash | both)", d.c_str());
+  return 0;
+}
 void init(const std::string& model, const std::string& table, int rank, const std::string& head_ip, int slots,
-          long ctx, int max_rows, int logit_rows, int port, bool pool_warm, bool mtp, int ndraft) {
+          long ctx, int max_rows, int logit_rows, int port, bool pool_warm, bool mtp, int ndraft,
+          const std::string& drafter, const std::string& draft_dir) {
   (void)pool_warm;  // (the pool is sized by kv_pool_init after the warm-up)
   EngineCfg c;
   c.model_dir = model, c.table = table, c.rank = rank, c.head_ip = head_ip, c.slots = slots, c.ctx = ctx;
   c.max_rows = max_rows, c.logit_rows = std::max(logit_rows, slots), c.port = port, c.mtp = mtp;
   c.ndraft = ndraft;  // drafts a round (server/model.py DRAFTS; the drafter and core/spec are sized by it)
+  c.drafter = drafter_of(drafter), c.draft_dir = draft_dir;  // server/model.py DRAFTER
   g_e = std::make_unique<Engine>(c);
   samp_init(g_e->cfg().logit_rows);
   g_pen.assign(slots, PenSeen{nullptr, nullptr, nullptr});
@@ -184,7 +193,9 @@ void pen_add(int slot, const std::vector<int>& toks) {
 // ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
 void draft_init() {
   const EngineCfg& c = g_e->cfg();
-  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, c.ndraft), kVocab, g_e->stream());
+  // core/spec's q rows are [slots][drafts a round][vocab] of the drafter that drafts
+  const int nd = g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
+  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, nd), kVocab, g_e->stream());
   g_e->spec = g_spec.get();
   g_tg = g_e->target();
   auto verify = g_tg.verify;
@@ -239,6 +250,42 @@ std::map<std::string, double> spec_stats(bool reset) {
   return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
           {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
           {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+}
+
+// ---- the drafter choice (tests: an engine made with drafter "both"; MTP keeps its init ndraft) ---------------------
+void drafter_use(const std::string& d, int ndraft) {
+  g_sq.clear();
+  const int k = drafter_of(d);
+  g_e->use_drafter(k);
+  if (k == kDraftDflash) g_e->dflash()->set_ndraft(ndraft);
+  else if (ndraft != g_e->cfg().ndraft) qlog::fail("drafter_use", "mtp drafts %d (init %d)", ndraft, g_e->cfg().ndraft);
+  draft_init();
+}
+torch::Tensor dev_bf16(const bf16* p, long rows, long cols) {
+  auto out = torch::empty({rows, cols}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
+  CUDA_CHECK(cudaMemcpyAsync(out.data_ptr(), p, size_t(rows) * cols * 2, cudaMemcpyDeviceToDevice, g_e->stream()));
+  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+  return out;
+}
+// the DFlash2 drafter's last draft() (B sequences, N drafts): what=out → [B·(N+1)][4096] bf16, ids → [B·N][16] int32,
+// unary → [B·N][16] fp32, scores → [B·N][16][16] fp32; aux → the last step's aux rows [rows][5·4096] bf16
+torch::Tensor dfl_t(const std::string& what, int B, int N, int rows) {
+  Dflash* d = g_e->dflash();
+  TORCH_CHECK(d, "dfl_t: no DFlash2 drafter");
+  cudaStream_t s = g_e->stream();
+  auto cp = [&](const void* p, std::vector<int64_t> sh, torch::Dtype dt, size_t bytes) {
+    auto out = torch::empty(sh, torch::dtype(dt).device(torch::kCUDA));
+    CUDA_CHECK(cudaMemcpyAsync(out.data_ptr(), p, bytes, cudaMemcpyDeviceToDevice, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    return out;
+  };
+  if (what == "out") return dev_bf16(d->t_out(), long(B) * (N + 1), 4096);
+  if (what == "ids") return cp(d->t_ids(), {B * N, 16}, torch::kInt32, size_t(B) * N * 16 * 4);
+  if (what == "unary") return cp(d->t_unary(), {B * N, 16}, torch::kFloat32, size_t(B) * N * 16 * 4);
+  if (what == "scores") return cp(d->t_scores(), {B * N, 16, 16}, torch::kFloat32, size_t(B) * N * 256 * 4);
+  if (what == "aux") return dev_bf16(g_e->aux(), rows, long(kDflAux) * 4096);
+  TORCH_CHECK(false, "dfl_t: ", what);
+  return {};
 }
 
 // ---- vision (model/vision.h; server/media.py feed): the tower's embeddings into a prompt step's image / video rows -----
@@ -321,7 +368,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using nogil = py::call_guard<py::gil_scoped_release>;
   m.def("init", &init, py::arg("model"), py::arg("table"), py::arg("rank"), py::arg("head_ip"), py::arg("slots"),
         py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false,
-        py::arg("mtp") = true, py::arg("ndraft") = 5, nogil());
+        py::arg("mtp") = true, py::arg("ndraft") = 5, py::arg("drafter") = "mtp", py::arg("draft_dir") = "", nogil());
+  m.def("drafter_use", &drafter_use, nogil());
+  m.def("drafter", []() { return g_e->drafter() == kDraftDflash ? std::string("dflash") : std::string("mtp"); });
+  m.def("dfl_t", &dfl_t, py::arg("what"), py::arg("B") = 1, py::arg("N") = 7, py::arg("rows") = 0, nogil());
+  m.def("dfl_head", [](bool nv) { g_e->dflash()->t_head(nv); });
+  m.def("dfl_w4", [](bool on) { g_e->dflash()->t_w4(on); });
+  m.def("dfl_ms", []() { return g_e->dflash() ? g_e->dflash()->t_last_ms() : 0.0; });
+  m.def("dfl_mem", []() {  // (weights, work buffers) bytes of the DFlash2 drafter on this rank
+    Dflash* d = g_e->dflash();
+    return std::vector<double>{d ? double(d->weight_bytes()) : 0.0, d ? double(d->work_bytes()) : 0.0};
+  });
+  m.def("mtp_mem", []() {
+    Mtp* d = g_e->mtp();
+    return std::vector<double>{d ? double(d->weight_bytes()) : 0.0, d ? double(d->work_bytes()) : 0.0};
+  });
   m.def("close", &engine_close, nogil());
   m.def("step", &step, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("all_logits"),
         py::arg("rows") = std::vector<int>{}, py::arg("prefill") = -1, py::arg("verify") = false,

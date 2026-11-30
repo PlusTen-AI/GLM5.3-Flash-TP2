@@ -42,6 +42,7 @@
 #include "kernels/kda/kda.h"
 #include "kernels/mla/mla.h"
 #include "kernels/moe/moe.h"
+#include "model/dflash.h"
 #include "model/mtp.h"
 
 namespace glm53f {
@@ -69,9 +70,12 @@ struct EngineCfg {
   long ctx = 32768;       // positions a slot holds at most
   int max_rows = 8192;    // rows a step (the prefill chunk)
   int logit_rows = 64;    // rows a step may return logits for (decode / verify)
-  bool mtp = false;       // make the drafter (model/mtp: its caches are declared with the target's)
+  bool mtp = false;       // make the drafter (its caches are declared with the target's)
   int ndraft = 5;         // drafts a round
+  int drafter = 1;        // which: kDraftMtp (model/mtp), kDraftDflash (model/dflash), kDraftBoth (tests: use_drafter)
+  std::string draft_dir;  // the DFlash2 checkpoint (empty: G53_DFLASH_DIR, else <model_dir>/../GLM-5.3-Flash-DFlash2)
 };
+constexpr int kDraftMtp = 1, kDraftDflash = 2, kDraftBoth = 3;
 
 struct LayerW;  // layer.h
 
@@ -121,6 +125,13 @@ class Engine {
   // bind. draft_init() makes the drafter (server/model.py DRAFTS > 0; after load).
   const bf16* hidden() const { return HN_; }
   Mtp* mtp() { return mtp_; }
+  // the DFlash2 drafter (model/dflash.h): the target's aux rows of the last step [M][5][4096] (the mHC stream entering
+  // layers 6 15 25 34 43, mean of the 4 streams — layer.cc's dfl.aux ops), fed to its context after plain / prefill
+  // steps and with the kept rows of a verify at draft(); which drafter drafts (kDraftBoth: tests switch)
+  Dflash* dflash() { return dfl_; }
+  const bf16* aux() const { return aux_; }
+  int drafter() const { return active_; }
+  void use_drafter(int d);
   Spec* spec = nullptr;  // the round loop the drafter writes q rows into (the binding's)
   std::function<void(const std::vector<SpecSeq*>&)> draft;  // SpecTarget::draft without the drafter (a test's)
   const std::vector<int>& last_ids() const { return ids_; }
@@ -177,6 +188,10 @@ class Engine {
   Lanes lanes_;
   std::vector<std::unique_ptr<LayerW>> L_;
   Mtp* mtp_ = nullptr;          // (owned; only when model/mtp.cc is in the build)
+  Dflash* dfl_ = nullptr;       // (owned)
+  bf16* aux_ = nullptr;         // [max_rows][5][4096] (with dfl_)
+  int b_aux_ = -1;              // its program buffer
+  int active_ = 0;              // the drafter that drafts: kDraftMtp / kDraftDflash (0: none)
   std::vector<MtpRows> mrows_;
   bool mrows_open_ = false;     // mrows_ (the last commit's kept rows) not taken by a draft() yet: the next step feeds them
   // per slot the last row of its last plain / prefill step whose next token was not known (its hidden copy, position;
