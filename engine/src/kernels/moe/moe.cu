@@ -2209,6 +2209,11 @@ void moe_probe_a4(const uint32_t* regs, float* d, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+void moe_poison(const MoeScratch* sc, cudaStream_t s) {
+  const size_t pairs = size_t(sc->max_pf) * kTopK;
+  CUDA_CHECK(cudaMemsetAsync(sc->phq, 0xFF, pairs * (kI / 2), s));
+  CUDA_CHECK(cudaMemsetAsync(sc->phs, 0xFF, pairs * (kI / 16), s));
+}
 void moe_last_xq(const MoeScratch* sc, const uint8_t** xq, const uint8_t** xs) {
   *xq = sc->last_kind == kDec ? sc->dxq : sc->pxq;
   *xs = sc->last_kind == kDec ? sc->dxs : sc->pxs;

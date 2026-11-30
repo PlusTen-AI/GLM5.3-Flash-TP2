@@ -16,7 +16,8 @@ experts for gate/up and for down), random bf16 rows and router. Decoder format f
           and the down + combine stage alone, before → after P614) vs the floor: bytes = distinct experts × the
           expert block (expanded / compressed) + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096 + 4096·1024) at
           the FP4 mma.sync rate (402 TFLOPS, measured on GB10) + router at 101 (bf16); floor = max; kDec: µs to the plan
-usage: python3 engine/tests/test_moe.py [ref batch chunk patch ms | ms:<M,…>]"""
+usage: python3 engine/tests/test_moe.py [ref batch chunk patch | patch:<name> | ms | ms:<M,…> [new]]
+  (new: the prefill points' newest patch off → on only, everything else on)"""
 import os
 import sys
 
@@ -254,35 +255,39 @@ def main(parts):
               f"read-modify-write 4 / 8 / 16 MiB: {r[2]:.0f} / {r[3]:.0f} / {r[4]:.0f} GB/s", flush=True)
 
     hx = None
-    if "patch" in parts or any(p_.startswith("ms") for p_ in parts):  # the expanded-scale experts (P611 off at alloc), for the base side
+    if (("patch" in parts or any(p_.startswith("patch:moe_scale4") for p_ in parts)) or
+            (any(p_.startswith("ms") for p_ in parts) and "new" not in parts)):  # the expanded-scale experts (P611 off at alloc), for the base side
         m.set_patch("moe_scale4", False)
         hx = make(m, W, 1)
         m.set_patch("moe_scale4", True)
     sh8 = (torch.randn(8192, H, device="cuda", generator=g) * 0.1).to(torch.bfloat16)
 
-    if "patch" in parts:  # this family's patches: on == off (the base), bitwise, on the regimes they change
-        # P611 (a load-time layout): experts packed with the expanded scales (hx) vs the compressed ones (h4)
-        bx_, (bc, esc) = m.bytes(hx)[0], m.bytes(h4)
-        bad = []
-        for kind, M in ((0, 1), (0, 6), (0, 24), (0, 64), (1, 4096), (1, 8192)):
-            xx, ss = x8[:M].contiguous(), sh8[:M].contiguous()
-            o0, _, _ = m.forward(hx, sc, kind, xx, ss)
-            o1, _, _ = m.forward(h4, sc, kind, xx, ss)
-            if not torch.equal(o0, o1):
-                bad.append(f"{'dec' if kind == 0 else 'pf'} M {M}: {int((o0 != o1).any(1).sum())} rows differ")
-        ok = not bad
-        ok_all &= ok
-        print(f"[patch] {'OK' if ok else 'FAIL'} moe_scale4 compressed == expanded scales bitwise at kDec M 1, 6, 24, 64 · "
-              f"kPrefill 4096, 8192 · experts {bx_ / 2**30:.3f} → {bc / 2**30:.3f} GiB ({int(esc)} escaped super-chunks)"
-              + (" · " + "; ".join(bad) if bad else ""))
+    only_p = [p_[6:] for p_ in parts if p_.startswith("patch:")]  # patch:<name> = that patch's check only
+    if "patch" in parts or only_p:  # this family's patches: on == off (the base), bitwise, on the regimes they change
+        if not only_p or "moe_scale4" in only_p:  # P611 (a load-time layout): expanded (hx) vs compressed (h4) scales
+            bx_, (bc, esc) = m.bytes(hx)[0], m.bytes(h4)
+            bad = []
+            for kind, M in ((0, 1), (0, 6), (0, 24), (0, 64), (1, 4096), (1, 8192)):
+                xx, ss = x8[:M].contiguous(), sh8[:M].contiguous()
+                o0, _, _ = m.forward(hx, sc, kind, xx, ss)
+                o1, _, _ = m.forward(h4, sc, kind, xx, ss)
+                if not torch.equal(o0, o1):
+                    bad.append(f"{'dec' if kind == 0 else 'pf'} M {M}: {int((o0 != o1).any(1).sum())} rows differ")
+            ok = not bad
+            ok_all &= ok
+            print(f"[patch] {'OK' if ok else 'FAIL'} moe_scale4 compressed == expanded scales bitwise at kDec M 1, 6, 24, 64 · "
+                  f"kPrefill 4096, 8192 · experts {bx_ / 2**30:.3f} → {bc / 2**30:.3f} GiB ({int(esc)} escaped super-chunks)"
+                  + (" · " + "; ".join(bad) if bad else ""))
         for name, kind, Ms in PATCHES:
+            if only_p and name not in only_p:
+                continue
             bad = []
             for M in Ms:
                 xx, ss = x8[:M].contiguous(), sh8[:M].contiguous()
                 m.set_patch(name, False)
-                o0, i0, _ = m.forward(h4, sc, kind, xx, ss)
+                o0, i0, _ = m.forward(h4, sc, kind, xx, ss, True)  # outputs poisoned (NaN) before the call
                 m.set_patch(name, True)
-                o1, i1, _ = m.forward(h4, sc, kind, xx, ss)
+                o1, i1, _ = m.forward(h4, sc, kind, xx, ss, True)
                 if not (torch.equal(o0, o1) and torch.equal(i0, i1)):
                     bad.append(f"M {M}: {int((o0 != o1).any(1).sum())} rows differ")
             ok = not bad
@@ -301,10 +306,14 @@ def main(parts):
                 continue
             xx = x8[:M].contiguous()
             pn = ["moe_dec_route"] if kind == 0 else ["moe_pf_t128", "moe_pf_router2"]
-            nw = [] if kind == 0 else ["moe_pf_hg"]  # this batch's patches (off in the first columns)
+            nw = [] if kind == 0 else ["moe_pf_hg"]  # the newest patches (off in the first columns)
             res, plan = [], []
             cols = [("base", hx, False, 0), ("+" + " +".join(pn), hx, True, 0), ("+ moe_scale4", h4, True, 0)]
             cols += [("+ " + nw_, h4, True, i + 1) for i, nw_ in enumerate(nw)]
+            if "new" in parts:  # new: only the newest patch, off → on with everything else on (earlier columns: records)
+                if not nw:
+                    continue
+                cols = [("all on − " + nw[-1], h4, True, len(nw) - 1), ("+ " + nw[-1], h4, True, len(nw))]
             for label, hh, on, k in cols:
                 for p_ in pn:
                     m.set_patch(p_, on)
@@ -316,10 +325,10 @@ def main(parts):
                 if kind == 0:
                     m.forward(hh, sc, kind, xx)
                     plan.append(m.phases(sc)[4])
-            if nw:  # the down + combine stage alone (stage events), before → after this batch's patches
+            if nw and "new" not in parts:  # the down + combine stage alone (stage events), before → after the newest patch
                 fl = torch.empty(32 << 20, device="cuda")
                 dn = []
-                for k in (0, len(nw)):
+                for k in (len(nw) - 1, len(nw)):
                     for i, nw_ in enumerate(nw):
                         m.set_patch(nw_, i < k)
                     t = []
@@ -329,7 +338,7 @@ def main(parts):
                         if i:
                             t.append(r[2])
                     dn.append(sorted(t)[2])
-                print(f"[ms] prefill M {M} down + combine stage: {dn[0]:.3f} → {dn[1]:.3f} ms", flush=True)
+                print(f"[ms] prefill M {M} down + combine stage: {dn[0]:.3f} → {dn[1]:.3f} ms (+ {nw[-1]})", flush=True)
             fx, ks = floor_ms(M, nd)
             fc, _ = floor_ms(M, nd, ebc)
             print(f"[ms] W4A4 {name} M {M} ({nd} experts): " + " · ".join(f"{l} {t:.3f}" for l, t in res) +

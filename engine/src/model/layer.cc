@@ -95,6 +95,16 @@ void Engine::build_program() {
     const GemmOut o{&L, y, ldy, kEpiBf16};
     gemm(kind, o, GemmAct{x, ldx}, n, w, s);
   };
+  // P628 (kernels/gemm): prefill — dsa.o's FP8-block activation written by the V-space merge (gemm_act_quant's
+  // bytes) in V's own rows, [e4m3 8192 | fp32 scales 64] in a row's 16 KiB (no bf16 V; V is read by dsa.o only), instead
+  // of a bf16 V and a gemm_act_quant launch. Both ops check the switch in the same step: runtime toggles are exact.
+  auto pq_dsa = [this] { return prefill_ && patch::on(patch::gemm_pq_dsa); };
+  auto vq_act = [](bf16* v, int r0) {
+    GemmAct a{};
+    uint8_t* row = reinterpret_cast<uint8_t*>(v + size_t(r0) * 8192);
+    a.q = row, a.qs = row + 8192, a.ldq = 8192 * 2, a.ldqs = 8192 * 2 / 4;
+    return a;
+  };
 
   // ---- the attention-side taps at a layer's start, the FFN side's after its mixer
   auto tap_in = [this](const PCtx& c, const char* side) {
@@ -435,6 +445,13 @@ void Engine::build_program() {
           const bf16* own = b.OLAT + size_t(c.r0) * 64 * 256 + size_t(r) * 32 * 256;
           const bf16* peer = b.QX + size_t(c.r0) * 64 * 512 + size_t(1 - r) * 32 * 256;
           const long lo = 64L * 256, lp = 64L * 512;
+          if (pq_dsa()) {  // P628: V's rows as dsa.o's quantized activation (no bf16 V)
+            const GemmAct q = vq_act(b.V, c.r0);
+            mla_merge_v(r ? peer : own, r ? lpeer : lown, r ? own : peer, r ? lown : lpeer, r ? lp : lo, r ? lo : lp, 64,
+                        c.n, nullptr, 0, c.s, const_cast<uint8_t*>(q.q), static_cast<float*>(const_cast<void*>(q.qs)),
+                        q.ldq, q.ldqs);
+            return;
+          }
           mla_merge_v(r ? peer : own, r ? lpeer : lown, r ? own : peer, r ? lown : lpeer, r ? lp : lo, r ? lo : lp, 64,
                       c.n, b.V + size_t(c.r0) * 8192, 8192, c.s);
           return;
@@ -463,7 +480,10 @@ void Engine::build_program() {
       POp o = op("dsa.o", {b.bV}, {b.bO}, Rows::kCols);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        gemm1(gk(), W(c).dso, b.O + size_t(c.r0) * H, H, b.V + size_t(c.r0) * 8192, 8192, c.n, ws(c), c.s);
+        if (pq_dsa())  // P628: V quantized by mla.merge
+          gemm(gk(), GemmOut{&W(c).dso, b.O + size_t(c.r0) * H, H, kEpiBf16}, vq_act(b.V, c.r0), c.n, ws(c), c.s);
+        else
+          gemm1(gk(), W(c).dso, b.O + size_t(c.r0) * H, H, b.V + size_t(c.r0) * 8192, 8192, c.n, ws(c), c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->dso, v); };
       o.pdl = pdl_on();

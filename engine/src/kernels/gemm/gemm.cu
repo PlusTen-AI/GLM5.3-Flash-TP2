@@ -15,6 +15,7 @@
 #include "kernels/gemm/gemm_fmt.cuh"
 #include "kernels/gemm/gemm_dec.cuh"
 #include "kernels/gemm/gemm_pf.cuh"
+#include "kernels/gemm/gemm_pffb.cuh"
 // clang-format on
 
 namespace glm53f {
@@ -232,6 +233,19 @@ void pf_mx_launch(const gpf::Args& a, cudaStream_t s) {  // P624
   const int nblk = (full * gpf::GM + last) * a.ntiles;
   launch_cfg(reinterpret_cast<const void*>(fn), dim3(nblk), dim3(gpf::pmx::NTH), gpf::pmx::SMEM, s, 1, args);
 }
+template <bool B, bool LATE>
+void pf_fb2_launch(const gpf::Args& a, cudaStream_t s) {  // P627
+  auto* fn = B ? gpf::k_pffb<LATE> : gpf::k_pffa<LATE>;
+  constexpr int smem = B ? gpf::PfbCfg::SMEM : gpf::PfaCfg::SMEM;
+  static bool init = (opt_in(fn, smem), true);
+  (void)init;
+  gpf::Args aa = a;
+  void* args[] = {&aa};
+  const int full = a.mtiles / gpf::GM, last = a.mtiles - full * gpf::GM;
+  const int nblk = (full * gpf::GM + last) * a.ntiles;
+  launch_cfg(reinterpret_cast<const void*>(fn), dim3(nblk), dim3(B ? gpf::PfbCfg::NTH : gpf::PfaCfg::NTH), smem, s, 1,
+             args);
+}
 // tile configs (rows × tokens) — same bits whatever the tile. mxfp8 W8A16 / W8A8 (no stage accumulator): 0 = 128 ×
 // 128, 4 warps of 64 × 64, one k32 block a stage, 3 stages, the epilogue in 2 passes (≤ 37 KB: 2 CTAs an SM); 1 = 128 ×
 // 64 (≤ 512 rows); 4 = P620: 0's tile with 5 stages (44 KB, still 2 CTAs an SM). fp8b: 0 = 1 = 128 × 64, 4 warps of
@@ -240,20 +254,23 @@ void pf_mx_launch(const gpf::Args& a, cudaStream_t s) {  // P624
 // stages of 128 k (a 128-k group a stage, the promotion at its end; rows swizzled, fmt_fp8b_sw; 49 KB: 2 CTAs an SM),
 // 8 = its kEpiGluQ form 256 × 64 of 8 warps in 2 stages of 128 k (1 CTA an SM). 3 = tests: the 8-warp 128 × 128 tile
 // of 64 × 32 warp tiles; 5 = P624 (mxfp8_a8): 0's tile and chains in ERNIE P103's form (gemm_pf.cuh k_pfmx: 3 stages
-// of 64 k, scale words in registers). Measured 11-30 (M 4096, one GPU, the act quant launch included): patches.def
-// P620 / P621 / P624.
+// of 64 k, scale words in registers). P627 (fp8b but kEpiGluQ, gemm_pffb.cuh): 10 = 128 × 64 of 4 warps (64 × 32) in 4
+// stages of 64 k; 12 (n ≥ 8192, k ≤ 2048: q_b) = 128 × 128 of 4 warps (64 × 64, the group in quarters). Measured 11-30
+// (one GPU): patches.def P620 / P621 / P624 / P627.
 int g_pf_force = -1;  // tests
 int pf_cfg(int fmt, const GemmOut& o, int M) {
   if (g_pf_force >= 0) return g_pf_force;
   const bool glq = o.epi == kEpiGluQ && fmt == kGemmFp8b;
   if (M > 512 && fmt == kGemmMxfp8A8 && patch::on(patch::gemm_pf_mx2)) return 5;
   if (M > 512 && fmt == kGemmMxfp8A8 && patch::on(patch::gemm_pf_mx)) return 4;
+  if (M > 512 && fmt == kGemmFp8b && !glq && patch::on(patch::gemm_pf_fb2))
+    return o.L->n >= 8192 && o.L->k <= 2048 ? 12 : 10;
   if (M > 512 && fmt == kGemmFp8b && patch::on(patch::gemm_pf_fb)) return glq ? 8 : 9;
   return glq ? 2 : M > 512 ? 0 : 1;
 }
 void pf_tile(int fmt, int cfg, int& BN, int& BM) {
   BN = cfg == 2 || cfg == 8 ? 256 : 128;
-  BM = fmt != kGemmFp8b ? (cfg == 1 ? 64 : 128) : (cfg == 3 ? 128 : 64);
+  BM = fmt != kGemmFp8b ? (cfg == 1 ? 64 : 128) : (cfg == 3 || cfg == 12 ? 128 : 64);
 }
 template <class P, bool LATE>
 void pf_dispatch(int cfg, const gpf::Args& a, cudaStream_t s) {
@@ -263,6 +280,8 @@ void pf_dispatch(int cfg, const gpf::Args& a, cudaStream_t s) {
     if (cfg == 3) return pf_launch<P, 128, 128, 4, 64, 4, 1, LATE>(a, s);
     if (cfg == 8) return pf_launch<gk::fmt_fp8b_sw, 256, 64, 2, 128, 4, 1, LATE>(a, s);
     if (cfg == 9) return pf_launch<gk::fmt_fp8b_sw, 128, 64, 2, 128, 4, 1, LATE>(a, s);
+    if (cfg == 10) return pf_fb2_launch<false, LATE>(a, s);
+    if (cfg == 12) return pf_fb2_launch<true, LATE>(a, s);
   } else {
     if (cfg == 0) return pf_launch<P, 128, 128, 3, 32, 8, 2, LATE>(a, s);
     if (cfg == 1) return pf_launch<P, 128, 64, 3, 32, 4, 1, LATE>(a, s);
@@ -491,7 +510,9 @@ void gemm(int kind, const GemmOut* outs, int n, const GemmAct& act, int M, GemmW
     if (!act.x || act.ldx % 8) qlog::fail("gemm", "mxfp8: bf16 activation (ldx %% 8)");
     src.x = reinterpret_cast<const uint8_t*>(act.x), src.ldx = (long)act.ldx * 2;
   } else if (act.q) {
-    src.x = act.q, src.ldx = act.ldq, src.xs = static_cast<const float*>(act.qs), src.ldxs = act.ldq / 128;
+    if (act.ldq % 16 || !act.qs) qlog::fail("gemm", "quantized activation: ldq %d (%% 16), qs", act.ldq);
+    src.x = act.q, src.ldx = act.ldq, src.xs = static_cast<const float*>(act.qs);
+    src.ldxs = act.ldqs > 0 ? act.ldqs : act.ldq / 128;
   } else {
     if (!act.x || act.ldx % 8) qlog::fail("gemm", "fp8b: bf16 or quantized activation");
     whole = kind == kGemmDec && M <= 8;
@@ -556,7 +577,7 @@ const char* gemm_path(int kind, const GemmLin& L, int M, int epi) {
              whole ? ", act quant in the CTA" : "");
   } else {
     GemmOut o;
-    o.epi = epi;
+    o.L = &L, o.epi = epi;
     const int c = pf_cfg(L.fmt, o, M);
     int BN, BM;
     pf_tile(L.fmt, c, BN, BM);

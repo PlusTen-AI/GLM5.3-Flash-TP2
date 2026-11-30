@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <vector>
 
@@ -91,11 +92,14 @@ void scratch_free(int h) {
   Ss.erase(h);
 }
 
-// x [M,4096] bf16 → (out [M,4096], ids [M,8], w [M,8]); shared: optional [M,4096] bf16
-std::vector<torch::Tensor> forward(int h, int sh, int kind, torch::Tensor x, c10::optional<torch::Tensor> shared) {
+// x [M,4096] bf16 → (out [M,4096], ids [M,8], w [M,8]); shared: optional [M,4096] bf16; poison: out (NaN) and the
+// prefill h scratch (0xFF) filled before the call (an element the call does not write fails a comparison)
+std::vector<torch::Tensor> forward(int h, int sh, int kind, torch::Tensor x, c10::optional<torch::Tensor> shared,
+                                   bool poison) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 && x.size(1) == mo::kH && x.is_contiguous());
   const int M = x.size(0);
-  auto out = torch::empty_like(x);
+  auto out = poison ? torch::full_like(x, std::numeric_limits<float>::quiet_NaN()) : torch::empty_like(x);
+  if (poison) mo::moe_poison(Ss.at(sh), cur());
   auto ids = torch::empty({M, mo::kTopK}, x.options().dtype(torch::kInt32));
   auto w = torch::empty({M, mo::kTopK}, x.options().dtype(torch::kFloat32));
   const glm53f::bf16* sp = nullptr;
@@ -175,7 +179,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("last_xq", &last_xq);
   m.def("scratch", &scratch);
   m.def("scratch_free", &scratch_free);
-  m.def("forward", &forward, py::arg("h"), py::arg("sh"), py::arg("kind"), py::arg("x"), py::arg("shared") = py::none());
+  m.def("forward", &forward, py::arg("h"), py::arg("sh"), py::arg("kind"), py::arg("x"), py::arg("shared") = py::none(),
+        py::arg("poison") = false);
   m.def("logits", &logits);
   m.def("distinct", &distinct);
   m.def("phases", &phases);

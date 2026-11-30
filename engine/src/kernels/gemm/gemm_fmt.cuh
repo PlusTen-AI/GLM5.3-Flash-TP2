@@ -74,6 +74,19 @@ __device__ __forceinline__ void mma_e4m3(float (&d)[4], uint32_t a0, uint32_t a1
         "r"(kUnit), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
+// D = A · B + 0 (unit block scales): a 128-k group's first MMA into a stage accumulator — the base's chain from 0
+// (fmt_fp8b: the stage zeroed, then mma_e4m3) without the zeroing: the same C value, the same bits
+__device__ __forceinline__ void mma_e4m3_z(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                           uint32_t b1) {
+  constexpr uint32_t kUnit = 0x7F7F7F7Fu;
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13},{%14},{%15,%16},{%17},{%18,%19};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.f), "f"(0.f), "f"(0.f), "f"(0.f), "r"(kUnit),
+        "h"((uint16_t)0), "h"((uint16_t)0), "r"(kUnit), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
 // D += A · B with ue8m0 block scales per 32 k: sfa = the scale of A row g + 8·(lane & 1), sfb = that of B column g
 // (scale_vec::1X, byte / thread selectors 0 — the layout DeepSeekV4.1-Flash-Pico measured on GB10, ERNIE mma.cuh)
 __device__ __forceinline__ void mma_mx(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
@@ -106,6 +119,31 @@ __device__ __forceinline__ uint32_t act_q(float x, float s) {
   const float q = fminf(fmaxf(__fdiv_rn(x, s), -kQMax), kQMax);
   return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
 }
+// The fp8b activation quantization written by a producer kernel (P628: no gemm_act_quant launch): one 128-group
+// held by LG = 128 / E aligned consecutive lanes of a warp, E values a lane in k order (the producer's bf16 outputs as
+// floats) — gemm_act_quant's arithmetic (k_act_q8: amax from kQEps over |x|, act_scale, act_q): max is exact, so the
+// lane split changes nothing — the same bytes. q: the lane's E bytes; qs: the group's scale (the group's first lane).
+// Every lane of the warp calls it (shuffles).
+template <int E>
+__device__ __forceinline__ void act_q8_group(const float (&v)[E], uint8_t* q, float* qs) {
+  constexpr int LG = 128 / E;
+  static_assert(E == 4 || E == 8 || E == 16, "4, 8 or 16 values a lane");
+  float m = kQEps;
+#pragma unroll
+  for (int i = 0; i < E; i++) m = fmaxf(m, fabsf(v[i]));
+#pragma unroll
+  for (int o = LG / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const float s = act_scale(m);
+  uint32_t w[E / 4];
+#pragma unroll
+  for (int j = 0; j < E / 4; j++)
+    w[j] = act_q(v[4 * j], s) | act_q(v[4 * j + 1], s) << 8 | act_q(v[4 * j + 2], s) << 16 | act_q(v[4 * j + 3], s) << 24;
+  if constexpr (E == 16) *reinterpret_cast<uint4*>(q) = make_uint4(w[0], w[1], w[2], w[3]);
+  else if constexpr (E == 8) *reinterpret_cast<uint2*>(q) = make_uint2(w[0], w[1]);
+  else *reinterpret_cast<uint32_t*>(q) = w[0];
+  if ((threadIdx.x & (LG - 1)) == 0) *qs = s;
+}
+
 // MXFP8 activation quantization, upstream vLLM _mxfp8_e4m3_quantize_torch (U:model_executor/layers/quantization/
 // utils/mxfp8_utils.py, the torch path; on GB10 upstream calls FlashInfer's mxfp8_quantize instead, outside our refs):
 // per 32 elements amax = max(|x|, FLT_MIN); sb = clamp(ceil(log2(amax · fl(1/448))) + 127, 0, 254) (torch divides a

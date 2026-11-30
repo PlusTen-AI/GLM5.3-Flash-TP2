@@ -109,13 +109,16 @@ void gemm_free(GemmLin& L);
 
 // The activation of a call: bf16 x [M, ldx] (mxfp8 always; fp8b / mxfp8_a8: quantized by the call), or an already
 // quantized one — q e4m3 [M, ldq] with qs fp8b fp32 [M, ldq / 128] / mxfp8_a8 ue8m0 [M, ldq / 32] (4 bytes a token a
-// 128-k group either way; e.g. a kEpiGluQ output).
+// 128-k group either way; e.g. a kEpiGluQ output, or the V-space merge's P628 rows). ldqs: the scale rows' stride in
+// 4-byte words when not ldq / 128 (a row [q k bytes | qs k / 32 bytes] in one buffer: ldq = ldqs · 4 = its row
+// bytes, qs = q + k; ldq % 16 == 0).
 struct GemmAct {
   const bf16* x = nullptr;
   int ldx = 0;
   const uint8_t* q = nullptr;
   const void* qs = nullptr;
   int ldq = 0;
+  int ldqs = 0;  // 0: ldq / 128
 };
 struct GemmOut {
   const GemmLin* L = nullptr;

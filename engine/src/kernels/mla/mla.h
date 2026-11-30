@@ -169,8 +169,11 @@ void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long l
 // partials of this rank's heads: p_r rows [M] at stride ldp_r elements, 32 × 256 bf16 each, l_r as mla_merge; fp32,
 // rank order, mla_merge's formula → o [M][ldo] bf16 (head h at cols 256h …: o_proj's input). The engine's prefill
 // chunks under the position split take this path (layer.cc mla.vuph / mla.merge; kv_b whole on every rank).
+// q (P628, kernels/gemm; nullable): the merged bf16 rows also as o_proj's FP8-block activation — e4m3 q [M][ldq] bytes
+// + fp32 qs [M][ldqs] words a 128-col group, gemm_act_quant's bytes of the bf16 o; o may then be null (not written).
 void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp0, long ldp1, long ldl,
-                 int M, bf16* o, long ldo, cudaStream_t s);
+                 int M, bf16* o, long ldo, cudaStream_t s, uint8_t* q = nullptr, float* qs = nullptr, long ldq = 0,
+                 long ldqs = 0);
 
 // The step's cache rows: kvn [M][ldk] bf16 (kv_a_layernorm output, cols 0…511) → token pos[m] of slot[m], the rows this
 // rank owns (fp8: upstream's quantization, above)
