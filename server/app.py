@@ -3,12 +3,14 @@
 reasoning_content / content / tool_calls deltas; `stream_options.include_usage` adds a usage chunk; usage carries
 prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read again — a slot's history continued, or a
 prefix checkpoint restored). A dropped client cancels its request. Parameters the engine does not implement (logprobs,
-n > 1, guided decoding) are refused with 400 rather than silently ignored."""
+n > 1, guided decoding) are refused with 400 rather than silently ignored. Image / video parts are fetched, decoded and
+preprocessed (server/media.py) in worker threads, off the event loop: the other requests' streams go on meanwhile."""
 import asyncio
 import hmac
 import json
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -78,6 +80,10 @@ UNSUPPORTED = {
     "response_format": (None, "response_format json_object / json_schema is unavailable on this server (no guided "
                               "decoding)"),
 }
+# requests whose images / video are prepared at once (each spreads its own parts over threads in media.Media.items; at
+# most media.MAX_VIDEOS clips decode at once, all requests — as one request could when this ran on the event loop)
+MEDIA_THREADS = 2
+BIG_BODY = 8 << 20  # a request body this large (media as data: URLs) is parsed in a thread, off the event loop
 ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundError", 499: "BadRequestError",
             500: "InternalServerError", 503: "ServiceUnavailableError"}
 
@@ -85,6 +91,17 @@ ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundEr
 def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     think_cfg = think_cfg or {}
     app = FastAPI()
+    media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
+
+    async def parse(raw):
+        return json.loads(raw) if len(raw) < BIG_BODY else await asyncio.to_thread(json.loads, raw)
+
+    async def encode(rd):
+        """chat.encode_chat(rd); a render with image / video parts is fetched, decoded and preprocessed there
+        (server/media.py), in the media threads — the event loop keeps serving the other requests meanwhile."""
+        if not getattr(rd, "media", ()):
+            return chat.encode_chat(rd)
+        return await asyncio.get_running_loop().run_in_executor(media_pool, chat.encode_chat, rd)
 
     def err(code, msg, param=None):
         """vLLM's error body: {"error": {message, type, param, code}}."""
@@ -291,12 +308,12 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         """vLLM's /tokenize: {prompt} or {messages, tools, chat_template_kwargs, add_generation_prompt} →
         {count, max_model_len, tokens, token_strs}."""
         try:
-            b = await req.json()
+            b = await parse(await req.body())
             if "messages" in b:
                 thinking, level = thinking_mode(b)
                 rd = chat.render(normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking, level,
                                  b.get("chat_template_kwargs"), add_generation_prompt=b.get("add_generation_prompt", True))
-                ids = chat.encode_chat(rd)
+                ids = await encode(rd)
             else:
                 ids = chat.encode(str(b["prompt"]))
         except (TemplateError, ValueError, KeyError, TypeError) as e:
@@ -318,7 +335,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         raw = await req.body()
         th.append(time.time())
         try:
-            b = json.loads(raw)
+            b = await parse(raw)
         except ValueError as e:
             return err(400, f"invalid JSON body: {e}")
         th.append(time.time())
@@ -333,7 +350,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             rd = chat.render(normalize_messages(b["messages"]), tl, thinking, level, kw)
             thinking = rd.reasoning  # the reply starts inside <think> (not when continuing a raw last assistant turn)
             th.append(time.time())
-            prompt = chat.encode_chat(rd)
+            prompt = await encode(rd)
             n_prompt = len(prompt)
             th.append(time.time())
             # tool_choice required / named: the reply starts with a call (vLLM: a grammar from the first token, or right

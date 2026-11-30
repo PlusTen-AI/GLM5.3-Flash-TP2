@@ -18,8 +18,10 @@ vLLM's Rust frontend runs for this model (vLLM main @ 1b9e16f, rust/Cargo.toml; 
 Patch rows are bytes [P, 1176] (per temporal group, per 2×2 merged block row-major, per sub-patch: 3 channels × 2 frames
 × 14 × 14), zero past the content; the engine normalizes on device with `Media.norm_table()` (f32, smg's rounding).
 Video frames are decoded by NVIDIA DALI on NVDEC (`device="mixed"`: the image's DALI CPU decoder has no H.264);
-a clip it cannot decode is a MediaError (HTTP 400). `python server/media.py --selftest [--clip f.mp4 ...]` checks the
-port against smg's and vLLM's pinned tests."""
+a clip it cannot decode is a MediaError (HTTP 400). The server calls `Media.items` in worker threads (app.py), off the
+event loop; at most MAX_VIDEOS clips are decoded and preprocessed at once, all requests together (NVDEC, ≤ 1 GiB of
+sampled frames each). `python server/media.py --selftest [--clip f.mp4 ...]` checks the port against smg's and vLLM's
+pinned tests."""
 from __future__ import annotations
 
 import base64
@@ -32,6 +34,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -52,6 +55,7 @@ VIDEO_DECODED_BYTES = 1 << 30                  # a clip's sampled RGB frames (DE
 IMAGE_DECODED_BYTES = 512 << 20                # one decoded image (the image crate's allocation limit)
 FETCH_TIMEOUT, VIDEO_FETCH_TIMEOUT = 10.0, 30.0   # seconds, connect to last byte (smg DEFAULT_*FETCH_TIMEOUT)
 _PNG = b"\x89PNG\r\n\x1a\n"
+_VIDEO_SLOTS = threading.BoundedSemaphore(MAX_VIDEOS)   # clips decoded + preprocessed at once, all requests
 
 
 class MediaError(ValueError):
@@ -695,8 +699,11 @@ class Media:
             px = decode_image(fetch(url, IMAGE_BYTES, FETCH_TIMEOUT, self.allow_private))
             patches, grid = preprocess_frames([px], False, self.image)
             return Item(kind, patches, grid, [], _digest(kind, grid, patches))
-        frames, seconds = self.video_frames(fetch(url, VIDEO_BYTES, VIDEO_FETCH_TIMEOUT, self.allow_private), fps)
-        patches, grid = preprocess_frames(frames, True, self.video)
+        data = fetch(url, VIDEO_BYTES, VIDEO_FETCH_TIMEOUT, self.allow_private)
+        with _VIDEO_SLOTS:  # the decoded frames are let go inside
+            frames, seconds = self.video_frames(data, fps)
+            patches, grid = preprocess_frames(frames, True, self.video)
+            del frames
         seconds = _stamps(grid[0], seconds, float(fps or LOADER_FPS), self.video.temporal)
         return Item(kind, patches, grid, seconds, _digest(kind, grid, patches))
 
