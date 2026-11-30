@@ -1,5 +1,5 @@
 """Checks against a running server — no reference data needed, stdlib only (Python >= 3.8), any machine that reaches
-the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,needle]
+the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,media,needle]
                                             [--needle 1000000] [--key KEY]
 
   smoke     /v1/models · /health · chat (non-stream, greedy) · chat stream with thinking (reasoning_content / content
@@ -14,6 +14,9 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
             none and THINK_OFF (the template's own variable, reasoning_effort, sent as none in its kwargs) ·
             on by reasoning_effort low / medium (→ the template's high) / max and none named (reasoning tokens
             shown) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
+  media     test media made here, sent as data: URLs: a 448×224 PNG with a code to read · a second image with another
+            code, the same question → its own code, the first image's rows not reused · a 6 s clip (224×224, 2 fps)
+            showing three digits in turn → the digits in order
   exact     (only when named in --only) four prompts with seeds: alone, all four at once, alone again → the same text
             every time (the engine is deterministic for a seed and batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
@@ -25,17 +28,21 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
 Requests have thinking off (chat_template_kwargs enable_thinking false) unless a case is about thinking.
 One line per case; exit code 1 if any case fails."""
 import argparse
+import base64
 import json
 import random
+import re
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument("url", nargs="?", default="http://127.0.0.1:8888/v1")
-ap.add_argument("--only", default="smoke,api,tools,thinking,needle")
+ap.add_argument("--only", default="smoke,api,tools,thinking,media,needle")
 ap.add_argument("--needle", default="1000000", help="prompt lengths in tokens (approximate; cut to the context)")
 ap.add_argument("--key", default=None, help="the server's API key (server.api_key); sent with every request")
 a = ap.parse_args()
@@ -421,6 +428,165 @@ def thinking():
                           "tokens (see the server's req line: thinking closed (loop)?)")
 
 
+# ---- media --------------------------------------------------------------------------------------------------------
+# Test media made here: an RGB PNG, and an MP4 clip of H.264 Baseline whose every frame is an IDR picture of I_PCM
+# macroblocks (the samples as they are: no prediction, no transform — the simplest stream a decoder reads).
+GLYPHS = {"0": "01110 10001 10011 10101 11001 10001 01110", "1": "00100 01100 00100 00100 00100 00100 01110",
+          "2": "01110 10001 00001 00010 00100 01000 11111", "3": "01110 10001 00001 00110 00001 10001 01110",
+          "4": "00010 00110 01010 10010 11111 00010 00010", "5": "11111 10000 11110 00001 00001 10001 01110",
+          "6": "00110 01000 10000 11110 10001 10001 01110", "7": "11111 00001 00010 00100 01000 01000 01000",
+          "8": "01110 10001 10001 01110 10001 10001 01110", "9": "01110 10001 10001 01111 00001 00010 01100",
+          "C": "01110 10001 10000 10000 10000 10001 01110", "D": "11100 10010 10001 10001 10001 10010 11100",
+          "E": "11111 10000 10000 11110 10000 10000 11111", "O": "01110 10001 10001 10001 10001 10001 01110"}
+
+
+def ink(w, h, text, scale):
+    """w × h rows of 0 / 1 (1 = ink): text in the 5 × 7 font, scale pixels a dot, centred"""
+    x0, y0, rows = (w - (6 * len(text) - 1) * scale) // 2, (h - 7 * scale) // 2, [bytearray(w) for _ in range(h)]
+    for k, ch in enumerate(text):
+        for r, dots in enumerate(GLYPHS.get(ch, "").split()):
+            for c, dot in enumerate(dots):
+                if dot == "1":
+                    x = x0 + (6 * k + c) * scale
+                    for y in range(y0 + r * scale, y0 + (r + 1) * scale):
+                        rows[y][x:x + scale] = b"\x01" * scale
+    return rows
+
+
+def png(w, h, text, scale=7):
+    """an RGB PNG: text in black on white"""
+    raw = b"".join(b"\x00" + b"".join(b"\x00\x00\x00" if v else b"\xff\xff\xff" for v in row)
+                   for row in ink(w, h, text, scale))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+class Bits:
+    """an H.264 RBSP: u(n, v), ue(v), byte-aligned raw bytes (out), → a NAL unit"""
+
+    def __init__(self):
+        self.out, self.acc, self.n = bytearray(), 0, 0
+
+    def u(self, n, v):
+        for i in reversed(range(n)):
+            self.acc, self.n = self.acc << 1 | (v >> i) & 1, self.n + 1
+            if self.n == 8:
+                self.out.append(self.acc)
+                self.acc = self.n = 0
+        return self
+
+    def ue(self, v):
+        k = (v + 1).bit_length()
+        return self.u(k - 1, 0).u(k, v + 1)
+
+    def align(self, stop=False):
+        """zero bits to the byte boundary (after rbsp_stop_one_bit when stop)"""
+        self.u(1, 1) if stop else None
+        while self.n:
+            self.u(1, 0)
+        return self
+
+    def nal(self, head):
+        """header byte + the RBSP with emulation prevention (00 00 then a byte ≤ 3: 03 between)"""
+        out, z = bytearray([head]), 0
+        for b in self.out:
+            if z >= 2 and b <= 3:
+                out.append(3)
+                z = 0
+            out.append(b)
+            z = z + 1 if b == 0 else 0
+        return bytes(out)
+
+
+def box(kind, *parts, full=None):
+    """an MP4 box; full = (version, flags) for a full box"""
+    data = (struct.pack(">I", full[0] << 24 | full[1]) if full else b"") + b"".join(parts)
+    return struct.pack(">I", 8 + len(data)) + kind + data
+
+
+def clip(w, h, texts, fps=2, each=4, scale=20):
+    """an MP4 (w, h multiples of 16): each text black on white for `each` frames, `fps` frames a second"""
+    sps = (Bits().u(8, 66).u(8, 0xC0).u(8, 30).ue(0)  # Baseline (constraint sets 0, 1), level 3.0, sps 0
+           .ue(0).ue(2).ue(1).u(1, 0)                 # frame_num 4 bits, POC type 2 (output = decode order), 1 ref
+           .ue(w // 16 - 1).ue(h // 16 - 1)           # size in macroblocks
+           .u(4, 0b1100).align(stop=True).nal(0x67))  # frames only, direct 8×8, no crop, no VUI
+    pps = (Bits().ue(0).ue(0).u(2, 0).ue(0).ue(0).ue(0).u(3, 0)  # CAVLC, one slice group, no weighted prediction
+           .ue(0).ue(0).ue(0)                                       # QP / QS / chroma offsets 0
+           .u(3, 0b100).align(stop=True).nal(0x68))                 # deblocking control in the slice header
+    luma = bytes([235, 16]) + bytes(254)                            # ink 0 / 1 → Y (video range white / black)
+    samples = []
+    for text in texts:
+        Y = [row.translate(luma) for row in ink(w, h, text, scale)]
+        mbs = [b"".join(bytes(Y[y + i][x:x + 16]) for i in range(16)) + b"\x80" * 128
+               for y in range(0, h, 16) for x in range(0, w, 16)]      # 16 × 16 luma, Cb / Cr 8 × 8 neutral
+        for _ in range(each):
+            b = Bits().ue(0).ue(7).ue(0).u(4, 0).ue(len(samples) % 2)   # first MB, I slice, pps, frame_num, idr id
+            b.u(2, 0).ue(0).ue(1)            # keep prior output, short-term · slice_qp_delta 0 · deblocking off
+            for mb in mbs:
+                b.ue(25).align()             # mb_type I_PCM, pcm_alignment_zero_bits
+                b.out += mb
+            f = b.align(stop=True).nal(0x65)
+            samples.append(struct.pack(">I", len(f)) + f)
+    n, ts, delta = len(samples), 1000, 1000 // fps
+    ftyp = box(b"ftyp", b"isom", struct.pack(">I", 512), b"isomiso2avc1mp41")
+    unity = struct.pack(">9I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
+    avcc = box(b"avcC", bytes([1, 66, 0xC0, 30, 0xFF, 0xE1]), struct.pack(">H", len(sps)), sps, b"\x01",
+               struct.pack(">H", len(pps)), pps)
+    avc1 = box(b"avc1", bytes(6), struct.pack(">H", 1), bytes(16),
+               struct.pack(">HHIIIH", w, h, 0x480000, 0x480000, 0, 1), bytes(32), struct.pack(">Hh", 24, -1), avcc)
+    stbl = box(b"stbl", box(b"stsd", struct.pack(">I", 1), avc1, full=(0, 0)),
+               box(b"stts", struct.pack(">III", 1, n, delta), full=(0, 0)),
+               box(b"stsc", struct.pack(">IIII", 1, 1, n, 1), full=(0, 0)),
+               box(b"stsz", struct.pack(">II", 0, n), *(struct.pack(">I", len(x)) for x in samples), full=(0, 0)),
+               box(b"stco", struct.pack(">II", 1, len(ftyp) + 8), full=(0, 0)))   # mdat's payload, after ftyp
+    minf = box(b"minf", box(b"vmhd", bytes(8), full=(0, 1)),
+               box(b"dinf", box(b"dref", struct.pack(">I", 1), box(b"url ", full=(0, 1)), full=(0, 0))), stbl)
+    mdia = box(b"mdia", box(b"mdhd", struct.pack(">IIIIHH", 0, 0, ts, n * delta, 0x55C4, 0), full=(0, 0)),
+               box(b"hdlr", bytes(4), b"vide", bytes(12), b"VideoHandler\x00", full=(0, 0)), minf)
+    tkhd = box(b"tkhd", struct.pack(">5I", 0, 0, 1, 0, n * delta), bytes(16), unity,
+               struct.pack(">II", w << 16, h << 16), full=(0, 3))
+    mvhd = box(b"mvhd", struct.pack(">5IH", 0, 0, ts, n * delta, 0x10000, 0x100), bytes(10), unity, bytes(24),
+               struct.pack(">I", 2), full=(0, 0))
+    return ftyp + box(b"mdat", *samples) + box(b"moov", mvhd, box(b"trak", tkhd, mdia))
+
+
+def media():
+    def look(part, question):
+        t0 = time.time()
+        c, j = ask([{"role": "user", "content": [part, {"type": "text", "text": question}]}], max_tokens=48,
+                   temperature=0)
+        txt = (j["choices"][0]["message"]["content"] or "") if c == 200 else ""
+        u = j.get("usage") or {}
+        return c, (txt if c == 200 else json.dumps(j)[:150]), u.get("prompt_tokens", 0), \
+            (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0), time.time() - t0
+
+    q = "What is the code written in the image? Reply with the code only."
+    for k, code in enumerate(("4719", "2583")):
+        url = "data:image/png;base64," + base64.b64encode(png(448, 224, "CODE " + code)).decode()
+        c, txt, n, cached, dt = look({"type": "image_url", "image_url": {"url": url}}, q)
+        if not k:
+            say(c == 200 and code in txt, "image",
+                f"448×224 PNG 'CODE {code}': {c} · {txt!r} · prompt {n} · {dt:.2f} s")
+        else:  # the same tokens but the image's 128 rows: reuse must stop before them (its prompt ends after them)
+            say(c == 200 and code in txt and "4719" not in txt and cached <= n - 128, "image 2",
+                f"'CODE {code}', the same question: {c} · {txt!r} · reused {cached} of {n} (≤ {n - 128}: not the first "
+                f"image's rows) · {dt:.2f} s")
+    digits = "386"
+    mp4 = clip(224, 224, digits)
+    url = "data:video/mp4;base64," + base64.b64encode(mp4).decode()
+    c, txt, n, cached, dt = look({"type": "video_url", "video_url": {"url": url}},
+                                 "The video shows one digit at a time. Which digits appear, in order? Reply with the "
+                                 "digits only, separated by commas.")
+    got = re.findall(r"\d", txt) if c == 200 else []
+    seen = [d for i, d in enumerate(got) if not i or d != got[i - 1]]
+    say(c == 200 and "".join(seen) == digits, "video",
+        f"6 s 224×224 2 fps ({len(mp4) // 1024} KiB), {', '.join(digits)} in turn: {c} · {txt!r} · prompt {n} · "
+        f"{dt:.2f} s")
+
+
 # ---- exact --------------------------------------------------------------------------------------------------------
 def exact():
     prompts = ["Describe a lighthouse at night in four sentences.", "List five uses of copper and explain one.",
@@ -511,7 +677,7 @@ def needle():
 
 
 for name, fn in (("key", key), ("smoke", smoke), ("api", api), ("tools", tools), ("thinking", thinking),
-                 ("exact", exact), ("reuse", reuse), ("needle", needle)):
+                 ("media", media), ("exact", exact), ("reuse", reuse), ("needle", needle)):
     if name in only:
         try:
             fn()
