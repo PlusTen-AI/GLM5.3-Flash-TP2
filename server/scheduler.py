@@ -340,7 +340,7 @@ class Scheduler:
 
     def __init__(self, eng, eos, slots, ctx, chunk, think_end=None, loop_guard=True, block=0, kv=None,
                  checkpoints=8, checkpoint_every=8192, prefill_marks=False, copy=False, copy_rows=64, copy_match=8,
-                 vcost=None, decode_chunk=0):
+                 vcost=None, decode_chunk=0, prob_drafts=False):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
         self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
@@ -370,7 +370,7 @@ class Scheduler:
         known = settings.patch_names()
         eng_po = getattr(self.peek, "patch_on", lambda n: False)
         po = lambda n: n in known and bool(eng_po(n))  # noqa: E731
-        self.pdraw = bool(block and po("prob_draft"))
+        self.pdraw = bool(block and (prob_drafts or po("prob_draft")))  # (MODEL: model.PROB_DRAFTS)
         self.conf = getattr(self.peek, "spec_conf", None) if block else None  # a confidence head's logits (MTP: none)
         self.gate = None
         if block and self.conf is not None and po("draft_gate"):
@@ -384,7 +384,14 @@ class Scheduler:
         self.waiting, self.running = [], []
         # running totals (also read by /metrics from the HTTP thread: plain int updates, no lock needed); drafts /
         # draft_tokens / accepted: vLLM's spec_decode_num_drafts / _num_draft_tokens / _num_accepted_tokens
-        self.stats = {"requests": 0, "prompt": 0, "cached": 0, "out": 0, "drafts": 0, "draft_tokens": 0, "accepted": 0}
+        self.stats = {"requests": 0, "prompt": 0, "cached": 0, "out": 0, "drafts": 0, "draft_tokens": 0, "accepted": 0,
+                      # drafter rounds only (not P168 copy rounds), per draft position i: sequence-rounds whose draft i
+                      # was accepted (vLLM's spec_decode_num_accepted_tokens_per_pos) / verified
+                      "acc_pos": [0] * block, "ver_pos": [0] * block,
+                      "slot_pos": {}}  # the same by slot: [sequence-rounds, accepted × block, verified × block]
+        # drafter rounds by verify rows (the engine's GPU-timed round parts, spec_stats): [rounds, sequences, verified
+        # drafts, accepted drafts, ms verify, ms draft (the next round's drafts), ms accept + commit]
+        self.vrows = {}
         # decode steps by sequences: [steps, ms inside the step, ms from this step's start to the next one's (only
         # when no prefill chunk ran in between), steps counted in that wall total]
         self.rstats = {}
@@ -702,17 +709,28 @@ class Scheduler:
         if vc:  # P230: the round's verify lengths (cap k + 1: k drafts, at most k + 1 tokens — what verifying k emits)
             ns = [min(len(d), c - 1) for d, c in zip(ds, caps)]
             ks = vc.lengths([(n, vc.est(f, n)) for n, f in zip(ns, cf)])
-            caps = [min(c, k + 1) for c, k in zip(caps, ks)]
+            # (a sampling sequence's drawn drafts are verified whole by the engine, the cap cutting only what it emits:
+            # P230 leaves those as they are — a shorter cap would verify the same rows and emit fewer tokens)
+            caps = [c if self.pdraw and r.temp > 0 else min(c, k + 1) for r, c, k in zip(rs, caps, ks)]
         nv = [self._nver(r, d, c, cf[i] if cf else ()) for i, (r, d, c) in enumerate(zip(rs, ds, caps))]
-        v0 = self.vstats(False)["verified"] if self.vstats else None
+        e0 = self.vstats(False) if self.vstats else None
         self._flush()
         outs = self.eng.spec_round([r.slot.i for r in rs], True, caps)
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
         x[0] += 1
         x[1] += 1e3 * (time.perf_counter() - t0)
         self._prev = (B, t0)
-        if v0 is not None:  # the engine's own count of the drafts it verified (prob_draft / draft_gate choose them)
-            dv = int(self.vstats(False)["verified"] - v0)
+        if e0 is not None:  # the engine's own count of the drafts it verified (prob_draft / draft_gate choose them)
+            e1 = self.vstats(False)
+            dv = int(e1["verified"] - e0["verified"])
+            y = self.vrows.setdefault(int(e1["rows"] - e0["rows"]), [0, 0, 0, 0, 0.0, 0.0, 0.0])
+            y[0] += 1
+            y[1] += B
+            y[2] += dv
+            y[3] += int(e1["accepted"] - e0["accepted"])
+            y[4] += e1["ms_verify"] - e0["ms_verify"]
+            y[5] += e1["ms_draft"] - e0["ms_draft"]
+            y[6] += e1["ms_accept"] - e0["ms_accept"] + e1["ms_commit"] - e0["ms_commit"]
             if dv != sum(nv):
                 self.vmiss += 1
                 if self.vmiss == 1:
@@ -723,8 +741,18 @@ class Scheduler:
             vc.tick()
             for d, c, f, toks in zip(ds, caps, cf, outs):
                 vc.learn(f, d, min(len(d), c - 1), toks)
+        ap, vp, sa = self.stats["acc_pos"], self.stats["ver_pos"], self.stats["slot_pos"]
         for r, k, toks in zip(rs, nv, outs):
             self._count(k, toks)
+            for i in range(min(k, len(vp))):
+                vp[i] += 1
+            z = sa.setdefault(r.slot.i, [0] + [0] * (2 * len(ap)))  # [sequence-rounds, accepted / verified per position]
+            z[0] += 1
+            for i in range(min(k, len(ap))):
+                z[1 + len(ap) + i] += 1
+            for i in range(min(len(toks) - 1, len(ap))):
+                ap[i] += 1
+                z[1 + i] += 1
             r.slot.hist.append(r.last)
             r.slot.hist += toks[:-1]
             self._take(r, toks)

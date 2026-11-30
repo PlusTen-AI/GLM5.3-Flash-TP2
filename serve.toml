@@ -110,7 +110,9 @@ draft = true
 # the reply is the one it gets without copying; a wrong copy only costs rows. Rounds shared by several requests are
 # never copy rounds. false = drafter rounds only.
 copy = true
-copy_rows = 64          # verify rows of a copy round at most (2 … 64; the engine keeps max(slots × (drafts + 1), this) logit rows)
+# Verify rows of a copy round at most: 2 … 16 (server/model.py VERIFY_ROWS — one sequence's rows in a verify step, the
+# KDA layers' verify records); the engine keeps max(slots × (drafts + 1), this) logit rows.
+copy_rows = 16
 copy_match = 8          # tokens the reply's tail must repeat before a copy is offered (each copy not taken whole doubles it, up to 8×)
 # Verify lengths (patches.verify_cost): each round verifies, for all its sequences together, the drafts with the most
 # expected tokens per ms instead of all — the expected tokens from each draft's acceptance estimate (the drafter's
@@ -118,7 +120,8 @@ copy_match = 8          # tokens the reply's tail must repeat before a copy is o
 # the verify step by its rows (1, 2, 3, … over all the round's sequences; past the list along its last step), draft_ms =
 # the rest of a round (the drafting of the next one, accept, bookkeeping). The MTP has no confidence head: the
 # estimates are by draft position. Measure on TP2 (patch_check.py --vcost); the values below are placeholders.
-# Lossless: only the work a round does changes.
+# Lossless: only the work a round does changes. A sampling request's drafts are drawn from the MTP's distribution and
+# verified whole (server/model.py PROB_DRAFTS): P230 shortens only greedy (temperature 0) sequences' verification.
 verify_ms = [10.0, 11.0]
 draft_ms = 1.0
 

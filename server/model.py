@@ -13,6 +13,15 @@ MAX_CONTEXT = 1048576
 # keeps logits for slots × (DRAFTS + 1) rows. With a drafter the binding has draft_init() (called after INIT_CALLS).
 DRAFTS = 5          # the MTP layer's chain (the official recipe's num_speculative_tokens; tuned later)
 
+# MODEL: rows of one sequence in one verify step at most (the engine's kMaxSeqRows): decode.copy_rows must stay within
+# it. GLM-5.3: 16, the KDA layers' verify records (kernels/kda kKdaRecRows: the last token + up to 15 drafts).
+VERIFY_ROWS = 16
+
+# MODEL: the drafter draws its drafts from its own distribution when a sequence samples (T > 0): the engine verifies
+# such drafts whole (a verify length chosen from their content would bias them) and a round's cap cuts only the emitted
+# tokens (core/spec round). The server's count of verified drafts follows that rule. The MTP: yes.
+PROB_DRAFTS = True
+
 # MODEL: engine binding methods (no arguments) called after eng.init, in this order, before draft_init and the KV pool
 # — through the command link on rank 0 (rank 1 replays them); e.g. host-resident tables, a second weight set.
 INIT_CALLS = ()     # (the drafter is made at init: its caches are declared with the target's)

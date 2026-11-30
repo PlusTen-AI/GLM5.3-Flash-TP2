@@ -36,6 +36,9 @@ import settings  # noqa: E402
 LABEL = "project=glm-5.3-flash"
 SERVE = os.environ.get("G53_CONTAINER") or "glm53f-tp2-plus"  # model-tp<nodes>-engine; the development server runs
 # as glm53f-tp2-plus-dev (G53_CONTAINER), so it never touches a server the model proxy started from the deployed copy
+# The development server (tools/dev.sh: a -dev container) runs each node's development image <image>:dev (the one the
+# development tools use), never built, tagged or copied here; the deployed server the <image>:<Dockerfile sha> one
+DEV = SERVE.endswith("-dev")
 PASS_ENV = ("G53_RDMA_INIT", "G53_RDMA_TIMEOUT_S", "G53_SYNC", "CUDA_LAUNCH_BLOCKING", "NCCL_DEBUG")  # if set here
 SYNC_EXCLUDE = (".git", ".claude", ".venv", "__pycache__", ".DS_Store", "results/raw", "build")
 SCREEN = r"^(.\[36m)?\[[^]]+\]"  # the `[tag] line` screen lines in a container log
@@ -71,7 +74,7 @@ class Ctl:
         w = p["work"]
         self.work = {0: w, 1: (self.repo[1] + w[len(REPO):]) if w.startswith(REPO + os.sep) else w}
         with open(os.path.join(REPO, "docker", "Dockerfile"), "rb") as f:
-            self.tag = f"{p['image']}:{hashlib.sha256(f.read()).hexdigest()[:8]}"
+            self.tag = f"{p['image']}:dev" if DEV else f"{p['image']}:{hashlib.sha256(f.read()).hexdigest()[:8]}"
         self.host = socket.gethostname()
 
     # ---- shell on either node ------------------------------------------------------------------------------------
@@ -260,7 +263,12 @@ class Ctl:
 
     def prepare(self):
         """First start: the image where it is missing, the tensor table when it is missing or the checkpoint changed."""
-        self.build_image()
+        if DEV:
+            miss = [self.node(r) for r in (0, 1) if not self.image_id(r)]
+            if miss:
+                qlog.fail("setup", f"development image {self.tag} missing on {', '.join(miss)} (built by the dev tools)")
+        else:
+            self.build_image()
         self.table()
 
     def image_id(self, rank):
@@ -375,7 +383,10 @@ class Ctl:
             line(ok, f"docker {n}", f"Docker {d.stdout.split()[0]} · NVIDIA container toolkit" if ok else
                  (d.stdout + d.stderr).strip()[-160:] + " (needs Docker for this user and the NVIDIA container toolkit)")
             iid = self.image_id(r)
-            if r == 0:
+            if DEV:
+                line(bool(iid), f"image {n}", self.tag + (f" · {iid[7:19]} (this node's development image)" if iid
+                                                          else " — missing (built by the dev tools)"))
+            elif r == 0:
                 line(True if iid else None, f"image {n}", self.tag + ("" if iid else " — built here on the first start"))
             else:
                 h = self.image_id(0)

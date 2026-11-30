@@ -246,6 +246,21 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                 ("counter", "vllm:spec_decode_num_draft_tokens_total", st.get("draft_tokens", 0)),
                 ("counter", "vllm:spec_decode_num_accepted_tokens_total", st.get("accepted", 0))]
         txt = "".join(f"# TYPE {n.removesuffix('_total')} {t}\n{n}{lab} {v}\n" for t, n, v in rows)
+        ap, vp = list(st.get("acc_pos", ())), list(st.get("ver_pos", ()))  # drafter rounds, per draft position
+        if ap:
+            txt += "# TYPE vllm:spec_decode_num_accepted_tokens_per_pos counter\n" + "".join(
+                f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{model_name="{served}",position="{i}"}} {v}\n'
+                for i, v in enumerate(ap))
+            txt += "".join(f'glm53f_spec_verified_per_pos_total{{position="{i}"}} {v}\n' for i, v in enumerate(vp))
+            n = len(ap)
+            for s, z in sorted(dict(st.get("slot_pos", {})).items()):  # by slot (a stream while it holds the slot)
+                z = list(z)
+                txt += f'glm53f_spec_slot_rounds_total{{slot="{s}"}} {z[0]}\n' + "".join(
+                    f'glm53f_spec_slot_{w}_per_pos_total{{slot="{s}",position="{i}"}} {z[o + i]}\n'
+                    for w, o in (("accepted", 1), ("verified", 1 + n)) for i in range(n))
+        for R, v in sorted(dict(getattr(sched, "vrows", {})).items()):  # drafter rounds by verify rows (GPU-timed)
+            for name, x in zip(("rounds", "seqs", "verified", "accepted", "verify_ms", "draft_ms", "accept_ms"), list(v)):
+                txt += f'glm53f_spec_{name}_total{{rows="{R}"}} {x}\n'
         for B, v in sorted(dict(sched.rstats).items()):
             for name, x in zip(("steps", "engine_ms", "wall_ms", "wall_steps"), v):
                 txt += f'glm53f_decode_{name}_total{{b="{B}"}} {x}\n'
