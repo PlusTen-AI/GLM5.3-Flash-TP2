@@ -132,8 +132,9 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
   };
   if constexpr (WHOLE) {
     static_assert(P::kActQ, "WHOLE: the fp8b prologue");
-    // (row, group) pairs a half-warp each, 8 elements a lane, 4 pairs in flight a half-warp (the official
-    // per_token_group_quant_fp8: 16 threads a group, amax from eps, s = amax / 448, q = e4m3(clamp(x / s)))
+    // (row, 128-k group) pairs a half-warp each, 8 elements a lane, 4 pairs in flight a half-warp — fp8b: the official
+    // per_token_group_quant_fp8 (16 threads a group, amax from eps, s = amax / 448, q = e4m3(clamp(x / s))); mxfp8_a8:
+    // mx_scale / mx_q a 32-group (4 lanes)
     const int hw = tid >> 4, hl = tid & 15, npair = Mv * ng;
     const unsigned hmask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
     for (int p0 = hw; p0 < npair; p0 += 32) {
@@ -153,21 +154,30 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         const int r = p / ng, gi = p - r * ng;
         const uint32_t w4[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
         float f[8];
-        float m = kQEps;
+        float m = P::kActMx ? 0.f : kQEps;
 #pragma unroll
         for (int e = 0; e < 4; e++) {
           f[2 * e] = __uint_as_float(w4[e] << 16), f[2 * e + 1] = __uint_as_float(w4[e] & 0xffff0000u);
           m = fmaxf(m, fmaxf(fabsf(f[2 * e]), fabsf(f[2 * e + 1])));
         }
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(hmask, m, o));
-        const float sc = act_scale(m);
         uint32_t q0 = 0, q1 = 0;
-#pragma unroll
-        for (int e = 0; e < 4; e++) q0 |= act_q(f[e], sc) << (8 * e), q1 |= act_q(f[4 + e], sc) << (8 * e);
         uint8_t* d = ring + gi * STB;
-        *reinterpret_cast<uint2*>(d + r * RB + hl * 8) = make_uint2(q0, q1);
-        if (hl == 0) *reinterpret_cast<float*>(d + XB + r * 4) = sc;
+        if constexpr (P::kActMx) {
+#pragma unroll
+          for (int o = 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(hmask, m, o));
+          const uint32_t sb = mx_scale(m);
+#pragma unroll
+          for (int e = 0; e < 4; e++) q0 |= mx_q(f[e], sb) << (8 * e), q1 |= mx_q(f[4 + e], sb) << (8 * e);
+          if ((hl & 3) == 0) d[XB + r * 4 + (hl >> 2)] = uint8_t(sb);
+        } else {
+#pragma unroll
+          for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(hmask, m, o));
+          const float sc = act_scale(m);
+#pragma unroll
+          for (int e = 0; e < 4; e++) q0 |= act_q(f[e], sc) << (8 * e), q1 |= act_q(f[4 + e], sc) << (8 * e);
+          if (hl == 0) *reinterpret_cast<float*>(d + XB + r * 4) = sc;
+        }
+        *reinterpret_cast<uint2*>(d + r * RB + P::xchunk(r, hl >> 1, RB) * 16 + (hl & 1) * 8) = make_uint2(q0, q1);
       }
     }
     // rows past M: zero bytes and scales
@@ -220,7 +230,8 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         if constexpr (P::WSB > 0) sc = *reinterpret_cast<const uint16_t*>(wsc + kb * P::WSB + 2 * g);
         const typename P::AF A = P::a_frag(wa, sc);
 #pragma unroll
-        for (int nt = 0; nt < NT; nt++) P::mma(P::kStage ? sa[nt] : acc[nt], A, P::b_frag(st, nt * 8 + g, RB, i, t));
+        for (int nt = 0; nt < NT; nt++)
+          P::mma(P::kStage ? sa[nt] : acc[nt], A, P::b_frag(st, nt * 8 + g, RB, i, t, st + XB, i));
       }
       if constexpr (!P::kStage) continue;
       float sw = 0.f;

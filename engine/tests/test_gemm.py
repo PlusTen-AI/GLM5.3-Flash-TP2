@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """test_gemm.py — the format GEMMs (engine/src/kernels/gemm) on the GLM-5.3-Flash per-rank shapes (TP2), random weights
 quantized the checkpoint's way (MXFP8 e4m3 · ue8m0 [1, 32]; FP8 block e4m3 · fp32 [128, 128]).
-  python3 engine/tests/test_gemm.py [--build] [--no-time] [--only name,…]
+  python3 engine/tests/test_gemm.py [--build] [--no-time] [--only name,…] [--fmt a8,fp8b,w8a16]
+MXFP8 layers run W8A8 (mxfp8_a8: the activation MXFP8 as upstream's _mxfp8_e4m3_quantize_torch, emulated below);
+the W8A16 policy is kept and tested with --fmt w8a16.
 Per shape (one run each, brief's scope):
-  1. vs torch (fp32, TF32 off) of the official op: mxfp8 x · dequant(W)ᵀ; fp8b the official per-token-group activation
-     quantization (our act quant must be bitwise the torch one), then Σ_g (q_x,g · q_w,gᵀ) · sa · sw — bf16 outputs within
-     1 bf16 ulp of bf16(ref) (fp32: rel 1e-5), at M 1 (decode), 64 (mid), 4096 (prefill); SwiGLU through the same ref
+  1. vs torch (fp32, TF32 off) of the official op: W8A16 x · dequant(W)ᵀ; W8A8 dequant(mxfp8(x)) · dequant(W)ᵀ; fp8b the
+     official per-token-group activation quantization then Σ_g (q_x,g · q_w,gᵀ) · sa · sw — our activation
+     quantizations bitwise the torch ones; outputs within the bound at M 1 (decode), 64 (mid), 4096 (prefill); the
+     SwiGLU epilogue vs torch on our own h; its fused next quantization bitwise the torch one of our SwiGLU output
   2. dec kind: M = 128 (mid) rows == the same rows alone (M = 1) and == an M = 16 call (decode) — bitwise
   3. prefill kind: M = 4096 == rows [0, 1000) + [1000, 4096) as two calls — bitwise
   4. ms per call at decode M 1, mid M 64 (weights cold), prefill M 4096, vs floor = max(bytes / 273 GB/s,
@@ -25,6 +28,7 @@ ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only", default="")
 ap.add_argument("--iters", type=int, default=20)
+ap.add_argument("--fmt", default="a8,fp8b", help="formats to run: a8 (MXFP8 W8A8), fp8b, w8a16 (MXFP8 W8A16)")
 a = ap.parse_args()
 m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc"], log=os.environ.get("G53_EXT_CACHE", "/tmp") + "/gemm-build.log")
 if a.build:
@@ -33,13 +37,19 @@ if a.build:
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.manual_seed(0)
-MX, FB = 1, 2
+MX, FB, A8 = 1, 2, 3
+FMT_NAME = {MX: "mxfp8 w8a16", FB: "fp8b", A8: "mxfp8 w8a8"}
 DEC, PF = 0, 1
 BF16, F32, ADD, GLU, GLUQ = 0, 1, 2, 3, 4
 E4 = torch.float8_e4m3fn
 
 # GLM per-rank shapes: (name, fmt, parts as [(rows, glu)], k, epilogue). Multi-part rows = one call, one launch.
 SHAPES = [
+    ("kda.q+k+v", A8, [4096, 4096, 4096], 4096, BF16),
+    ("kda.o", A8, [4096], 4096, BF16),
+    ("dense.gate_up", A8, [12288], 4096, GLUQ),
+    ("dense.down", A8, [4096], 6144, BF16),
+    ("lm_head", A8, [77440], 4096, F32),
     ("kda.q+k+v", MX, [4096, 4096, 4096], 4096, BF16),
     ("kda.o", MX, [4096], 4096, BF16),
     ("dense.gate_up", MX, [12288], 4096, GLU),
@@ -84,6 +94,22 @@ def act_q_ref(x):
     return q.view(M, k), s
 
 
+def mx_q_ref(x):
+    """upstream vLLM _mxfp8_e4m3_quantize_torch (vllm/model_executor/layers/quantization/utils/mxfp8_utils.py @ 1b9e16f),
+    its torch ops as written: (e4m3 bytes [M, k], ue8m0 [M, k/32])"""
+    M, k = x.shape
+    xb = x.to(torch.float32).view(M, k // 32, 32)
+    amax = xb.abs().amax(dim=-1).clamp(min=torch.finfo(torch.float32).tiny)
+    sb = (torch.ceil(torch.log2(amax / torch.finfo(E4).max)) + 127.0).clamp(0, 254)
+    q = (xb / torch.exp2(sb - 127.0).unsqueeze(-1)).view(M, k).to(E4)
+    return q.view(torch.uint8), sb.to(torch.uint8)
+
+
+def mx_dq(q, sb):
+    M, k = q.shape
+    return (q.view(E4).float().view(M, k // 32, 32) * torch.exp2(sb.float() - 127.0)[..., None]).view(M, k)
+
+
 def swiglu_ref(hg, hu, lim=10.0):
     g = hg.float().clamp(max=lim)
     u = hu.float().clamp(-lim, lim)
@@ -111,7 +137,7 @@ def floor_ms(fmt, rows, k, M, out_bytes):
     n = sum(rows)
     wb = n * k + (n * k // 32 if fmt == MX else (n // 128) * (k // 128) * 4)
     by = wb + M * k * 2 + out_bytes
-    return max(by / 273e9, 2 * M * n * k / (90e12 if fmt == MX else 180e12)) * 1e3
+    return max(by / 273e9, 2 * M * n * k / (90e12 if fmt == MX else 180e12)) * 1e3  # (fp8 MMA rate assumed 2× bf16)
 
 
 class Shape:
@@ -121,20 +147,21 @@ class Shape:
         self.h, self.hp, self.wq = [], [], []  # hp: glu weights' plain twins (bf16 h for the SwiGLU checks)
         for n in rows:
             w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
-            qb, sc, dq = quant_mx(w) if fmt == MX else quant_fb(w)
+            qb, sc, dq = quant_fb(w) if fmt == FB else quant_mx(w)
             qb, scl = qb.cpu(), [sc.cpu()]
             self.h.append(m.make(fmt, qb, scl, [n], self.glu, 0))
             if self.glu:
                 self.hp.append(m.make(fmt, qb, scl, [n], 0, 0))
-            self.wq.append(dq if fmt == MX else (dq, sc))
+            self.wq.append(dq if fmt != FB else (dq, sc))
         self.epis = [epi] * len(rows)
 
     def ref(self, x):
         """per weight: the official op in fp32 before the epilogue (y) and Σ|x·w| (A)"""
         outs = []
         for i, n in enumerate(self.rows):
-            if self.fmt == MX:
-                y, A = x.float() @ self.wq[i].T, x.float().abs() @ self.wq[i].abs().T
+            if self.fmt in (MX, A8):
+                xd = x.float() if self.fmt == MX else mx_dq(*mx_q_ref(x))
+                y, A = xd @ self.wq[i].T, xd.abs() @ self.wq[i].abs().T
             else:
                 qx, sa = act_q_ref(x)
                 qw, sw = self.wq[i]
@@ -177,8 +204,10 @@ def bits_equal(a_, b_):
 only = set(a.only.split(",")) - {""}
 rows_out = []
 fails = 0
+FMTS = {"a8": A8, "fp8b": FB, "w8a16": MX}
+want = {FMTS[f] for f in a.fmt.split(",") if f}
 for name, fmt, rows, k, epi in SHAPES:
-    if only and name not in only:
+    if (only and name not in only) or fmt not in want:
         continue
     S = Shape(name, fmt, rows, k, epi)
     info = [m.info(h) for h in S.h]
@@ -193,9 +222,9 @@ for name, fmt, rows, k, epi in SHAPES:
         gu = max(check_glu(S, DEC, 64, X[:64].contiguous()), check_glu(S, PF, 4096, X))
         ok1 = ok1 and gu <= 1.0
         notes.append(f"SwiGLU vs torch on our h {gu:.0f} ulp")
-    if fmt == FB:  # our activation quantization == the official one, bitwise
-        q, s = m.act_quant(X)
-        qr, sr = act_q_ref(X)
+    if fmt in (FB, A8):  # our activation quantization == the official one, bitwise
+        q, s = m.act_quant(X, fmt)
+        qr, sr = act_q_ref(X) if fmt == FB else mx_q_ref(X)
         aq = torch.equal(q, qr.view(torch.uint8)) and torch.equal(s, sr)
         ok1 = ok1 and aq
         notes.append("act quant " + ("bitwise" if aq else "DIFFERS"))
@@ -204,7 +233,7 @@ for name, fmt, rows, k, epi in SHAPES:
             xx = X[:M].contiguous()
             yq = S.run(kind, xx, M)
             yg = S.run(kind, xx, M, [GLU])
-            qr, sr = act_q_ref(yg[0])
+            qr, sr = act_q_ref(yg[0]) if fmt == FB else mx_q_ref(yg[0])
             gq = torch.equal(yq[0], qr.view(torch.uint8)) and torch.equal(yq[1], sr)
             ok1 = ok1 and gq
             notes.append(f"{'dec' if kind == DEC else 'pf'} GluQ " + ("bitwise" if gq else "DIFFERS"))
@@ -222,7 +251,7 @@ for name, fmt, rows, k, epi in SHAPES:
     ok3 = bits_equal([t[:1000] for t in yp], ya) and bits_equal([t[1000:] for t in yp], yc)
     ok = ok1 and ok2 and ok3
     fails += not ok
-    print(f"[gemm] {'OK ' if ok else 'FAIL'} {name:15s} {'mxfp8' if fmt == MX else 'fp8b '} n {'+'.join(map(str, rows))} "
+    print(f"[gemm] {'OK ' if ok else 'FAIL'} {name:15s} {FMT_NAME[fmt]:11s} n {'+'.join(map(str, rows))} "
           f"k {k} split {'/'.join(str(i[4]) for i in info)} · ref err {e1:.2f} / {e64:.2f} / {e4k:.2f} (M 1 / 64 / 4096; ≤ 1)"
           f" · batched == alone {'yes' if ok2 else 'NO'} · chunks {'yes' if ok3 else 'NO'}"
           + (" · " + ", ".join(notes) if notes else ""))
@@ -233,7 +262,7 @@ for name, fmt, rows, k, epi in SHAPES:
             ms = m.bench(kind, S.h, S.epis, X[:M].contiguous(), M, a.iters, cold)
             fl = floor_ms(fmt, rows, k, M, M * ob)
             t.append((M, ms, fl, m.path(kind, S.h[0], M, epi)))
-        rows_out.append((name, t))
+        rows_out.append((f"{name} ({FMT_NAME[fmt]})", t))
         print("        " + " · ".join(f"M {M}: {ms:.4f} ms (floor {fl:.4f}, {ms / fl:.2f}×) [{p}]" for M, ms, fl, p in t))
     for h in S.h + S.hp:
         m.release(h)
@@ -242,8 +271,8 @@ for name, fmt, rows, k, epi in SHAPES:
 
 if rows_out:
     print("[gemm] ms vs floor (per rank, per call)")
-    print(f"  {'shape':16s} {'M 1':>16s} {'M 64':>16s} {'M 4096':>16s}")
+    print(f"  {'shape':30s} {'M 1':>16s} {'M 64':>16s} {'M 4096':>16s}")
     for name, t in rows_out:
-        print(f"  {name:16s} " + " ".join(f"{ms:7.4f} {ms / fl:5.2f}× " for _, ms, fl, _ in t))
+        print(f"  {name:30s} " + " ".join(f"{ms:7.4f} {ms / fl:5.2f}× " for _, ms, fl, _ in t))
 print(f"[gemm] {'all OK' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

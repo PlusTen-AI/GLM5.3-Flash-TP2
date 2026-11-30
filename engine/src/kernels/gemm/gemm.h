@@ -7,6 +7,11 @@
 //   kGemmMxfp8 : KDA q/k/v/o, dense gate/up/down, lm_head — e4m3 [n, k] · ue8m0 per [1, 32] → W8A16: the weight
 //                dequantized exactly to bf16 (e4m3 · 2^(s−127)), bf16 activation, bf16 m16n8k16 MMA, fp32 accumulate.
 //                No activation quantization (the official MXFP8 dynamic activation is an approximation we leave out).
+//   kGemmMxfp8A8: the same MXFP8 weights as labelled, W8A8 (boss 11-30: native MMA): the activation quantized to MXFP8
+//                (e4m3 · ue8m0 per 32 along K; upstream vLLM _mxfp8_e4m3_quantize_torch: sb = clamp(ceil(log2(
+//                max(amax, FLT_MIN) · fl(1/448))) + 127, 0, 254), q = e4m3(x / 2^(sb − 127))), m16n8k32
+//                kind::mxf8f6f4.block_scale with both ue8m0 scales in hardware, fp32 accumulate. The model's default for
+//                the MXFP8 layers (gemm_upload); kGemmMxfp8 (W8A16) stays, unused.
 //   kGemmFp8b  : DSA q_a/kv_a/q_b/o, shared expert gate/up/down — e4m3 [n, k] · fp32 per [128, 128] → W8A8 as the
 //                official FP8_PB_WO path (modelopt.py resolve: kFp8Static128BlockSym × kFp8Dynamic128Sym, QuantFP8
 //                use_ue8m0 = False): activation per token per 128-k group, s = max(amax, 1e-10) / 448 (fp32 IEEE
@@ -17,8 +22,9 @@
 //
 // One arithmetic rule a regime, fixed by (format, n, k) alone (deterministic, batch-invariant):
 //   · weight rows are the MMA's A side (16-row tiles, packed at upload), tokens the B side (n8 tiles);
-//   · mxfp8: the k32 blocks in ascending k chained straight into one fp32 accumulator from 0 (kernels/linear's MXFP8
-//     rule: two k16 steps a block, the same k → slot permutation on both operands);
+//   · mxfp8 (W8A16) / mxfp8_a8 (W8A8): the k32 blocks in ascending k chained straight into one fp32 accumulator from 0
+//     (W8A16: two bf16 k16 steps a block; W8A8: one block-scaled k32 MMA; the same k → slot permutation on both
+//     operands);
 //     fp8b: a 128-k group = 4 k32 blocks in ascending k, its MMA chain into a stage accumulator from 0, then
 //     acc = fma(stage, sw·sa, acc) — groups in ascending k;
 //   · dec kind (decode ≤ 16, mid 17–128, any M of a verify / draft step): the chain over K split z's range (L.split,
@@ -56,14 +62,15 @@
 
 namespace glm53f {
 
-enum GemmFmt : int { kGemmMxfp8 = 1, kGemmFp8b = 2 };
+enum GemmFmt : int { kGemmMxfp8 = 1, kGemmFp8b = 2, kGemmMxfp8A8 = 3 };
 enum GemmKind : int { kGemmDec = 0, kGemmPrefill = 1 };  // the step's kind: verify / draft / decode vs prompt chunk
 enum GemmEpi : int {
   kEpiBf16 = 0,  // y bf16 [M, n] = bf16(v)
   kEpiF32 = 1,   // y fp32 [M, n] = v (logits)
   kEpiAdd = 2,   // y bf16 [M, n] = bf16(bf16(v) + e)
   kEpiGlu = 3,   // glu weight: y bf16 [M, n/2] = SwiGLU(gate, up) with the clamp
-  kEpiGluQ = 4,  // glu weight: the same SwiGLU as e4m3 q [M, n/2] + fp32 qs [M, n/256] (next fp8b GEMM's activation)
+  kEpiGluQ = 4,  // glu weight: the same SwiGLU quantized as the next GEMM's activation in the weight's own format:
+                 // fp8b e4m3 q [M, n/2] + fp32 qs [M, n/256]; mxfp8_a8 e4m3 q + ue8m0 qs [M, n/64]
 };
 constexpr float kSwigluLimit = 10.f;  // config swiglu_limit (checked against the config by the model)
 
@@ -90,18 +97,19 @@ struct GemmLin {
 // glu: rows [gate n/2 ‖ up n/2] (parts as given). split 0: from the shape.
 GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<const void*>& s,
                   const std::vector<int>& parts, int glu = 0, int split = 0);
-// This rank's slices of `names` ("…weight"; "…weight_scale" beside each: U8 → MXFP8, F32 → FP8 block), concatenated
-// along n in the given order; glu: names = {gate, up}.
-GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu = 0);
+// This rank's slices of `names` ("…weight"; "…weight_scale" beside each: U8 → MXFP8 (W8A8; a16: W8A16), F32 → FP8
+// block), concatenated along n in the given order; glu: names = {gate, up}.
+GemmLin gemm_upload(const Weights& W, const std::vector<std::string>& names, int glu = 0, bool a16 = false);
 void gemm_free(GemmLin& L);
 
-// The activation of a call: bf16 x [M, ldx] (mxfp8 always; fp8b: quantized by the call), or (fp8b) an already
-// quantized one — q e4m3 [M, ldq], qs fp32 [M, ldq / 128] (e.g. a kEpiGluQ output).
+// The activation of a call: bf16 x [M, ldx] (mxfp8 always; fp8b / mxfp8_a8: quantized by the call), or an already
+// quantized one — q e4m3 [M, ldq] with qs fp8b fp32 [M, ldq / 128] / mxfp8_a8 ue8m0 [M, ldq / 32] (4 bytes a token a
+// 128-k group either way; e.g. a kEpiGluQ output).
 struct GemmAct {
   const bf16* x = nullptr;
   int ldx = 0;
   const uint8_t* q = nullptr;
-  const float* qs = nullptr;
+  const void* qs = nullptr;
   int ldq = 0;
 };
 struct GemmOut {
@@ -111,8 +119,8 @@ struct GemmOut {
   int epi = kEpiBf16;
   const bf16* e = nullptr;  // kEpiAdd: [M, lde]
   int lde = 0;
-  uint8_t* q = nullptr;  // kEpiGluQ: e4m3 [M, ldq], fp32 qs [M, ldq / 128]
-  float* qs = nullptr;
+  uint8_t* q = nullptr;  // kEpiGluQ: e4m3 [M, ldq], qs as GemmAct's
+  void* qs = nullptr;
   int ldq = 0;
 };
 
@@ -120,7 +128,7 @@ struct GemmOut {
 // quantization of up to max_rows × max_k and the SwiGLU rows of a dec-kind kEpiGluQ (≤ 128 rows × max_d).
 struct GemmWs {
   uint8_t* q = nullptr;
-  float* qs = nullptr;
+  void* qs = nullptr;  // 4 bytes a token a 128-k group
   bf16* h = nullptr;
   int max_rows = 0, max_k = 0, max_d = 0;
 };
@@ -136,9 +144,10 @@ void gemm(int kind, const GemmOut* outs, int n, const GemmAct& a, int M, GemmWs&
 inline void gemm(int kind, const GemmOut& o, const GemmAct& a, int M, GemmWs& ws, cudaStream_t s, bool chain = false) {
   gemm(kind, &o, 1, a, M, ws, s, chain);
 }
-// fp8b activation quantization (the official per_token_group_quant_fp8 arithmetic, group 128): x bf16 [M, k] (ldx) →
-// q e4m3 [M, ldq], qs fp32 [M, ldq / 128] (k % 128 == 0). PDL launch.
-void gemm_act_quant(const bf16* x, int ldx, int M, int k, uint8_t* q, int ldq, float* qs, cudaStream_t s);
+// Activation quantization of format fmt: x bf16 [M, k] (ldx) → q e4m3 [M, ldq] + qs (k % 128 == 0, ldq % 128 == 0).
+// fp8b: the official per_token_group_quant_fp8 (group 128), qs fp32 [M, ldq / 128]; mxfp8_a8: MXFP8 (group 32,
+// upstream _mxfp8_e4m3_quantize_torch), qs ue8m0 [M, ldq / 32]. PDL launch.
+void gemm_act_quant(int fmt, const bf16* x, int ldx, int M, int k, uint8_t* q, int ldq, void* qs, cudaStream_t s);
 
 // tests
 const char* gemm_path(int kind, const GemmLin& L, int M, int epi);  // which kernel / tile a call takes

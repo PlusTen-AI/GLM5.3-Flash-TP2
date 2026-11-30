@@ -2,8 +2,10 @@
 
 Runs a fixed 64-token chat prompt (prefill, pass 0) and greedy decode passes 1..N (one row each) with incremental
 caches (KDA state + conv history, MLA latent rows, indexer pools), then the MTP draft chain (step 0 over the prompt
-rows, 4 chained drafts with the shared token list). Weights load layer by layer on first use and stay resident in
-exact bf16 (MXFP8, bf16) or FP8 + scale (FP8_PB_WO); routed experts load per pass on demand (csf scales decoded).
+rows, 4 chained drafts with the shared token list). Formats as the checkpoint labels them: MXFP8 W8A8 (MXFP8
+activations), FP8_PB_WO W8A8, decoder experts NVFP4 W4A4 (one global activation scale per layer for gate/up and one
+for down, upstream sm12x), MTP experts W4A16. Weights load layer by layer on first use and stay resident (exact bf16
+dequant or FP8 + scale); routed experts load per pass on demand (csf scales decoded).
 TP2 rounding is emulated (--tp 2): row-parallel partials and per-rank MoE sums are rounded to bf16, then added.
 
 Dumps: <out>/meta.json, pass00.safetensors … passNN.safetensors, mtp.safetensors (keys: docs/model.md "Reference dumps").
@@ -22,7 +24,8 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from glm53f_load import P, Ckpt, expert_scales, lin, lin_fp8_block, mxfp8_bf16, nvfp4_bf16  # noqa: E402
+from glm53f_load import (P, Ckpt, expert_scales, lin, lin_fp8_block, mxfp8_act, mxfp8_bf16, nvfp4_act,  # noqa: E402
+                         nvfp4_bf16)
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -88,8 +91,8 @@ class Linear:
         w = ck.get(name + ".weight")
         if w.dtype == torch.float8_e4m3fn:
             s = ck.get(name + ".weight_scale")
-            if s.dtype == torch.uint8:                                      # MXFP8
-                self.kind, self.w = "bf16", mxfp8_bf16(w.to(dev), s.to(dev))
+            if s.dtype == torch.uint8:                                      # MXFP8 → W8A8 (MXFP8 activations)
+                self.kind, self.w = "mx", mxfp8_bf16(w.to(dev), s.to(dev))
             else:                                                           # FP8_PB_WO [ob,1,ib,1]
                 self.kind, self.w = "fp8b", w.to(dev)
                 self.s = s.float().reshape(s.shape[0], s.shape[2]).to(dev)
@@ -109,6 +112,8 @@ class Linear:
         w = self.w if cols is None else self.w[:, cols]
         if self.kind == "bf16":
             return lin(x, w)
+        if self.kind == "mx":
+            return (mxfp8_act(x) @ w.float().t()).to(BF)
         s = self.s if cols is None else self.s[:, cols.start // 128: cols.stop // 128]
         return lin_fp8_block(x, w, s)
 
@@ -184,8 +189,8 @@ class Ref:
             W["q_a_norm"] = self.norm_w(a + "q_a_layernorm.weight")
             W["kv_a_norm"] = self.norm_w(a + "kv_a_layernorm.weight")
             W["q_b"] = Linear(ck, a + "q_b_proj", d)
-            kvb = Linear(ck, a + "kv_b_proj", d)
-            assert kvb.kind == "bf16"
+            kvb = Linear(ck, a + "kv_b_proj", d)                                    # bf16 W_UK/W_UV (MTP: dequant)
+            assert kvb.kind in ("bf16", "mx")
             kvb = kvb.w.view(QH, NOPE + VD, LAT)
             W["W_UK"], W["W_UV"] = kvb[:, :NOPE, :].float(), kvb[:, NOPE:, :].float()   # [h, p, l]
             W["o"] = Linear(ck, a + "o_proj", d)
@@ -205,6 +210,10 @@ class Ref:
             W["bias"] = self.get(m + "gate.e_score_correction_bias", torch.float32)
             for n in ("gate", "up", "down"):
                 W["sh_" + n] = Linear(ck, m + f"shared_experts.{n}_proj", d)
+            if L < 45:                                                                 # NVFP4 W4A4 global scales
+                isc = lambda e, n: ck.get(f"{m}experts.{e}.{n}_proj.input_scale").float()
+                W["a13"] = torch.stack([torch.maximum(isc(e, "gate"), isc(e, "up")) for e in range(288)]).max()
+                W["a2"] = torch.stack([isc(e, "down") for e in range(288)]).max()
         else:
             for n in ("gate", "up", "down"):
                 W["mlp_" + n] = Linear(ck, m + f"{n}_proj", d)
@@ -295,7 +304,7 @@ class Ref:
     def indexer(self, L, W, c, x, q_c, pos, D, det):
         T = x.shape[0]
         qi = W["i_wq"](q_c).view(T, IH, ID)
-        kr = W["i_wk"](x)
+        kr = lin(x, W["i_wk"].w)                                                     # bf16 GEMM (upstream wk_weights_proj)
         k = F.layer_norm(kr.float(), (ID,), W["i_kn_w"], W["i_kn_b"], 1e-6).to(BF)
         gate = lin(x, W["i_gate"])
         wts = x.float() @ W["i_wp"].t()
@@ -423,21 +432,33 @@ class Ref:
         w = ws * (2.5 / ssum).unsqueeze(1)
         hi = 2048 // tp
         Y = torch.zeros(tp, T, 8, H, dtype=BF, device=self.dev)
+        w4a4 = L < 45                                    # decoder experts NVFP4 (W4A4); MTP experts W4A16_NVFP4
+        if w4a4:
+            a13, a2 = W["a13"].to(self.dev), W["a2"].to(self.dev)
+            G1, G2 = 1.0 / a13, 1.0 / a2
+            xq = nvfp4_act(x, G1)                        # one quantization per token for all its experts
         for e in torch.unique(ids).tolist():
             tk = (ids == e).nonzero()
             rows, ks = tk[:, 0], tk[:, 1]
-            xe = x[rows].float()
+            xe = xq[rows] if w4a4 else x[rows].float()
             E = self.expert(L, e)
             if E["gate_gs"] != E["up_gs"]:
                 assert L == 45, (L, e)                   # csf layers: official requires equal gate/up scales
                 self.notes.append(f"L{L} expert {e}: gate/up weight_scale_2 differ ({E['gate_gs']} vs {E['up_gs']})")
             for r in range(tp):
                 sl = slice(r * hi, (r + 1) * hi)
-                g = E["gate_gs"] * (xe @ E["gate"][sl].float().t())
-                u = E["up_gs"] * (xe @ E["up"][sl].float().t())
+                if w4a4:
+                    al_g = torch.tensor(E["gate_gs"], device=self.dev) * a13
+                    al_u = torch.tensor(E["up_gs"], device=self.dev) * a13
+                    al_d = torch.tensor(E["down_gs"], device=self.dev) * a2
+                else:
+                    al_g, al_u, al_d = E["gate_gs"], E["up_gs"], E["down_gs"]
+                g = al_g * (xe @ E["gate"][sl].float().t())
+                u = al_u * (xe @ E["up"][sl].float().t())
                 gc = g.clamp(max=10.0)
                 a = (gc / (1.0 + torch.exp(-gc)) * u.clamp(-10.0, 10.0)).to(BF)
-                y = (E["down_gs"] * (a.float() @ E["down"][:, sl].float().t())).to(BF)
+                ad = nvfp4_act(a, G2) if w4a4 else a.float()
+                y = (al_d * (ad @ E["down"][:, sl].float().t())).to(BF)
                 Y[r, rows, ks] = y
             del E
         sh = self.dense(L, W, x, W["sh_gate"], W["sh_up"], lambda a, rows: W["sh_down"](a, rows))
@@ -453,6 +474,8 @@ class Ref:
         out = out.to(BF)
         pre = f"L{L}.moe."
         D.update({pre + "logits": logits, pre + "ids": ids.to(torch.int32), pre + "w": w})
+        if w4a4:
+            D.update({pre + "a13": a13, pre + "a2": a2})
         if L in DETAIL or L == 45:
             D[pre + "routed_r0"] = Y[0].float().mul(w.unsqueeze(-1)).sum(1).to(BF)
             D[pre + "shared_r0"] = sh[0]

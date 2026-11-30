@@ -20,8 +20,8 @@ void chk(const torch::Tensor& t, at::ScalarType dt, std::vector<int64_t> shape) 
   TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.scalar_type() == dt && t.sizes().vec() == shape, "bad tensor");
 }
 
-int alloc() {
-  Ws[next_h] = mo::moe_alloc();
+int alloc(int fmt) {
+  Ws[next_h] = mo::moe_alloc(mo::Fmt(fmt));
   return next_h++;
 }
 void free_(int h) {
@@ -64,6 +64,22 @@ void pack(int h, torch::Tensor gate, torch::Tensor gate_s, torch::Tensor up, tor
   mo::moe_set_router(Ws.at(h), reinterpret_cast<const glm53f::bf16*>(router.data_ptr()), bias.data_ptr<float>(), cur());
 }
 
+// the checkpoint's input_scale per expert: gate_up [288, 2], down [288] fp32 (any device)
+void set_input_scales(int h, torch::Tensor gate_up, torch::Tensor down) {
+  auto gu = gate_up.to(torch::kCPU, torch::kFloat32).contiguous(), dn = down.to(torch::kCPU, torch::kFloat32).contiguous();
+  TORCH_CHECK(gu.numel() == 2 * mo::kE && dn.numel() == mo::kE);
+  mo::moe_set_input_scales(Ws.at(h), gu.data_ptr<float>(), dn.data_ptr<float>(), cur());
+}
+// the NVFP4 activation rows of the last kW4A4 call: (codes [M, 2048], scales [M, 256]) uint8
+std::vector<torch::Tensor> last_xq(int sh, int M) {
+  const uint8_t *q, *sc;
+  mo::moe_last_xq(Ss.at(sh), &q, &sc);
+  auto o = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kUInt8);
+  auto tq = torch::empty({M, mo::kH / 2}, o), ts = torch::empty({M, mo::kH / 16}, o);
+  cudaMemcpyAsync(tq.data_ptr(), q, size_t(M) * (mo::kH / 2), cudaMemcpyDeviceToDevice, cur());
+  cudaMemcpyAsync(ts.data_ptr(), sc, size_t(M) * (mo::kH / 16), cudaMemcpyDeviceToDevice, cur());
+  return {tq, ts};
+}
 int scratch(int max_pf) {
   Ss[next_h] = mo::moe_scratch(max_pf, cur());
   return next_h++;
@@ -135,12 +151,20 @@ double time_ms(int h, int sh, int kind, torch::Tensor x, int iters) {
   std::sort(ms.begin(), ms.end());
   return ms[ms.size() / 2];
 }
+torch::Tensor probe_a4(torch::Tensor regs) {  // int32 [32, 8] cuda → fp32 [32, 4]
+  TORCH_CHECK(regs.is_cuda() && regs.is_contiguous() && regs.numel() == 256 && regs.scalar_type() == torch::kInt32);
+  auto d = torch::empty({32, 4}, regs.options().dtype(torch::kFloat32));
+  mo::moe_probe_a4(reinterpret_cast<const uint32_t*>(regs.data_ptr()), d.data_ptr<float>(), cur());
+  return d;
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc", &alloc);
   m.def("free", &free_);
   m.def("pack", &pack);
+  m.def("set_input_scales", &set_input_scales);
+  m.def("last_xq", &last_xq);
   m.def("scratch", &scratch);
   m.def("scratch_free", &scratch_free);
   m.def("forward", &forward, py::arg("h"), py::arg("sh"), py::arg("kind"), py::arg("x"), py::arg("shared") = py::none());
@@ -148,5 +172,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("distinct", &distinct);
   m.def("phases", &phases);
   m.def("pf_prof", &pf_prof);
+  m.def("probe_a4", &probe_a4);
   m.def("time_ms", &time_ms);
 }
