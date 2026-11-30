@@ -39,7 +39,8 @@ FusedMoE; docs/model.md):
   shared expert    like a routed one (FP8 [128,128] blocks: 1024 = 8 blocks a rank)
   dense (0–2)      intermediate 12288 → 6144 a rank
   router, mHC, norms, MTP eh_proj / enorm / hnorm / shared_head.norm: replicated
-  vision tower     skipped (text only)
+  vision tower     rank 0 only (own:0; engine/src/model/vision.h): images / video are embedded on rank 0, rank 1 writes
+                   zeros into those rows of its embedding partial, the bf16 all-reduce gives them exactly
 """
 import argparse
 import glob
@@ -103,7 +104,7 @@ GLOBAL = [
     (r"model\.language_model\.embed_tokens\.weight", "embed", "tp:d0"),
     (r"lm_head" + LEAF, "lm_head", "out"),
     (r"model\.language_model\.norm\.weight", "norm", "tp:rep"),
-    (r"model\.visual\..+", "visual", "tp:skip"),
+    (r"model\.visual\..+", "visual", "tp:own:0"),
 ]
 _C = lambda L: [(re.compile(p), b, r) for p, b, r in L]  # noqa: E731
 ANY, KDA, DSA, DENSE, MTP, GLOBAL = map(_C, (ANY, KDA, DSA, DENSE, MTP, GLOBAL))

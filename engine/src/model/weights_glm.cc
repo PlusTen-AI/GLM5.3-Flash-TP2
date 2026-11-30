@@ -61,8 +61,9 @@ T* dev_raw(const Weights& W, const std::string& n, const char* dtype, size_t wan
   return dev_copy<T>(b.data(), b.size());
 }
 
-// One MoE layer's routed experts: weights + csf scales read on the load threads into mapped pinned staging, packed on
-// the GPU (kernels/moe) in batches of kBatch experts.
+// One MoE layer's routed experts: weights + csf scales read on the load threads into mapped pinned staging (the csf
+// planes decoded to E4M3 there, model/csf.h), packed on the GPU (kernels/moe) in batches of kBatch experts — with P611
+// moe_scale4 (read by moe_alloc) the scales re-encoded there into the kernels' compressed layout (−4.7 % expert bytes).
 constexpr int kBatch = 48;
 struct Staging {
   uint8_t* h = nullptr;  // mapped pinned [kBatch][kPer]

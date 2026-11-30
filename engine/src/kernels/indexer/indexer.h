@@ -41,6 +41,9 @@
 // list is ascending. Upstream's short-sequence shortcut (seq ≤ 2048 tokens: every token) gives the same lists.
 // Position split: pool g lives on rank (g >> 6) % nrank at local index ((g >> 6) / nrank) · 64 + (g & 63) (64-pool
 // pages = 256 tokens alternate); nrank = 1: one rank holds everything. The ring is replicated (both ranks keep it).
+// Variants (patches.def 640–643, same lists): P640 decode-kind score tiles with staged queries and P641 the decode-kind
+// selection from order keys (both at ≥ 12288 local pools), P642 the sampled path scoring no pool twice, P643 the 2-rank
+// merge above 64 rows; P380 (dec_pdl) launches every kernel here as a programmatic dependent at M ≤ 64.
 // Byte order: q8 rows and pooled keys are stored in MMA order — byte P = 32t + 8kk + 4h + i holds dim
 // D = 32kk + 16h + 2t + {0,1,8,9}[i] — so one 32-byte load a lane feeds the 4 k-steps with b12x's dim blocks.
 //
@@ -153,11 +156,11 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
 int idx_score_ld(int max_pos, int rank, int nrank);
 // tests: force the sampled-bound path (1) / the dense path (0) / by kind and size (−1); sample stride (0: by size)
 void idx_force_path(int path, int stride);
+// tests: P641's threshold-prefix member cap (0: its default) — small caps exercise the refinement and tie branches
+void idx_dsel_cap(int cap);
+// tests: P640 / P641 from min_pools local pools, P643 above min_rows rows (−1: the defaults, 12288 / 64)
+void idx_test_gates(int min_pools, int min_rows);
 // tests: kn [M,128] bf16 = the LayerNorm idx_kpool applies (the same device code)
 void idx_knorm(const bf16* kraw, int M, const IdxW& w, bf16* kn, cudaStream_t s);
-// tests: the 4-step e4m3 chain three ways on the same operands — keys as A with the plain MMA, keys as A with b12x's
-// block-scaled MMA (unit ue8m0 scales), and the query as A (b12x's roles): q8 [n][8][128], k8 [n][16][128] (MMA
-// order) → d [n][3][16 keys][8 heads] fp32
-void idx_mma_probe(const uint8_t* q8, const uint8_t* k8, int n, float* d, cudaStream_t s);
 
 }  // namespace glm53f

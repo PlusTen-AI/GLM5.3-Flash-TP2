@@ -138,6 +138,12 @@ class Engine {
   // the tokens after each sequence's last row of the next step (optional: −1 / not given = not known yet — the drafter
   // holds the row, and the slot's next plain / prefill step writes it with its own first token) — consumed by step()
   std::vector<int> next_after;
+  // vision hook (model/vision.h, agent vision): the next step's rows whose input embedding is given instead of the token
+  // embedding (a prompt chunk's image / video rows). rows: step rows (0 ≤ r < M), emb: device bf16 [rows][4096] on the
+  // rank that holds the tower, nullptr on the other (its partial is zero: the bf16 all-reduce gives the rows exactly).
+  // The next step() only (a prompt step, not a verify: it runs eager or in lanes, never as the decode path's graph).
+  void set_input_embeds(const std::vector<int>& rows, const bf16* emb);
+  void embed_given(const PCtx& c);  // (layer.cc's embed op, after the token lookup)
 
   // ---- tests ------------------------------------------------------------------------------------------------------
   // taps (eager steps only): per layer residual / mixer / sublayer inputs and outputs, routing, final hidden
@@ -172,6 +178,7 @@ class Engine {
   std::vector<std::unique_ptr<LayerW>> L_;
   Mtp* mtp_ = nullptr;          // (owned; only when model/mtp.cc is in the build)
   std::vector<MtpRows> mrows_;
+  bool mrows_open_ = false;     // mrows_ (the last commit's kept rows) not taken by a draft() yet: the next step feeds them
   // per slot the last row of its last plain / prefill step whose next token was not known (its hidden copy, position;
   // −1 none): the slot's next such step writes it into the drafter with that step's first token
   bf16* hold_ = nullptr;
@@ -204,6 +211,10 @@ class Engine {
   int* d_fn_ = nullptr;
   // the step (host)
   int M_ = 0, B_ = 0, R_ = 0, maxpos_ = 0;
+  int* d_vrows_ = nullptr;          // vision hook: the given rows (device [max_rows]), their count, the embeddings
+  int nv_ = 0;
+  const bf16* vemb_ = nullptr;
+  std::vector<int> vrows_;
   bool prefill_ = false, verify_ = false;
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
   std::vector<IdxSeq> iseq_, liseq_;
@@ -226,6 +237,7 @@ class Engine {
   void build_program();                     // layer.cc
   void alloc_buffers();
   void flush_kda(const std::vector<int>& slots);  // pending verify rows into the states (kda_commit)
+  void drop_mrows(int slot);                      // the slot's open kept rows are void (its positions changed)
   void upload_step();
   void run_step();
  public:

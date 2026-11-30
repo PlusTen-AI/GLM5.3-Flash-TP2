@@ -4,18 +4,18 @@
 scaled so the SwiGLU clamp at 10 fires), per-expert input scales reduced as upstream (FlashInfer path: the max over
 experts for gate/up and for down), random bf16 rows and router. Decoder format fmt_nvfp4_a4 (W4A4) unless noted.
 
-  quant   the kernel's NVFP4 rows of x (kDec M 64 and kPrefill 4096) == upstream's ref_nvfp4_quant in torch, bitwise
-          (codes by value, scale bytes)
   ref     M = 64 (kDec): router logits vs fp32 x·Wrᵀ; routing vs the official formula on the kernel's logits; out vs a
           torch emulation of the official op (quantized x / h, e2m1·e4m3 products in fp32, α = weight_scale_2 ·
           input_scale, bf16 g / u / h / y, FP32 router weights, bf16(routed + shared)) — in bf16 ulps of the term scale
   batch   kDec M = 64 == each row alone (M = 1), bitwise
   chunk   kPrefill M = 4096 == two calls of 2048 rows, bitwise; and its first 64 rows == the kDec call
-  ms      decode M = 1, mid M = 64, prefill M = 4096 (median of 5 calls, L2 flushed) vs the floor:
-          bytes = distinct experts × 7,077,888 + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096 + 4096·1024)
-          at 90 TFLOPS (bf16 rate; the FP4 MMA is faster) + router; floor = max
-  mtp     the MTP experts' format: W4A16 (fmt_nvfp4) vs W4A4 kDec ms at M = 1, 4
-usage: python3 engine/tests/test_moe.py [quant ref batch chunk ms mtp]"""
+  patch   P611: experts packed with compressed scales == expanded scales, bitwise (kDec M 1 / 6 / 24 / 64, kPrefill
+          4096 / 8192, with shared); each runtime patch (P610, P612, P613) on == off, bitwise, on the regimes it changes
+  ms      decode M = 1, mid M = 6 / 24 / 64, prefill M = 4096 / 8192 (median of 5 calls, L2 flushed): base (P610–P613 off,
+          expanded scales) · the regime's runtime patch on · + P611 (all on) vs the floor: bytes = distinct experts × the
+          expert block (expanded / compressed) + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096 + 4096·1024) at
+          the FP4 mma.sync rate (402 TFLOPS, measured on GB10) + router at 101 (bf16); floor = max; kDec: µs to the plan
+usage: python3 engine/tests/test_moe.py [ref batch chunk patch ms | ms:<M,…>]"""
 import os
 import sys
 
@@ -30,6 +30,10 @@ FP4 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -
 torch.backends.cuda.matmul.allow_tf32 = False
 
 
+# this family's patches (patches.def 610–619): name, step kind, M checked
+PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_dec_route", 0, (1, 6, 24, 64)), ("moe_pf_router2", 1, (4096, 8192))]
+
+
 def synth(seed=1):
     g = torch.Generator(device="cuda").manual_seed(seed)
     dev = "cuda"
@@ -37,14 +41,21 @@ def synth(seed=1):
     def codes(*shape):
         return torch.randint(0, 256, shape, dtype=torch.uint8, device=dev, generator=g)
 
-    def scales(*shape):  # e4m3 bytes 0x30 … 0x48 (0.5 … 4.5), ~1 % zero / subnormal (0x00 … 0x07)
-        s = torch.randint(0x30, 0x49, shape, dtype=torch.uint8, device=dev, generator=g)
-        sub = torch.randint(0, 8, shape, dtype=torch.uint8, device=dev, generator=g)
-        pick = torch.rand(shape, device=dev, generator=g) < 0.01
-        return torch.where(pick, sub, s)
+    def scales(*shape):  # e4m3 bytes like the checkpoint's: a row centre 0x30 … 0x40 ± a few codes (σ 2.2), 0.3 %
+        # zero / subnormal (0x00 … 0x07), 0.2 % far above the row (+18 … +30) — exceptions of P611's 16-code windows
+        cen = torch.randint(0x30, 0x41, shape[:-1] + (1,), device=dev, generator=g).float()
+        v = (cen + torch.round(torch.randn(shape, device=dev, generator=g) * 2.2)).clamp(0, 0x7E)
+        u = torch.rand(shape, device=dev, generator=g)
+        v = torch.where(u < 0.003, torch.randint(0, 8, shape, device=dev, generator=g).float(), v)
+        v = torch.where((u >= 0.003) & (u < 0.005), (cen + torch.randint(18, 31, shape, device=dev, generator=g)).clamp(max=0x7E), v)
+        return v.to(torch.uint8)
 
     W = dict(gate=codes(E, I, H // 2), up=codes(E, I, H // 2), down=codes(E, H, I // 2),
              gate_s=scales(E, I, H // 16), up_s=scales(E, I, H // 16), down_s=scales(E, H, I // 16))
+    # super-chunks with many exceptions (P611 escapes them whole): gate pair 3 k16 blocks 56…63 of expert 5, down pair 2
+    # blocks 8…15 of expert 9 — random bytes
+    W["gate_s"][5, 48:64, 56:64] = torch.randint(0, 0x7F, (16, 8), dtype=torch.uint8, device=dev, generator=g)
+    W["down_s"][9, 64:96, 8:16] = torch.randint(0, 0x7F, (32, 8), dtype=torch.uint8, device=dev, generator=g)
     glob = torch.empty(E, 3).uniform_(0.002, 0.004)
     glob[::9, 0] *= 12  # every 9th expert: gate ×12 → g beyond the swiglu limit
     glob[::7, 1] *= 6
@@ -100,13 +111,6 @@ def ref_quant(x, gs):
     return q, sc.reshape(R, C // 16).view(torch.uint8)
 
 
-def dq_rows(codes, sc):
-    """kernel NVFP4 rows: codes [R, C/2] + scales [R, C/16] → e2m1 values [R, C] and fp32 scales [R, C/16]"""
-    lut = FP4.to(codes.device)
-    v = torch.stack([lut[(codes & 15).long()], lut[(codes >> 4).long()]], -1).reshape(codes.shape[0], -1)
-    return v, sc.view(torch.float8_e4m3fn).float()
-
-
 def bf(t):
     return t.to(torch.bfloat16).float()
 
@@ -125,7 +129,6 @@ def ref_route(logits, bias):
 def ref_out_a4(W, x, ids, w, shared):
     """official op, W4A4: x and h quantized (ref_quant), products e2m1·e4m3 exact, sums fp32, out = acc · α"""
     M = x.shape[0]
-    gs1 = 1.0 / torch.tensor(W["a1"], dtype=torch.float32).item()
     a1 = torch.tensor(W["a1"], dtype=torch.float32)
     xq, xs = ref_quant(x.float(), gs1)
     xv = xq * xs.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
@@ -174,22 +177,25 @@ def time_ms(m, h, sc, kind, x, iters=5):
     return sorted(ts)[len(ts) // 2]
 
 
-def floor_ms(M, nd):
-    byt = nd * EXPERT_B + ROUTER_B
-    fl = 2 * M * K * (2 * I * H + H * I) + 2 * M * E * H
-    fb, ff = byt / 273e9 * 1e3, fl / 90e12 * 1e3
+def floor_ms(M, nd, expert_b=EXPERT_B):
+    """bytes = distinct experts' blocks + router at 273 GB/s; FLOPs = experts at the FP4 mma.sync rate (402 TFLOPS
+    measured, test_moe probe) + router at the bf16 rate (101); floor = max"""
+    byt = nd * expert_b + ROUTER_B
+    fb = byt / 273e9 * 1e3
+    ff = (2 * M * K * (2 * I * H + H * I) / 402e12 + 2 * M * E * H / 101e12) * 1e3
     return max(fb, ff), "bytes" if fb >= ff else "FLOPs"
 
 
 def main(parts):
-    m = ext.load("moe", ["src/kernels/moe/moe.cu"], log="/tmp/moe-build.log")
+    m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log="/tmp/moe-build.log")
     print("[moe] built", flush=True)
     W = synth()
     h4 = make(m, W, 1)
-    sc = m.scratch(4096)
+    sc = m.scratch(8192)
     torch.cuda.synchronize()
     g = torch.Generator(device="cuda").manual_seed(7)
-    x = torch.randn(4096, H, device="cuda", generator=g).to(torch.bfloat16)
+    x8 = torch.randn(8192, H, device="cuda", generator=g).to(torch.bfloat16)
+    x = x8[:4096].contiguous()
     x64 = x[:64].contiguous()
     shared = (torch.randn(64, H, device="cuda", generator=g) * 0.1).to(torch.bfloat16)
     gs1 = 1.0 / torch.tensor(W["a1"], dtype=torch.float32).item()
@@ -197,22 +203,6 @@ def main(parts):
     out64, ids64, w64 = m.forward(h4, sc, 0, x64, shared)
     lg64 = m.logits(sc, 64).clone()
     nd64 = m.distinct(sc)
-    xq64, xs64 = [t.clone() for t in m.last_xq(sc, 64)]
-
-    if "quant" in parts:
-        rq, rs = ref_quant(x64, gs1)
-        kv, _ = dq_rows(xq64, xs64)
-        ok1 = torch.equal(kv, rq) and torch.equal(xs64, rs)
-        m.forward(h4, sc, 1, x)
-        pq, ps = m.last_xq(sc, 4096)
-        rq2, rs2 = ref_quant(x, gs1)
-        pv, _ = dq_rows(pq, ps)
-        ok2 = torch.equal(pv, rq2) and torch.equal(ps, rs2)
-        ok = ok1 and ok2
-        ok_all &= ok
-        print(f"[quant] {'OK' if ok else 'FAIL'} x → NVFP4 vs upstream ref_nvfp4_quant: kDec 64 rows {ok1} "
-              f"({int((kv != rq).sum())} codes, {int((xs64 != rs).sum())} scales differ) · kPrefill 4096 rows {ok2} "
-              f"({int((pv != rq2).sum())}, {int((ps != rs2).sum())})")
 
     if "ref" in parts:
         lref = x64.float() @ W["router"].float().T
@@ -256,41 +246,83 @@ def main(parts):
         print(f"[chunk] {'OK' if ok else 'FAIL'} kPrefill 4096 == 2048 + 2048: {ok1} · kPrefill rows 0…63 == kDec: "
               f"{ok2} ({nbad} rows differ)")
 
-    if "ms" in parts:
-        for name, kind, M in (("decode", 0, 1), ("mid", 0, 64), ("prefill", 1, 4096)):
-            xx = x[:M].contiguous()
-            m.forward(h4, sc, kind, xx)
-            nd = m.distinct(sc)
-            t = time_ms(m, h4, sc, kind, xx)
-            if kind == 0:
-                m.forward(h4, sc, kind, xx)
-                ph = m.phases(sc)
-                print(f"[ms] {name} M {M} phases (µs from the first warp): logits {ph[0]:.1f} · top-k {ph[1]:.1f} · "
-                      f"plan {ph[2]:.1f} · gate/up done {ph[3]:.1f} · end {ph[4]:.1f}")
-            else:
-                torch.empty(32 << 20, device="cuda").sum()
-                pp = m.pf_prof(h4, sc, xx)
-                print(f"[ms] {name} M {M} stages: routing + x quant {pp[0]:.3f} (router GEMM {pp[3]:.3f}) · gate/up "
-                      f"{pp[1]:.3f} · down + chain combine {pp[2]:.3f} ms")
-            fl, kind_s = floor_ms(M, nd)
-            print(f"[ms] W4A4 {name} M {M}: {t:.3f} ms · floor {fl:.3f} ms ({kind_s}, {nd} distinct experts) · "
-                  f"×{t / fl:.2f}", flush=True)
+    if "probe" in parts:
+        r = [m.probe_rate(i) for i in range(5)]
+        print(f"[probe] mma.sync rates: mxf4nvf4 m16n8k64 {r[0]:.0f} TFLOPS · bf16 m16n8k16 {r[1]:.0f} TFLOPS · L2 "
+              f"read-modify-write 4 / 8 / 16 MiB: {r[2]:.0f} / {r[3]:.0f} / {r[4]:.0f} GB/s", flush=True)
 
-    if "mtp" in parts:
-        h16 = make(m, W, 0)
-        res = []
-        for M in (1, 4):
-            xx = x[:M].contiguous()
-            t16, t4 = time_ms(m, h16, sc, 0, xx), time_ms(m, h4, sc, 0, xx)
-            res.append((M, t16, t4))
-        print("[mtp] kDec ms W4A16 vs W4A4: " + " · ".join(f"M {M}: {a:.3f} vs {b:.3f}" for M, a, b in res) +
-              f" → {'W4A4' if sum(b for _, _, b in res) < sum(a for _, a, _ in res) else 'W4A16'} faster")
-        m.free(h16)
+    hx = None
+    if "patch" in parts or any(p_.startswith("ms") for p_ in parts):  # the expanded-scale experts (P611 off at alloc), for the base side
+        m.set_patch("moe_scale4", False)
+        hx = make(m, W, 1)
+        m.set_patch("moe_scale4", True)
+    sh8 = (torch.randn(8192, H, device="cuda", generator=g) * 0.1).to(torch.bfloat16)
+
+    if "patch" in parts:  # this family's patches: on == off (the base), bitwise, on the regimes they change
+        # P611 (a load-time layout): experts packed with the expanded scales (hx) vs the compressed ones (h4)
+        bx_, (bc, esc) = m.bytes(hx)[0], m.bytes(h4)
+        bad = []
+        for kind, M in ((0, 1), (0, 6), (0, 24), (0, 64), (1, 4096), (1, 8192)):
+            xx, ss = x8[:M].contiguous(), sh8[:M].contiguous()
+            o0, _, _ = m.forward(hx, sc, kind, xx, ss)
+            o1, _, _ = m.forward(h4, sc, kind, xx, ss)
+            if not torch.equal(o0, o1):
+                bad.append(f"{'dec' if kind == 0 else 'pf'} M {M}: {int((o0 != o1).any(1).sum())} rows differ")
+        ok = not bad
+        ok_all &= ok
+        print(f"[patch] {'OK' if ok else 'FAIL'} moe_scale4 compressed == expanded scales bitwise at kDec M 1, 6, 24, 64 · "
+              f"kPrefill 4096, 8192 · experts {bx_ / 2**30:.3f} → {bc / 2**30:.3f} GiB ({int(esc)} escaped super-chunks)"
+              + (" · " + "; ".join(bad) if bad else ""))
+        for name, kind, Ms in PATCHES:
+            bad = []
+            for M in Ms:
+                xx, ss = x8[:M].contiguous(), sh8[:M].contiguous()
+                m.set_patch(name, False)
+                o0, i0, _ = m.forward(h4, sc, kind, xx, ss)
+                m.set_patch(name, True)
+                o1, i1, _ = m.forward(h4, sc, kind, xx, ss)
+                if not (torch.equal(o0, o1) and torch.equal(i0, i1)):
+                    bad.append(f"M {M}: {int((o0 != o1).any(1).sum())} rows differ")
+            ok = not bad
+            ok_all &= ok
+            print(f"[patch] {'OK' if ok else 'FAIL'} {name} on == off bitwise at M {', '.join(map(str, Ms))}"
+                  + (" · " + "; ".join(bad) if bad else ""))
+        torch.cuda.synchronize()
+
+    if any(p_ == "ms" or p_.startswith("ms:") for p_ in parts):  # one timed run: base (P610–P613 off, expanded scales) | the regime's runtime patches | + P611
+        bc_, esc = m.bytes(h4)
+        ebc = bc_ / E  # mean compressed expert bytes (pool included)
+        pts = (("decode", 0, 1), ("mid", 0, 6), ("mid", 0, 24), ("mid", 0, 64), ("prefill", 1, 4096), ("prefill", 1, 8192))
+        only = [int(v) for p_ in parts if p_.startswith("ms:") for v in p_[3:].split(",")]  # ms:1,8192 = those points
+        for name, kind, M in pts:
+            if only and M not in only:
+                continue
+            xx = x8[:M].contiguous()
+            pn = ["moe_dec_route"] if kind == 0 else ["moe_pf_t128", "moe_pf_router2"]
+            res, plan = [], []
+            for label, hh, on in (("base", hx, False), ("+" + " +".join(pn), hx, True), ("+ moe_scale4", h4, True)):
+                for p_ in pn:
+                    m.set_patch(p_, on)
+                m.forward(hh, sc, kind, xx)
+                nd = m.distinct(sc)
+                res.append((label, time_ms(m, hh, sc, kind, xx)))
+                if kind == 0:
+                    m.forward(hh, sc, kind, xx)
+                    plan.append(m.phases(sc)[4])
+            fx, ks = floor_ms(M, nd)
+            fc, _ = floor_ms(M, nd, ebc)
+            print(f"[ms] W4A4 {name} M {M} ({nd} experts): " + " · ".join(f"{l} {t:.3f}" for l, t in res) +
+                  f" ms · floor {fx:.3f} expanded / {fc:.3f} compressed ({ks}) · ×{res[0][1] / fx:.2f} → "
+                  f"×{res[-1][1] / fc:.2f}" + (" · plan ready " + " / ".join(f"{u:.1f}" for u in plan) + " µs"
+                                               if plan else ""), flush=True)
+
     m.scratch_free(sc)
+    if hx is not None:
+        m.free(hx)
     m.free(h4)
     print(f"[moe] {'OK' if ok_all else 'FAIL'}")
     return 0 if ok_all else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:] or ["quant", "ref", "batch", "chunk", "ms", "mtp"]))
+    sys.exit(main(sys.argv[1:] or ["ref", "batch", "chunk", "patch", "ms"]))

@@ -20,11 +20,13 @@
 #include "kernels/sample/sample.h"
 #include "model/model.h"
 #include "model/patches.h"
+#include "model/vision.h"
 
 using namespace glm53f;
 
 namespace {
 std::unique_ptr<Engine> g_e;
+std::unique_ptr<Vision> g_vis;   // the vision tower (model/vision.h): weights on rank 0 (own:0), inert on rank 1
 std::unique_ptr<Spec> g_spec;
 SpecTarget g_tg;
 std::map<int, SpecSeq> g_sq;     // per slot
@@ -82,17 +84,19 @@ torch::Tensor rows_out(const float* lg, int R) {
 }
 
 void init(const std::string& model, const std::string& table, int rank, const std::string& head_ip, int slots,
-          long ctx, int max_rows, int logit_rows, int port, bool pool_warm, bool mtp) {
+          long ctx, int max_rows, int logit_rows, int port, bool pool_warm, bool mtp, int ndraft) {
   (void)pool_warm;  // (the pool is sized by kv_pool_init after the warm-up)
   EngineCfg c;
   c.model_dir = model, c.table = table, c.rank = rank, c.head_ip = head_ip, c.slots = slots, c.ctx = ctx;
   c.max_rows = max_rows, c.logit_rows = std::max(logit_rows, slots), c.port = port, c.mtp = mtp;
+  c.ndraft = ndraft;  // drafts a round (server/model.py DRAFTS; the drafter and core/spec are sized by it)
   g_e = std::make_unique<Engine>(c);
   samp_init(g_e->cfg().logit_rows);
   g_pen.assign(slots, PenSeen{nullptr, nullptr, nullptr});
 }
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
+  g_vis.reset();
   g_sq.clear();
   g_spec.reset();
   samp_free();
@@ -237,6 +241,42 @@ std::map<std::string, double> spec_stats(bool reset) {
           {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
 }
 
+// ---- vision (model/vision.h; server/media.py feed): the tower's embeddings into a prompt step's image / video rows -----
+void vision_init() {  // server/model.py INIT_CALLS (both ranks, before the KV pool: its workspaces are counted)
+  VisionCfg c;
+  c.stage_rows = g_e->cfg().max_rows;  // a prompt step's rows
+  if (!g_vis) g_vis = std::make_unique<Vision>(g_e->weights(), g_e->stream(), c);
+}
+// patches uint8 [P, 1176] (cpu), grids [[t, h, w]] → the tower's out() [P/4][4096] (rank 0, called directly)
+void vision_encode(torch::Tensor patches, const std::vector<std::vector<int64_t>>& grids) {
+  TORCH_CHECK(g_vis && g_vis->on(), "vision: this rank holds no tower (vision_init on rank 0)");
+  TORCH_CHECK(patches.device().is_cpu() && patches.dtype() == torch::kUInt8 && patches.dim() == 2 &&
+              patches.size(1) == vis::kPatch, "vision: patches uint8 [P, 1176] on the cpu");
+  patches = patches.contiguous();
+  std::vector<VisGrid> g;
+  for (auto& x : grids) {
+    TORCH_CHECK(x.size() == 3, "vision: a grid is (t, h, w)");
+    g.push_back(VisGrid{int(x[0]), int(x[1]), int(x[2])});
+  }
+  g_vis->encode(patches.data_ptr<uint8_t>(), g);
+}
+void vision_stage(int r0, int n, int d0) {  // out() rows [r0, r0 + n) → staging rows [d0, d0 + n)
+  TORCH_CHECK(g_vis && g_vis->on(), "vision: this rank holds no tower");
+  g_vis->stage(r0, n, d0);
+}
+// the next step's given rows (both ranks: the server mirrors it): the staging rows in order on rank 0, zeros on rank 1
+void set_input_embeds(const std::vector<int>& rows) {
+  g_e->set_input_embeds(rows, g_vis && g_vis->on() ? g_vis->staging() : nullptr);
+}
+torch::Tensor vision_rows(bool staging, int n) {  // tests: the first n rows of out() or of the staging rows
+  TORCH_CHECK(g_vis && g_vis->on(), "vision: this rank holds no tower");
+  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+  auto t = torch::empty({n, vis::kOut}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
+  CUDA_CHECK(cudaMemcpy(t.data_ptr(), staging ? g_vis->staging() : g_vis->out(), t.numel() * 2,
+                        cudaMemcpyDeviceToDevice));
+  return t;
+}
+
 // ---- tests --------------------------------------------------------------------------------------------------------
 py::dict taps() {
   CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
@@ -281,7 +321,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using nogil = py::call_guard<py::gil_scoped_release>;
   m.def("init", &init, py::arg("model"), py::arg("table"), py::arg("rank"), py::arg("head_ip"), py::arg("slots"),
         py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false,
-        py::arg("mtp") = true, nogil());
+        py::arg("mtp") = true, py::arg("ndraft") = 5, nogil());
   m.def("close", &engine_close, nogil());
   m.def("step", &step, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("all_logits"),
         py::arg("rows") = std::vector<int>{}, py::arg("prefill") = -1, py::arg("verify") = false,
@@ -334,6 +374,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_pos", [](int s, int k) { return g_e->ckpt_pos(s, k); });
   m.def("ckpt_need", [](long q) { return g_e->ckpt_need(q); });
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
+  m.def("vision_init", &vision_init, nogil());
+  m.def("vision_encode", &vision_encode, nogil());
+  m.def("vision_stage", &vision_stage, nogil());
+  m.def("set_input_embeds", &set_input_embeds, nogil());
+  m.def("vision_rows", &vision_rows, py::arg("staging"), py::arg("n"));
   m.def("set_taps", [](bool on) { g_e->set_taps(on); });
   m.def("taps", &taps);
   m.def("info", [](bool full) { return g_e->plan_info(full); }, py::arg("full") = false);
@@ -347,10 +392,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, nogil());
   m.def("prof", &prof);
   m.def("mem_free", &mem_free, nogil());
-  m.def("kv_pool_init", [](double reserve, double rank0, double max_gib) {
-    (void)rank0;
+  // the server's call (server/main.py): kv_pool_init(memory_free_gib, kv_pool_gib, warm) — the pool takes min MemAvailable
+  // of both nodes − reserve, at most max_gib (0: no cap); warm: (the workspaces are reserved at init: nothing to warm)
+  m.def("kv_pool_init", [](double reserve, double max_gib, bool warm) {
+    (void)warm;
     return g_e->kv_pool_init(reserve, max_gib);
-  }, py::arg("reserve_gib"), py::arg("rank0_gib") = 0.0, py::arg("max_gib") = 0.0, nogil());
+  }, py::arg("reserve_gib"), py::arg("max_gib") = 0.0, py::arg("warm") = false, nogil());
   m.def("kv_on", []() { return g_e->caches().pooled(); });
   m.def("kv_need", [](long t) { return g_e->kv_need(t); });
   m.def("kv_held", [](int s) { return g_e->kv_held(s); });

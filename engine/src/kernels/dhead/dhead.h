@@ -21,6 +21,10 @@ void eh_in(const bf16* e, const bf16* const* hp, const bf16* h, long ldh, const 
            bf16* x8, cudaStream_t s);
 // y[i] = RMSNorm(x[r_i]; w) over n columns (n % 8 == 0, n ≤ 4096), r_i = rows ? rows[i] : i; strides in elements
 void rmsnorm(const bf16* x, long ldx, const int* rows, const bf16* w, int n, int M, bf16* y, long ldy, cudaStream_t s);
+// rmsnorm, and in the same launch cy[i] = c[r_i] (bf16 rows of 4096, contiguous — the drafter's XN rows; P680: a row
+// gather folded into the norm)
+void rmsnorm_cp(const bf16* x, long ldx, const int* rows, const bf16* w, int n, int M, bf16* y, long ldy, const bf16* c,
+                bf16* cy, cudaStream_t s);
 // r = bf16(a[m] + res[i_m]) (i_m = rows ? rows[m] : m), y[m] = RMSNorm(r; w) over 4096; r stored when rr != null
 void add_rmsnorm(const bf16* a, const bf16* res, const int* rows, const bf16* w, int M, bf16* rr, bf16* y,
                  cudaStream_t s);
@@ -35,5 +39,15 @@ void add_rmsnorm(const bf16* a, const bf16* res, const int* rows, const bf16* w,
 //            order: per lane its 16 n ascending (fma chain), then xor 16, 8, 4, 2, 1
 void absorb8(const bf16* q, long ldq, const uint8_t* w, const uint8_t* sc, int M, bf16* q_lat, cudaStream_t s);
 void vup8(const bf16* o_lat, const uint8_t* w, const uint8_t* sc, int M, bf16* o, long ldo, cudaStream_t s);
+
+// P682 mtp_qs_side: the draft logits rows of chain step k into core/spec's q rows — row b (lf + b·V) to
+// qs + (slot[b]·ldslot + k)·V when temp[b] > 0 (a sampled draft: the accept test reads the row it was drawn from); slot,
+// temp: device [B]. A plain copy (float4), any stream.
+void qs_rows(const float* lf, int B, int V, const int* slot, const float* temp, float* qs, long ldslot, int k,
+             cudaStream_t s);
+
+// tests: one warp that holds stream s for ns nanoseconds (globaltimer) and touches no memory — a one-GPU stand-in's
+// collective latency (tests/bind/mtp_test.cpp)
+void t_spin(long long ns, cudaStream_t s);
 
 }  // namespace glm53f::dhead

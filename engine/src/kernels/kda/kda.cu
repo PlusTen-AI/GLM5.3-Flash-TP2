@@ -11,6 +11,7 @@
 // prefill (kda_pre_kernel): grid (32 heads, B), 8 warps, tiles of 16 rows in order: conv + prepare (q̃ k̃ k⁻ k_r, λ_c,
 // L, (I+L)⁻¹, M_qk) → chain (MMA m16n8k16 bf16, S [128,128] fp32 as accumulator fragments, 16 v rows a warp) →
 // gated RMSNorm → core; the next tile's inputs are prefetched by cp.async while the current one runs.
+// P660 / P661 (kda_pre_ws_kernel): the same arithmetic with 16 warps, the chain warps fed a tile ahead by prep warps.
 #include "kernels/kda/kda.h"
 
 #include <cooperative_groups.h>
@@ -810,6 +811,576 @@ __global__ void __launch_bounds__(kThreads, 1)
     for (int r = 0; r < 3; r++) st.conv[size_t(r) * kKdaQKV + chan(ch)] = sm.xt[r][ch];
 }
 
+// ================================================= prefill, warp-specialized (P660 kda_pf_ws, P661 kda_pf_ws2) ======
+// kda_pre_kernel's arithmetic value for value (bitwise the base), the work of a tile split by role, one CTA (16 warps)
+// per (head, sequence):
+//   warps 0–7  chain: S [128,128] fp32 in MMA accumulator registers, warp w = v rows 16w … 16w+15 — the base's phase F
+//              per tile on the tile's factor slot; bf16 o (into the slot's v rows, in place) and the Σo² partials
+//   warps 8–15 prep (p = tid − 256), one tile ahead of the chain:
+//              P1 conv + silu (planes q | k | v: a channel pair a thread, its conv window carried in registers) and the
+//                 gate (plane g: a channel pair's g2 and in-tile cumulative sums); P2 l2 norms (rows of q and k), β;
+//              P3 decayed operands q̃ k̃ k⁻ k_r, λ_c → slot; the inputs of tile c+2 requested (cp.async, 2 stages);
+//              P4 L, M_qk (MMA, 2 warps) and (I + L)⁻¹ (4 rounds), meanwhile the other prep warps run the gated
+//                 RMSNorm of the previous tile (its o and partials from its slot, z from registers) → core
+// Handoffs by named barriers: READY[s] (prep arrive → chain sync), DONE[s] (chain arrive → norm warps sync), s = tile & 1.
+// V 1 (P660): the inverse on prep warps 0–1, the norm on prep warps 2–7, β in P2, the next inputs requested in P3.
+// V 2 (P661): the inverse on prep warps 0–3 (half the rows a warp, rounds of 128 threads), the norm on prep warps 4–7,
+//   β in P1 (fast reciprocal), the next inputs requested at P2's start, and the conv / gate quotients computed for
+//   every row before the row mask (V 1 masks the inline-asm reciprocal, which nvcc then branches around row by row).
+// The IEEE divisions / reciprocals of silu and sigmoid are nvcc's fast paths written out (div_fast / rcp_fast) with the
+// operator kept for operands outside their range — the same quotients without the slow-path calls that serialized the
+// base's independent chains. Measured 11-30 (prefill T 4096, one sequence, cycle counters of one CTA a tile): base
+// 19.5K (conv 8.1K, operands 2.3K, inverse 1.9K, chain 2.5K, norm 1.5K, …) → V 1 12.2K a tile on the prep side
+// (P1 4.8K, P2 1.4K, P3 2.2K, P4 2.9K, wait 0.9K), the chain waiting 9.2K of it. µs per call (T 4096, floor 754):
+// base 2375 · V 1 1602 · V 2 1419 — still the prep side's serial phases (32 of 48 SMs: a CTA a head).
+constexpr int kWsThreads = 512;                         // warps 0–7 chain, 8–15 prep
+constexpr int kBarPrep = 1, kBarInv = 2, kBarReady = 3, kBarDone = 5;  // named barriers (READY / DONE: + slot)
+
+__device__ __forceinline__ void nbar_sync(int id, int n) { asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void nbar_arrive(int id, int n) {
+  asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
+}
+// nvcc's IEEE `1.f / d` and `a / b` fast paths (MUFU.RCP + the FMA refinement in nvcc's order). rcp_ok is nvcc's own
+// fast-path test (exponent field 1 … 252); div_ok is a conservative range (|a|, |b| in [2^-60, 2^61)) inside nvcc's.
+__device__ __forceinline__ float rcp_approx(float d) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(d));
+  return r;
+}
+__device__ __forceinline__ float rcp_fast(float d) {
+  const float r = rcp_approx(d);
+  return __fmaf_rn(r, -__fmaf_rn(d, r, -1.f), r);
+}
+__device__ __forceinline__ bool rcp_ok(float d) {
+  return ((__float_as_uint(d) + 0x01800000u) & 0x7f800000u) > 0x01ffffffu;
+}
+__device__ __forceinline__ float div_fast(float a, float b) {
+  const float r0 = rcp_approx(b);
+  const float r1 = __fmaf_rn(r0, __fmaf_rn(-b, r0, 1.f), r0);
+  const float q0 = __fmaf_rn(a, r1, 0.f);
+  return __fmaf_rn(r1, __fmaf_rn(-b, q0, a), q0);
+}
+__device__ __forceinline__ bool div_ok(float a, float b) {
+  return (((__float_as_uint(a) >> 23) & 0xffu) - 67u <= 120u) & (((__float_as_uint(b) >> 23) & 0xffu) - 67u <= 120u);
+}
+__device__ __forceinline__ float conv_acc(float x0, float x1, float x2, float x3, const float4& w) {  // conv_silu's
+  float acc = x0 * w.x;
+  acc = fmaf(x1, w.y, acc);
+  acc = fmaf(x2, w.z, acc);
+  return fmaf(x3, w.w, acc);
+}
+__device__ __forceinline__ uint32_t pk2(float lo, float hi) { return pack2(lo, hi); }
+__device__ __forceinline__ float lo_bf(uint32_t u) { return __uint_as_float(u << 16); }
+__device__ __forceinline__ float hi_bf(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
+
+struct __align__(16) WsSlot {  // one tile's factors (prep → chain); vb is overwritten with o by the chain (→ norm)
+  bf16 qt[kPT][kPitch], kt[kPT][kPitch], kr[kPT][kPitch], vb[kPT][kPitch];
+  bf16 invb[kPT][kIP], mqk[kPT][kIP];
+  float lamc[kKdaD];
+  float beta[kPT];
+  float part[kWarps][kPT];
+};
+struct __align__(16) WsRaw {  // raw inputs of one tile (cp.async)
+  bf16 xr[kPT][kPC];
+  bf16 gr[kPT][kKdaD];
+  uint32_t br[kPT];
+};
+struct __align__(16) WsSmem {
+  WsSlot f[2];
+  WsRaw r[2];
+  union {
+    float cum[kPT][kKdaD];   // P1 → P3
+    float n[7][kPT][kPT];    // P4: L, P0, P1, P2, I0, I1, I2
+  } a;
+  bf16 qb[kPT][kKdaD], kb[kPT][kKdaD];  // conv outputs q, k (P1 → P3)
+  bf16 ki[kPT][kPitch];                 // k⁻ (P3 → P4)
+  float rq[kPT], rk[kPT];
+  bf16 nw[kKdaD];
+};
+
+// R rows × C (2 | 4) columns of X·Y (16×16 fp32) at rows i0 + r, columns j0 …: each element a = fma(X[i][k], Y[k][j], a)
+// from 0, k = 0 … 15 in order (the base's mm)
+template <int R, int C>
+__device__ __forceinline__ void mm_blk(const float (*X)[kPT], const float (*Y)[kPT], int i0, int j0, float (&a)[R][C]) {
+#pragma unroll
+  for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int c = 0; c < C; c++) a[r][c] = 0.f;
+#pragma unroll
+  for (int k4 = 0; k4 < 4; k4++) {
+    float x[R][4];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      const float4 v = *reinterpret_cast<const float4*>(&X[i0 + r][4 * k4]);
+      x[r][0] = v.x, x[r][1] = v.y, x[r][2] = v.z, x[r][3] = v.w;
+    }
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+      float y[C];
+      if constexpr (C == 4) {
+        const float4 v = *reinterpret_cast<const float4*>(&Y[4 * k4 + kk][j0]);
+        y[0] = v.x, y[1] = v.y, y[2] = v.z, y[3] = v.w;
+      } else {
+        const float2 v = *reinterpret_cast<const float2*>(&Y[4 * k4 + kk][j0]);
+        y[0] = v.x, y[1] = v.y;
+      }
+#pragma unroll
+      for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int c = 0; c < C; c++) a[r][c] = fmaf(x[r][kk], y[c], a[r][c]);
+    }
+  }
+}
+__device__ __forceinline__ float beta_fast(uint32_t word, int h) {  // beta_of with the reciprocal's fast path
+  const uint16_t u = (h & 1) ? uint16_t(word >> 16) : uint16_t(word & 0xffffu);
+  const float x = __bfloat162float(__ushort_as_bfloat16(u));
+  const float d = 1.f + __expf(-x);
+  return rcp_ok(d) ? rcp_fast(d) : 1.f / d;
+}
+
+template <int V>
+__global__ void __launch_bounds__(kWsThreads, 1)
+    kda_pre_ws_kernel(KdaW w, KdaIn in, bf16* __restrict__ core, bf16* __restrict__ o_tap,
+                      KdaState* const* __restrict__ states, const int* __restrict__ seq_start) {
+  constexpr int kNorm = V == 1 ? 192 : 128;  // norm threads: the prep warps from kNorm0 / 32 on
+  constexpr int kNorm0 = 256 - kNorm, kInvW = V == 1 ? 2 : 4;  // the inverse warps: prep warps 0 … kInvW − 1
+  extern __shared__ __align__(16) unsigned char ws_raw[];
+  WsSmem& sm = *reinterpret_cast<WsSmem*>(ws_raw);
+  const int h = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
+  const bool chain = tid < 256;
+  const int p = tid - 256, pw = p >> 5;           // prep thread / warp (p < 0: chain)
+  const int pl = chain ? 0 : p >> 6, m = p & 63;  // prep plane (0 q, 1 k, 2 v, 3 g) and channel pair 2m, 2m+1
+  const int c0 = pl * kKdaD + 2 * m;              // local conv channel of the pair (planes 0–2)
+  auto chan = [&](int c) { return (c >> 7) * kKdaP + h * kKdaD + (c & 127); };  // head channel → q|k|v channel
+  // constants first (not written by the step's kernels)
+  float4 wA = {}, wB = {};
+  float2 dtp = {};
+  if (!chain) {
+    if (pl < 3) {
+      wA = __ldg(reinterpret_cast<const float4*>(w.conv_w) + chan(c0));
+      wB = __ldg(reinterpret_cast<const float4*>(w.conv_w) + chan(c0 + 1));
+    } else {
+      dtp = __ldg(reinterpret_cast<const float2*>(w.dt_bias + h * kKdaD) + m);
+    }
+    if (p < kKdaD / 8) reinterpret_cast<uint4*>(sm.nw)[p] = __ldg(reinterpret_cast<const uint4*>(w.norm_w) + p);
+  }
+  const float expA = __ldg(w.expA + h);
+  pdl_launch();
+  pdl_wait();
+  const int row0 = seq_start[b], T = seq_start[b + 1] - row0;
+  if (T <= 0) return;
+  const KdaState st = *states[b];
+  const int ntile = (T + kPT - 1) / kPT;
+
+  if (chain) {
+    // ============================== chain warps ==============================
+    const int wp = tid >> 5, g = lane >> 2, t4 = lane & 3, mi = lane >> 3, mr = lane & 7;
+    const int vr = 16 * wp + g;
+    float* Sb = st.S + size_t(h) * kKdaD * kKdaD;
+    float S[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+      const float2 lo = *reinterpret_cast<const float2*>(Sb + size_t(vr) * kKdaD + 8 * j + 2 * t4);
+      const float2 hi = *reinterpret_cast<const float2*>(Sb + size_t(vr + 8) * kKdaD + 8 * j + 2 * t4);
+      S[j][0] = lo.x, S[j][1] = lo.y, S[j][2] = hi.x, S[j][3] = hi.y;
+    }
+    for (int c = 0; c < ntile; c++) {
+      WsSlot& F = sm.f[c & 1];
+      nbar_sync(kBarReady + (c & 1), kWsThreads);
+      float pt[2][4] = {}, ot[2][4] = {};
+#pragma unroll
+      for (int kk = 0; kk < 8; kk++) {
+        const uint32_t a[4] = {pack2(S[2 * kk][0], S[2 * kk][1]), pack2(S[2 * kk][2], S[2 * kk][3]),
+                               pack2(S[2 * kk + 1][0], S[2 * kk + 1][1]), pack2(S[2 * kk + 1][2], S[2 * kk + 1][3])};
+        uint32_t bk[4], bq[4];
+        ldsm4(bk, &F.kt[(mi >> 1) * 8 + mr][16 * kk + (mi & 1) * 8]);
+        ldsm4(bq, &F.qt[(mi >> 1) * 8 + mr][16 * kk + (mi & 1) * 8]);
+        mma16816(pt[0], a, bk[0], bk[1]);
+        mma16816(pt[1], a, bk[2], bk[3]);
+        mma16816(ot[0], a, bq[0], bq[1]);
+        mma16816(ot[1], a, bq[2], bq[3]);
+      }
+      float vp[2][4];
+#pragma unroll
+      for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+          const int tok = 8 * nt + 2 * t4 + (q & 1), v = vr + (q >> 1) * 8;
+          vp[nt][q] = (bf(F.vb[tok][v]) - pt[nt][q]) * F.beta[tok];
+        }
+      const uint32_t av[4] = {pack2(vp[0][0], vp[0][1]), pack2(vp[0][2], vp[0][3]), pack2(vp[1][0], vp[1][1]),
+                              pack2(vp[1][2], vp[1][3])};
+      float uu[2][4] = {};
+      uint32_t bi[4], bm[4];
+      ldsm4(bi, &F.invb[(mi >> 1) * 8 + mr][(mi & 1) * 8]);
+      mma16816(uu[0], av, bi[0], bi[1]);
+      mma16816(uu[1], av, bi[2], bi[3]);
+      const uint32_t au[4] = {pack2(uu[0][0], uu[0][1]), pack2(uu[0][2], uu[0][3]), pack2(uu[1][0], uu[1][1]),
+                              pack2(uu[1][2], uu[1][3])};
+      ldsm4(bm, &F.mqk[(mi >> 1) * 8 + mr][(mi & 1) * 8]);
+      mma16816(ot[0], au, bm[0], bm[1]);
+      mma16816(ot[1], au, bm[2], bm[3]);
+#pragma unroll
+      for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+        for (int q = 0; q < 2; q++) {  // bf16 o over this warp's own v of vb; Σo² of the warp's 16 v rows per token
+          const int tok = 8 * nt + 2 * t4 + q;
+          const bf16 lo = __float2bfloat16_rn(ot[nt][q]), hi = __float2bfloat16_rn(ot[nt][q + 2]);
+          F.vb[tok][vr] = lo, F.vb[tok][vr + 8] = hi;
+          float p2 = fmaf(bf(hi), bf(hi), bf(lo) * bf(lo));
+          p2 += __shfl_xor_sync(0xffffffffu, p2, 4);
+          p2 += __shfl_xor_sync(0xffffffffu, p2, 8);
+          p2 += __shfl_xor_sync(0xffffffffu, p2, 16);
+          if (g == 0) F.part[wp][tok] = p2;
+        }
+#pragma unroll
+      for (int jj = 0; jj < 8; jj++) {
+        uint32_t bk[4];
+        ldsm4t(bk, &F.kr[(mi & 1) * 8 + mr][16 * jj + (mi >> 1) * 8]);
+#pragma unroll
+        for (int jt = 0; jt < 2; jt++) {
+          const int j = 2 * jj + jt, col = 8 * j + 2 * t4;
+          const float l0 = F.lamc[col], l1 = F.lamc[col + 1];
+          S[j][0] *= l0, S[j][1] *= l1, S[j][2] *= l0, S[j][3] *= l1;
+          mma16816(S[j], au, bk[2 * jt], bk[2 * jt + 1]);
+        }
+      }
+      nbar_arrive(kBarDone + (c & 1), 256 + kNorm);
+    }
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+      *reinterpret_cast<float2*>(Sb + size_t(vr) * kKdaD + 8 * j + 2 * t4) = make_float2(S[j][0], S[j][1]);
+      *reinterpret_cast<float2*>(Sb + size_t(vr + 8) * kKdaD + 8 * j + 2 * t4) = make_float2(S[j][2], S[j][3]);
+    }
+  } else {
+    // ============================== prep warps ==============================
+    auto issue = [&](int t) {  // raw inputs of tile t into stage t & 1 (rows past the end are not read)
+      WsRaw& R = sm.r[t & 1];
+      const int r0 = row0 + t * kPT, n = min(kPT, T - t * kPT);
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        const int j = p + 256 * k, r = j >> 6, wc = j & 63;
+        if (r < n) {
+          const size_t row = size_t(r0 + r);
+          if (wc < 48) cp16(&R.xr[r][wc * 8], in.qkv + row * in.ld_qkv + (wc >> 4) * kKdaP + h * kKdaD + (wc & 15) * 8);
+          else cp16(&R.gr[r][(wc - 48) * 8], in.g + row * in.ld_g + h * kKdaD + (wc - 48) * 8);
+        }
+      }
+      if (p < n) cp4(&R.br[p], in.beta + size_t(r0 + p) * in.ld_beta + (h & ~1));
+    };
+    // norm units of this thread (prep threads kNorm0 …): u = gt, gt + kNorm → row u >> 4, columns (u & 15)·8 … +7
+    const int gt = p - kNorm0;
+    const int nu = gt < 0 ? 0 : gt + kNorm < 256 ? 2 : 1;
+    uint4 zp[2] = {}, zn[2] = {};  // z of the previous tile (its norm), of this tile
+    auto zload = [&](int t, uint4 (&z)[2]) {
+      const int n = min(kPT, T - t * kPT);
+#pragma unroll
+      for (int k = 0; k < 2; k++) {
+        const int u = gt + kNorm * k, i = u >> 4, c8 = (u & 15) * 8;
+        if (k < nu && i < n)
+          z[k] = __ldcs(reinterpret_cast<const uint4*>(in.z + size_t(row0 + t * kPT + i) * in.ld_z + h * kKdaD + c8));
+      }
+    };
+    auto norm = [&](int t, const uint4 (&z)[2]) {  // gated RMSNorm of tile t → core (and o_tap)
+      const WsSlot& F = sm.f[t & 1];
+      const int n = min(kPT, T - t * kPT);
+#pragma unroll
+      for (int k = 0; k < 2; k++) {
+        const int u = gt + kNorm * k, i = u >> 4, c8 = (u & 15) * 8;
+        if (k < nu && i < n) {
+          float tot = 0.f;
+#pragma unroll
+          for (int q = 0; q < kWarps; q++) tot += F.part[q][i];
+          const float r = rsqrtf(tot / 128.f + kKdaNormEps);
+          const uint4 ov = *reinterpret_cast<const uint4*>(&F.vb[i][c8]);
+          const uint4 wv = *reinterpret_cast<const uint4*>(&sm.nw[c8]);
+          const uint32_t ou[4] = {ov.x, ov.y, ov.z, ov.w}, wu[4] = {wv.x, wv.y, wv.z, wv.w};
+          const uint32_t zu[4] = {z[k].x, z[k].y, z[k].z, z[k].w};
+          float sg[8];
+          bool bad = false;
+#pragma unroll
+          for (int q = 0; q < 4; q++) {
+            const float d0 = 1.f + __expf(-lo_bf(zu[q])), d1 = 1.f + __expf(-hi_bf(zu[q]));
+            bad |= !(rcp_ok(d0) & rcp_ok(d1));
+            sg[2 * q] = rcp_fast(d0), sg[2 * q + 1] = rcp_fast(d1);
+          }
+          if (bad) {
+#pragma unroll
+            for (int q = 0; q < 4; q++) sg[2 * q] = sigm(lo_bf(zu[q])), sg[2 * q + 1] = sigm(hi_bf(zu[q]));
+          }
+          uint32_t res[4];
+#pragma unroll
+          for (int q = 0; q < 4; q++)
+            res[q] = pk2(lo_bf(ou[q]) * r * lo_bf(wu[q]) * sg[2 * q], hi_bf(ou[q]) * r * hi_bf(wu[q]) * sg[2 * q + 1]);
+          const size_t at = size_t(row0 + t * kPT + i) * kKdaP + h * kKdaD + c8;
+          *reinterpret_cast<uint4*>(core + at) = make_uint4(res[0], res[1], res[2], res[3]);
+          if (o_tap) *reinterpret_cast<uint4*>(o_tap + at) = ov;
+        }
+      }
+    };
+    // conv window (planes 0–2): raw rows −3, −2, −1 of the pair = the conv state
+    float wa[3] = {}, wb[3] = {};
+    if (pl < 3) {
+#pragma unroll
+      for (int r = 0; r < 3; r++) {
+        const uint32_t u = *reinterpret_cast<const uint32_t*>(st.conv + size_t(r) * kKdaQKV + chan(c0));
+        wa[r] = lo_bf(u), wb[r] = hi_bf(u);
+      }
+    }
+    issue(0);
+    cp_commit();
+    if (ntile > 1) issue(1);
+    cp_commit();
+    for (int c = 0; c < ntile; c++) {
+      const int s = c & 1, n = min(kPT, T - c * kPT);
+      WsSlot& F = sm.f[s];
+      const WsRaw& R = sm.r[s];
+      zload(c, zn);
+      cp_wait<1>();
+      nbar_sync(kBarPrep, 256);  // tile c's inputs visible; the previous tile's scratch reads are done
+      // ---- P1
+      if (pl < 3) {  // conv + silu of channels c0, c0 + 1 (rows ≥ n: 0)
+        float xa[kPT + 3], xb[kPT + 3];
+#pragma unroll
+        for (int r = 0; r < 3; r++) xa[r] = wa[r], xb[r] = wb[r];
+#pragma unroll
+        for (int i = 0; i < kPT; i++) {
+          const uint32_t u = i < n ? *reinterpret_cast<const uint32_t*>(&R.xr[i][c0]) : 0u;
+          xa[3 + i] = lo_bf(u), xb[3 + i] = hi_bf(u);
+        }
+        bf16* dst = pl == 0 ? &sm.qb[0][2 * m] : pl == 1 ? &sm.kb[0][2 * m] : &F.vb[0][2 * m];
+        const int pitch = pl < 2 ? kKdaD : kPitch;
+        bool bad = false;
+#pragma unroll
+        for (int i = 0; i < kPT; i++) {
+          const float a0 = conv_acc(xa[i], xa[i + 1], xa[i + 2], xa[i + 3], wA);
+          const float a1 = conv_acc(xb[i], xb[i + 1], xb[i + 2], xb[i + 3], wB);
+          const float d0 = 1.f + __expf(-a0), d1 = 1.f + __expf(-a1);
+          bad |= (i < n) & !(div_ok(a0, d0) & div_ok(a1, d1));
+          if constexpr (V == 1) {
+            *reinterpret_cast<uint32_t*>(dst + i * pitch) = i < n ? pk2(div_fast(a0, d0), div_fast(a1, d1)) : 0u;
+          } else {
+            const uint32_t y = pk2(div_fast(a0, d0), div_fast(a1, d1));
+            *reinterpret_cast<uint32_t*>(dst + i * pitch) = i < n ? y : 0u;
+          }
+        }
+        if (bad) {  // rare: the operator for every row (equal to the fast path wherever that held)
+#pragma unroll
+          for (int i = 0; i < kPT; i++) {
+            const float y0 = conv_silu(xa[i], xa[i + 1], xa[i + 2], xa[i + 3], wA);
+            const float y1 = conv_silu(xb[i], xb[i + 1], xb[i + 2], xb[i + 3], wB);
+            *reinterpret_cast<uint32_t*>(dst + i * pitch) = i < n ? pk2(y0, y1) : 0u;
+          }
+        }
+        if (n == kPT) {  // next window = raw rows n−3 … n−1
+#pragma unroll
+          for (int r = 0; r < 3; r++) wa[r] = xa[kPT + r], wb[r] = xb[kPT + r];
+        } else {
+#pragma unroll
+          for (int q = 1; q < kPT; q++)
+            if (q == n) {
+#pragma unroll
+              for (int r = 0; r < 3; r++) wa[r] = xa[q + r], wb[r] = xb[q + r];
+            }
+        }
+        if (V == 2 && pl == 2 && m < kPT) F.beta[m] = m < n ? beta_fast(R.br[m], h) : 0.f;
+      } else {  // gate: g2 of channels 2m, 2m+1 and their in-tile cumulative sums (rows ≥ n: g2 = 0)
+        float ga[kPT], gb[kPT];
+        bool bad = false;
+#pragma unroll
+        for (int i = 0; i < kPT; i++) {
+          const uint32_t u = i < n ? *reinterpret_cast<const uint32_t*>(&R.gr[i][2 * m]) : 0u;
+          const float x0 = expA * (lo_bf(u) + dtp.x), x1 = expA * (hi_bf(u) + dtp.y);
+          const float d0 = 1.f + __expf(-x0), d1 = 1.f + __expf(-x1);
+          bad |= (i < n) & !(rcp_ok(d0) & rcp_ok(d1));
+          if constexpr (V == 1) {
+            ga[i] = i < n ? kKdaLowerBound * rcp_fast(d0) * kLog2e : 0.f;
+            gb[i] = i < n ? kKdaLowerBound * rcp_fast(d1) * kLog2e : 0.f;
+          } else {
+            const float e0 = kKdaLowerBound * rcp_fast(d0) * kLog2e, e1 = kKdaLowerBound * rcp_fast(d1) * kLog2e;
+            ga[i] = i < n ? e0 : 0.f;
+            gb[i] = i < n ? e1 : 0.f;
+          }
+        }
+        if (bad) {
+#pragma unroll
+          for (int i = 0; i < kPT; i++) {
+            const uint32_t u = i < n ? *reinterpret_cast<const uint32_t*>(&R.gr[i][2 * m]) : 0u;
+            ga[i] = i < n ? gate_g2(lo_bf(u), dtp.x, expA) : 0.f;
+            gb[i] = i < n ? gate_g2(hi_bf(u), dtp.y, expA) : 0.f;
+          }
+        }
+        float ra = 0.f, rb = 0.f;
+#pragma unroll
+        for (int i = 0; i < kPT; i++) {
+          ra = ra + ga[i], rb = rb + gb[i];
+          *reinterpret_cast<float2*>(&sm.a.cum[i][2 * m]) = make_float2(ra, rb);
+        }
+      }
+      nbar_sync(kBarPrep, 256);
+      // ---- P2: (V 2: inputs of tile c+2 into stage s, free since P1) l2 norms (eps inside rsqrt) of rows pw, pw + 8
+      // of q and k; (V 1) β
+      if constexpr (V == 2) {
+        if (c + 2 < ntile) issue(c + 2);
+        cp_commit();
+      }
+#pragma unroll
+      for (int i = pw; i < kPT; i += 8) {
+        const float4 q = bf4(&sm.qb[i][4 * lane]), k = bf4(&sm.kb[i][4 * lane]);
+        const float sq = warp_sum(dot4(q, q)), sk = warp_sum(dot4(k, k));
+        if (lane == 0) sm.rq[i] = rsqrtf(sq + kKdaL2Eps), sm.rk[i] = rsqrtf(sk + kKdaL2Eps);
+      }
+      if constexpr (V == 1) {
+        if (p < kPT) F.beta[p] = p < n ? beta_of(R.br[p], h) : 0.f;
+      }
+      nbar_sync(kBarPrep, 256);
+      // ---- P3: (V 1: inputs of tile c+2, stage s is free) decayed operands (one bf16 rounding each), λ_c
+      if constexpr (V == 1) {
+        if (c + 2 < ntile) issue(c + 2);
+        cp_commit();
+      }
+      {
+        const float2 cC = *reinterpret_cast<const float2*>(&sm.a.cum[kPT - 1][2 * m]);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const int i = (p >> 6) + 4 * k;
+          const uint32_t qq = *reinterpret_cast<const uint32_t*>(&sm.qb[i][2 * m]);
+          const uint32_t kq = *reinterpret_cast<const uint32_t*>(&sm.kb[i][2 * m]);
+          const float2 cu = *reinterpret_cast<const float2*>(&sm.a.cum[i][2 * m]);
+          const float rqi = sm.rq[i], rki = sm.rk[i];
+          const float qn0 = lo_bf(qq) * rqi, kn0 = lo_bf(kq) * rki, qn1 = hi_bf(qq) * rqi, kn1 = hi_bf(kq) * rki;
+          const float lam0 = ex2(cu.x), lami0 = ex2(-cu.x), lamr0 = ex2(cC.x - cu.x);
+          const float lam1 = ex2(cu.y), lami1 = ex2(-cu.y), lamr1 = ex2(cC.y - cu.y);
+          *reinterpret_cast<uint32_t*>(&F.qt[i][2 * m]) = pk2(qn0 * lam0 * kQScale, qn1 * lam1 * kQScale);
+          *reinterpret_cast<uint32_t*>(&F.kt[i][2 * m]) = pk2(kn0 * lam0, kn1 * lam1);
+          *reinterpret_cast<uint32_t*>(&sm.ki[i][2 * m]) = pk2(kn0 * lami0, kn1 * lami1);
+          *reinterpret_cast<uint32_t*>(&F.kr[i][2 * m]) = pk2(kn0 * lamr0, kn1 * lamr1);
+        }
+        if (p < 64) *reinterpret_cast<float2*>(&F.lamc[2 * m]) = make_float2(ex2(cC.x), ex2(cC.y));
+      }
+      nbar_sync(kBarPrep, 256);
+      if (pw < kInvW) {
+        // ---- P4: L = β_i·(k̃_i·k⁻_j) (j < i) and I − L (prep warp 0), M_qk (prep warp 1); then (I + L)⁻¹ =
+        // (I − L)(I + L²)(I + L⁴)(I + L⁸) in 4 rounds of the inverse warps
+        float(*N)[kPT][kPT] = sm.a.n;  // L, P0, P1, P2, I0, I1, I2
+        if (pw < 2) {
+          const int g = lane >> 2, t4 = lane & 3, mi = lane >> 3, mr = lane & 7;
+          float acc[2][4] = {};
+          const bf16(*A)[kPitch] = pw == 0 ? F.kt : F.qt;
+#pragma unroll
+          for (int kk = 0; kk < 8; kk++) {
+            uint32_t a[4], bb[4];
+            ldsm4(a, &A[(mi & 1) * 8 + mr][16 * kk + (mi >> 1) * 8]);
+            ldsm4(bb, &sm.ki[(mi >> 1) * 8 + mr][16 * kk + (mi & 1) * 8]);
+            mma16816(acc[0], a, bb[0], bb[1]);
+            mma16816(acc[1], a, bb[2], bb[3]);
+          }
+#pragma unroll
+          for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+              const int i = g + (q >> 1) * 8, j = 8 * nt + 2 * t4 + (q & 1);
+              if (pw == 0) {
+                const float L = j < i ? F.beta[i] * acc[nt][q] : 0.f;
+                N[0][i][j] = L;
+                N[4][i][j] = (i == j ? 1.f : 0.f) - L;
+              } else {
+                F.mqk[i][j] = __float2bfloat16_rn(j <= i ? acc[nt][q] : 0.f);
+              }
+            }
+        }
+        nbar_sync(kBarInv, 32 * kInvW);
+        if constexpr (V == 1) {
+          {  // P0 = L·L, rows 8·pw … 8·pw + 7
+            const int i0 = 8 * pw + (lane >> 2), j0 = 4 * (lane & 3);
+            float a[1][4];
+            mm_blk<1, 4>(N[0], N[0], i0, j0, a);
+            *reinterpret_cast<float4*>(&N[1][i0][j0]) = make_float4(a[0][0], a[0][1], a[0][2], a[0][3]);
+          }
+          nbar_sync(kBarInv, 64);
+          const int i0 = 2 * (lane >> 2), j0 = 4 * (lane & 3);
+#pragma unroll
+          for (int rd = 0; rd < 2; rd++) {  // warp 0: I(r+1) = I(r) + I(r)·P(r); warp 1: P(r+1) = P(r)·P(r)
+            float a[2][4];
+            if (pw == 0) {
+              mm_blk<2, 4>(N[4 + rd], N[1 + rd], i0, j0, a);
+#pragma unroll
+              for (int r = 0; r < 2; r++) {
+                const float4 x = *reinterpret_cast<const float4*>(&N[4 + rd][i0 + r][j0]);
+                *reinterpret_cast<float4*>(&N[5 + rd][i0 + r][j0]) =
+                    make_float4(x.x + a[r][0], x.y + a[r][1], x.z + a[r][2], x.w + a[r][3]);
+              }
+            } else {
+              mm_blk<2, 4>(N[1 + rd], N[1 + rd], i0, j0, a);
+#pragma unroll
+              for (int r = 0; r < 2; r++)
+                *reinterpret_cast<float4*>(&N[2 + rd][i0 + r][j0]) = make_float4(a[r][0], a[r][1], a[r][2], a[r][3]);
+            }
+            nbar_sync(kBarInv, 64);
+          }
+          {  // inverse = I2 + I2·P2 (bf16), rows 8·pw … 8·pw + 7
+            const int i1 = 8 * pw + (lane >> 2);
+            float a[1][4];
+            mm_blk<1, 4>(N[6], N[3], i1, j0, a);
+            const float4 x = *reinterpret_cast<const float4*>(&N[6][i1][j0]);
+            *reinterpret_cast<uint2*>(&F.invb[i1][j0]) = make_uint2(pk2(x.x + a[0][0], x.y + a[0][1]),
+                                                                    pk2(x.z + a[0][2], x.w + a[0][3]));
+          }
+        } else {
+          // 4 warps: rounds 1 and 4 a quarter of the rows a warp (1 × 2 a lane); rounds 2, 3 warps 0–1 the I products,
+          // warps 2–3 the powers (half the rows a warp, 1 × 4 a lane)
+          const int iq = 4 * pw + (lane >> 3), jq = 2 * (lane & 7);
+          {  // P0 = L·L
+            float a[1][2];
+            mm_blk<1, 2>(N[0], N[0], iq, jq, a);
+            *reinterpret_cast<float2*>(&N[1][iq][jq]) = make_float2(a[0][0], a[0][1]);
+          }
+          nbar_sync(kBarInv, 128);
+          const int ih = 8 * (pw & 1) + (lane >> 2), jh = 4 * (lane & 3);
+#pragma unroll
+          for (int rd = 0; rd < 2; rd++) {  // I(r+1) = I(r) + I(r)·P(r) (warps 0–1); P(r+1) = P(r)·P(r) (warps 2–3)
+            float a[1][4];
+            if (pw < 2) {
+              mm_blk<1, 4>(N[4 + rd], N[1 + rd], ih, jh, a);
+              const float4 x = *reinterpret_cast<const float4*>(&N[4 + rd][ih][jh]);
+              *reinterpret_cast<float4*>(&N[5 + rd][ih][jh]) =
+                  make_float4(x.x + a[0][0], x.y + a[0][1], x.z + a[0][2], x.w + a[0][3]);
+            } else {
+              mm_blk<1, 4>(N[1 + rd], N[1 + rd], ih, jh, a);
+              *reinterpret_cast<float4*>(&N[2 + rd][ih][jh]) = make_float4(a[0][0], a[0][1], a[0][2], a[0][3]);
+            }
+            nbar_sync(kBarInv, 128);
+          }
+          {  // inverse = I2 + I2·P2 (bf16)
+            float a[1][2];
+            mm_blk<1, 2>(N[6], N[3], iq, jq, a);
+            const float2 x = *reinterpret_cast<const float2*>(&N[6][iq][jq]);
+            *reinterpret_cast<uint32_t*>(&F.invb[iq][jq]) = pk2(x.x + a[0][0], x.y + a[0][1]);
+          }
+        }
+        nbar_arrive(kBarReady + s, kWsThreads);
+      } else {
+        nbar_arrive(kBarReady + s, kWsThreads);
+        if (c > 0) {
+          nbar_sync(kBarDone + ((c - 1) & 1), 256 + kNorm);
+          norm(c - 1, zp);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < 2; k++) zp[k] = zn[k];
+    }
+    if (gt >= 0) {
+      nbar_sync(kBarDone + ((ntile - 1) & 1), 256 + kNorm);
+      norm(ntile - 1, zp);
+    }
+    if (pl < 3) {  // conv state = raw rows T−3 … T−1
+#pragma unroll
+      for (int r = 0; r < 3; r++)
+        *reinterpret_cast<uint32_t*>(st.conv + size_t(r) * kKdaQKV + chan(c0)) = pk2(wa[r], wb[r]);
+    }
+  }
+}
+
 // ---- launches ----------------------------------------------------------------------------------------------------
 template <bool SPEC, bool PEND>
 void launch_dec(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* const* states, KdaRec* const* recs,
@@ -840,6 +1411,22 @@ void launch_pre(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* c
   }();
   (void)attr;
   kda_pre_kernel<<<dim3(kKdaH, B), kThreads, sizeof(PreSmem), s>>>(w, in, core, o, states, seq_start);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+constexpr size_t kWsSmemMax = 101376;  // GB10 opt-in shared memory per block
+static_assert(sizeof(WsSmem) <= kWsSmemMax, "P660 smem");
+
+template <int V>
+void launch_ws(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* const* states, const int* seq_start,
+               int B, cudaStream_t s) {
+  static const bool attr = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(kda_pre_ws_kernel<V>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    int(sizeof(WsSmem))));
+    return true;
+  }();
+  (void)attr;
+  kda_pre_ws_kernel<V><<<dim3(kKdaH, B), kWsThreads, sizeof(WsSmem), s>>>(w, in, core, o, states, seq_start);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -935,8 +1522,11 @@ KdaRec kda_rec_at(void* base) {  // row 0's eg | dl | k | x; every offset a mult
 void kda_forward(KdaKind kind, const KdaW& w, const KdaIn& in, bf16* core, KdaState* const* states,
                  const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap) {
   if (B <= 0 || M <= 0) return;
-  if (kind == KdaKind::prefill) launch_pre(w, in, core, o_tap, states, seq_start, B, s);
-  else launch_dec<false, false>(w, in, core, o_tap, states, nullptr, nullptr, nullptr, seq_start, B, M, s);
+  if (kind == KdaKind::dec)
+    launch_dec<false, false>(w, in, core, o_tap, states, nullptr, nullptr, nullptr, seq_start, B, M, s);
+  else if (!patch::on(patch::kda_pf_ws)) launch_pre(w, in, core, o_tap, states, seq_start, B, s);
+  else if (patch::on(patch::kda_pf_ws2)) launch_ws<2>(w, in, core, o_tap, states, seq_start, B, s);  // P661
+  else launch_ws<1>(w, in, core, o_tap, states, seq_start, B, s);                                    // P660
 }
 
 void kda_verify(const KdaW& w, const KdaIn& in, bf16* core, KdaState* const* states, KdaRec* const* recs,

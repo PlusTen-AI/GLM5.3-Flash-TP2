@@ -27,7 +27,7 @@ copy_tree() {
 if [ -z "${G53_TP2_LOCKED:-}" ]; then
   if [ -n "${G53_TREE:-}" ]; then
     copy_tree
-    pre() { on "$1" "docker run --rm --name glm53f-pre-$G53_TREE-$1-$$ --label project=glm-5.3-flash --user 1000:1000 -e HOME=/tmp \
+    pre() { on "$1" "flock -s $WORK/cache/gpu.share docker run --rm --name glm53f-pre-$G53_TREE-$1-$$ --label project=glm-5.3-flash --user 1000:1000 -e HOME=/tmp \
       -e HF_HOME=/tmp/hf --gpus all -v $WORK:/work -w $SRC -e G53_EXT_CACHE=/work/dev/$G53_TREE/ext glm53f-plus:dev \
       python3 engine/tests/build.py /work/dev/$G53_TREE/build-$1.log"; }
     pre A > /tmp/.glm53f_pre_A.$$ 2>&1 & pa=$!; pre B > /tmp/.glm53f_pre_B.$$ 2>&1 & pb=$!

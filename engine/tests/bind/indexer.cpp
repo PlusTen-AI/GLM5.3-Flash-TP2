@@ -1,12 +1,13 @@
 // Test binding for the indexer family (engine/src/kernels/indexer/indexer.cu): every stage on caller-owned tensors
-// (head weights, query rotation, LayerNorm + pooling + ring, scores, local selection, rank merge + expand) and the
-// MMA probe (tests/test_indexer.py).
+// (head weights, query rotation, LayerNorm + pooling + ring, scores, local selection, rank merge + expand)
+// (tests/test_indexer.py).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
 #include <vector>
 
 #include "kernels/indexer/indexer.h"
+#include "model/patches.h"
 
 namespace {
 using glm53f::bf16;
@@ -66,11 +67,6 @@ torch::Tensor score(torch::Tensor q8, torch::Tensor wq, torch::Tensor seqs, int 
                     C(pl, ring, rank, nrank), P<float>(L), ldl, st());
   return L;
 }
-void score_into(torch::Tensor L, torch::Tensor q8, torch::Tensor wq, torch::Tensor seqs, int max_pos, torch::Tensor pl,
-                torch::Tensor ring, int rank, int nrank) {
-  glm53f::idx_score(P<const uint8_t>(q8), P<const float>(wq), S(seqs), int(seqs.size(0)), 0, int(q8.size(0)), max_pos,
-                    C(pl, ring, rank, nrank), P<float>(L), int(L.size(1)), st());
-}
 int64_t ws_bytes(int rows, int max_pos, int nrank, bool prefill) {
   return int64_t(glm53f::idx_ws_bytes(rows, max_pos, nrank, prefill));
 }
@@ -94,12 +90,10 @@ std::vector<torch::Tensor> merge(torch::Tensor cand, torch::Tensor seqs) {
   return {idx, cnt};
 }
 void force_path(int path, int stride) { glm53f::idx_force_path(path, stride); }
-torch::Tensor mma_probe(torch::Tensor q8, torch::Tensor k8) {
-  const int n = int(q8.size(0));
-  auto d = torch::empty({n, 3, 16, 8}, q8.options().dtype(torch::kFloat32));
-  glm53f::idx_mma_probe(P<const uint8_t>(q8), P<const uint8_t>(k8), n, P<float>(d), st());
-  return d;
-}
+void dsel_cap(int cap) { glm53f::idx_dsel_cap(cap); }
+void test_gates(int min_pools, int min_rows) { glm53f::idx_test_gates(min_pools, min_rows); }
+void set_patch(const std::string& name, bool on) { glm53f::patch::set(name, on); }
+bool patch_on(const std::string& name) { return glm53f::patch::on(name); }
 std::vector<int64_t> perm() {  // byte position of each dim (MMA order)
   std::vector<int64_t> v(128);
   for (int d = 0; d < 128; d++) v[d] = glm53f::idx_pos_of(d);
@@ -113,11 +107,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("knorm", &knorm);
   m.def("kpool", &kpool);
   m.def("score", &score);
-  m.def("score_into", &score_into);
   m.def("ws_bytes", &ws_bytes);
   m.def("select", &select_);
   m.def("merge", &merge);
   m.def("force_path", &force_path);
-  m.def("mma_probe", &mma_probe);
+  m.def("dsel_cap", &dsel_cap);
+  m.def("test_gates", &test_gates);
+  m.def("set_patch", &set_patch);
+  m.def("patch_on", &patch_on);
   m.def("perm", &perm);
 }

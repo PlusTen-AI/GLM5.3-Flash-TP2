@@ -24,9 +24,9 @@ dense          mxfp8 (layers 0–2)            0.44         0.22           0.22 
 indexer        bf16 (11)                     0.15         0.15           0.15   replicated
 router · mhc · norms                         0.16         0.16           0.16   replicated
 mtp (head, dsa, shared, indexer, router)     0.21         0.15           0.15   eh_proj (64 MiB) replicated, rest as above
-visual         nvfp4_w4a16 · mxfp8 · bf16    0.36         0              0      skipped (text only)
+visual         nvfp4_w4a16 · mxfp8 · bf16    0.36      0.36 / 0       0.36 / 0   rank 0 only (own:0, model/vision.h)
 expert input_scale (36,288 fp32 scalars)     0.00      0.00           0.00   replicated (W4A4 activation scales)
-total                                      165.24        86.76          87.52
+total                                      165.24        86.76          87.52   (rank 0 + the tower: 87.13 kept, 87.88 read)
 ```
 
 A layer a rank: KDA + MoE 2,030 MiB (experts 1,944 · KDA 70.4 · shared 12 · router 2.3 · mHC 1.5), DSA + MoE
@@ -40,14 +40,14 @@ csf decode: 0.52 ms a whole plane on one thread (measured, A, layer 10 expert 0)
 
 | copy | a rank | status |
 |---|---:|---|
-| csf → plain E4M3 scales (routed experts) | +4.05 GiB vs the compressed half (8.86 kept vs 4.81) | planned (decided: decode at load). Keeping csf and decoding in the MoE kernel would give the 4 GiB back — only if the pool falls short |
+| csf → in-kernel 4-bit scale records (routed experts, P611 moe_scale4, session 2) | experts 1,898 → 1,809 MiB a layer: −3.7 GiB a rank vs the load-time E4M3 expansion (escapes 0.29 %, whole-chunk fallback 0.31 % over 72 planes) | done 11-30 (P611 on; P611 off = the E4M3 expansion) |
 | 12-bit copies of bf16 linears (base P013 / P098): KDA b/f_a/f_b/g_a/g_b 145 MiB, indexer wq_b/wk/weights_proj 146 MiB, DSA kv_b 176 MiB, MTP eh_proj 64 MiB (0.52 GiB) | −0.13 GiB with P098 (12-bit only, lossless, checked at upload) | planned where the kernel reads them as a Lin (kv_b only if MLA keeps it a Lin; absorbed W_UK/W_UV are bmm operands) |
 | MTP kv_b_proj → bf16 (layer 45 only; the 11 main DSA layers' kv_b is bf16 in the checkpoint): MXFP8 [32768, 512], E8M0 per 32 → bf16(fp32(e4m3) · 2^(s−127)) as upstream's scaled_dequantize, exact (a power-of-two scale on 3 mantissa bits fits bf16), so the same MLA kernels run it | +7.75 MiB (bf16 half 16 MiB replaces the MXFP8 half 8 + 0.25 MiB) | planned (agent mla) |
 | draft lm_head NVFP4 (MTP draft passes only; official `VLLM_MTP_NVFP4_LM_HEAD`, Qwen P006) | +0.17 GiB (151 MiB codes + 19 MiB scales) | planned for the drafter; target head and accept test unchanged |
 | fusions at upload: KDA q‖k‖v (MXFP8) and b‖f_a‖g_a (bf16), DSA q_a‖kv_a (FP8 blocks), expert gate‖up, kernel tile layouts | 0 (re-laid, not copied) | per family agent |
-| vision tower | 0.36 GiB (+ its activation peak, ~2–3 GiB on one rank, Qwen Plus measured 2.7) | skipped by default |
+| vision tower (rank 0) | 0.36 GiB weights as stored (MXFP8 attention via kernels/gemm, NVFP4 MLP / merger re-laid for kernels/vision, bf16 patch embed with K padded 1176 → 1216, downsample re-laid) + workspaces at 32,768 patches a call ≈ 0.6 GiB (residual / norm / q‖k‖v rows 10 KiB a patch, MLP rows 64 MiB, embedding out 64 MiB, the step's staging 64 MiB, MXFP8 act quant) | loaded (rank 1: 0) — the workspaces could alias the prefill activations (the tower runs between steps): −0.5 GiB |
 
-Net with the planned copies: **≈ 86.8 GiB a rank**.
+Net with the planned copies: **≈ 86.8 GiB a rank** (rank 0 + the vision tower ≈ 0.36 + 0.6 workspaces).
 
 ## Cache bytes
 

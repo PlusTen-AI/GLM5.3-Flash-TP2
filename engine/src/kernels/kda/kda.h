@@ -48,7 +48,8 @@
 //   prefill  chunked form, one CTA per (head, sequence), tiles of 16 in order, S in MMA accumulator registers (8 warps ×
 //            16 v rows). Deterministic; chunk-size invariant for calls split at multiples of 16 rows of the sequence
 //            (the state passes in fp32, the conv tail as the raw bf16 rows): bitwise equal to one call.
-//            Bits differ from dec (other form) — the reference gate owns them.
+//            Bits differ from dec (other form) — the reference gate owns them. P660 / P661: the same values from a
+//            warp-specialized kernel (16 warps: 8 on the chain, 8 a tile ahead on the prepare and the norm).
 //   long ctx n/a (state is fixed size; prefill cost is linear in T).
 //
 // ---- day-1 checklist (docs/ladder.md) -------------------------------------------------------------------------------

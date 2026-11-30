@@ -96,6 +96,7 @@ import sys
 import threading
 import time
 
+import media
 import qlog
 import settings
 from copy_draft import MIN_COPY, Copier
@@ -293,6 +294,7 @@ class Slot:
     def __init__(self, i):
         self.i, self.hist, self.req, self.used = i, [], None, 0.0  # hist: the tokens the caches hold
         self.ck = {}  # P146: engine entry → (history position, pool chunks) of the slot's checkpoints
+        self.media = {}  # first row of each image / video-group run in hist → (digest, group) (feature rows share ids)
 
 
 def _f32(x):
@@ -321,6 +323,21 @@ def _gate_k(conf, k, gate):
             break
         g += 1
     return g
+
+
+def _media_rows(P):
+    """{first row of each feature run: (digest, group)} of a prompt with media (chat.Prompt.media), else {}"""
+    pl = getattr(P, "media", None)
+    return {sp.row: (pl.items[sp.item].digest, sp.group) for sp in pl.spans} if pl else {}
+
+
+def _mlcp(s, P):
+    """the common prefix of slot s's history and P, cut at the first feature run whose media differ"""
+    c, rk = _lcp(s.hist, P), _media_rows(P)
+    for row in set(rk) | set(s.media):
+        if row < c and rk.get(row) != s.media.get(row):
+            c = row
+    return c
 
 
 def _lcp(a, b):
@@ -446,7 +463,7 @@ class Scheduler:
         opts = []  # (positions kept, continuation, −used, slot, entry)
         for s in free:
             if s.hist:
-                c = _lcp(s.hist, P)
+                c = _mlcp(s, P)
                 if c == len(s.hist) < len(P):
                     opts.append((c, 1, -s.used, s.i, None))
                 else:
@@ -457,7 +474,7 @@ class Scheduler:
         best, src = self.slots[i], None
         for s in self.slots:  # P146: a busy slot's checkpoint that holds more, copied
             if s.req is not None and s.ck and max(p for p, _ in s.ck.values()) > n:
-                q, kk = self._ck_at(s, _lcp(s.hist, P), len(P))
+                q, kk = self._ck_at(s, _mlcp(s, P), len(P))
                 if q > n:
                     n, cont, src, k = q, 0, s, kk
         if not n or src is not None:
@@ -470,10 +487,12 @@ class Scheduler:
             r.cached, r.reuse = n, "continued"
         elif src is not None and self.eng.ckpt_copy(best.i, src.i, k):
             best.hist, best.ck = src.hist[:n], {}
+            best.media = {k: v for k, v in src.media.items() if k < n}
             r.cached, r.reuse = n, f"via slot {src.i}'s checkpoint"
         elif n and src is None:
             self.eng.ckpt_restore(best.i, k)
             best.hist, best.ck = best.hist[:n], {kk: v for kk, v in best.ck.items() if v[0] <= n}
+            best.media = {k: v for k, v in best.media.items() if k < n}
             r.cached, r.reuse = n, "via checkpoint"
         else:
             self._reset(best)
@@ -489,7 +508,7 @@ class Scheduler:
     def _reset(self, s):
         """slot s starts over (its caches and checkpoints back to the pool)"""
         self.eng.reset(s.i)
-        s.hist, s.ck = [], {}
+        s.hist, s.ck, s.media = [], {}, {}
 
     # ---- P146 prefix checkpoints --------------------------------------------------------------------------------
     @staticmethod
@@ -553,6 +572,9 @@ class Scheduler:
                 c1 = r.cend
         n = c1 - c0
         self._flush()
+        if getattr(P, "media", None):  # image / video rows of this chunk: the tower's embeddings (server/media.py)
+            media.feed(self.eng, P.media, c0, c1)
+            s.media.update({k: v for k, v in _media_rows(P).items() if c0 <= k < c1})
         if c1 < len(P):
             self.eng.fill(P[c0:c1], list(range(c0, c1)), [s.i], [0, n])
             if self.marks:  # this chunk finished (rank 0's GPU only; the steps are in lockstep), then its time

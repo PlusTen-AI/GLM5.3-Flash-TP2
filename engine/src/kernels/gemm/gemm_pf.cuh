@@ -29,7 +29,7 @@ struct Cfg {
   static constexpr int TS = KK * 512;                        // a tile's weights a stage
   static constexpr int WB = BN / 16 * TS;                    // weights a stage
   static constexpr int WSB = BN / 16 * KK * P::WSB;          // mxfp8 scales a stage
-  static constexpr int WGB = P::kActQ ? BN / 16 * 4 : 0;     // fp8b weight group scales
+  static constexpr int WGB = P::kActQ && P::WSB == 0 ? BN / 16 * 4 : 0;  // fp8b weight group scales
   static constexpr int XB = BM * RB, XSB = P::kActQ ? BM * 4 : 0;
   static constexpr int STAGE = WB + WSB + WGB + XB + XSB;
   static constexpr int ES = BN + 4;  // epilogue tile row (fp32)

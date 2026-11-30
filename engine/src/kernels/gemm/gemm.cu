@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "core/log.h"
+#include "model/patches.h"
 // clang-format off
 #include "kernels/gemm/gemm_fmt.cuh"
 #include "kernels/gemm/gemm_dec.cuh"
@@ -156,6 +157,8 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
               bool late, GemmWs& ws, cudaStream_t s) {
   gdec::Args a{};
   a.np = n, a.k = outs[ids[0]].L->k, a.M = Mc, a.smax = 1, a.lim = kSwigluLimit, a.pfn = gdec::kD;
+  const bool gq = fmt != kGemmMxfp8 && patch::on(patch::gemm_gluq_dec);  // P623: GluQ's quantization in the kernel
+  a.cnt = ws.cnt, a.cntld = ws.cntld;
   for (int i = 0; i < n; i++) a.smax = std::max(a.smax, outs[ids[i]].L->split);
   const int MT = whole ? 8 : mt_for(fmt, Mc);
   a.H = cdiv(Mc, MT);
@@ -165,10 +168,12 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
     const GemmLin& L = *o.L;
     gdec::Part& p = a.p[i];
     p.w = reinterpret_cast<const uint4*>(L.w), p.ws = L.s, p.n = L.n, p.split = L.split, p.blocks = L.npad / 64;
-    p.glu = L.glu, p.ubeg = units, p.epi = o.epi == kEpiGluQ ? kEpiGlu : o.epi;
+    p.glu = L.glu, p.ubeg = units, p.epi = o.epi == kEpiGluQ && !gq ? kEpiGlu : o.epi;
     const size_t es = o.epi == kEpiF32 ? 4 : 2;
     if (o.epi == kEpiGluQ) p.y = ws.h, p.ldy = L.n / 2;
     else p.y = static_cast<uint8_t*>(o.y) + (size_t)m0 * o.ldy * es, p.ldy = o.ldy;
+    if (o.epi == kEpiGluQ && gq)
+      p.q = o.q + (size_t)m0 * o.ldq, p.qs = static_cast<uint8_t*>(o.qs) + (size_t)m0 * (o.ldq / 32), p.ldq = o.ldq;
     p.e = o.e ? o.e + (size_t)m0 * o.lde : nullptr, p.lde = o.lde;
     units += cdiv(p.blocks, a.smax / L.split);
     ngmax = std::max(ngmax, L.k / L.split / 128);
@@ -193,7 +198,7 @@ void dec_once(int fmt, const GemmOut* outs, const int* ids, int n, const Src& sr
     if (whole) late ? dec_mt<fmt_mxfp8_a8, true, true>(MT, a, s) : dec_mt<fmt_mxfp8_a8, true, false>(MT, a, s);
     else late ? dec_mt<fmt_mxfp8_a8, false, true>(MT, a, s) : dec_mt<fmt_mxfp8_a8, false, false>(MT, a, s);
   }
-  for (int i = 0; i < n; i++) {  // kEpiGluQ: the SwiGLU rows quantized as the next fp8b activation
+  for (int i = 0; i < n && !gq; i++) {  // kEpiGluQ: the SwiGLU rows quantized as the next fp8b activation
     const GemmOut& o = outs[ids[i]];
     if (o.epi != kEpiGluQ) continue;
     const int d = o.L->n / 2;
@@ -218,16 +223,22 @@ void pf_launch(const gpf::Args& a, cudaStream_t s) {
 }
 // tile configs (rows × tokens) — same bits whatever the tile. mxfp8 W8A16 / W8A8 (no stage accumulator): 0 = 128 ×
 // 128, 4 warps of 64 × 64, one k32 block a stage, 3 stages, the epilogue in 2 passes (≤ 37 KB: 2 CTAs an SM); 1 = 128 ×
-// 64 (≤ 512 rows). fp8b: 0 = 1 = 128 × 64, 4 warps of 64 × 32, 64-k stages, 3 stages (2 CTAs an SM: measured faster
-// than 128 × 128 at 8 warps, M 4096: DSA o 3.49 → 3.10 ms, q_b 1.27 → 1.18); 2 = 256 × 64 (fp8b kEpiGluQ: 128 SwiGLU
-// features a CTA). 3 = tests: the 8-warp 128 × 128 tile of 64 × 32 warp tiles.
+// 64 (≤ 512 rows); 4 = P620: 0's tile with 5 stages (44 KB, still 2 CTAs an SM). fp8b: 0 = 1 = 128 × 64, 4 warps of
+// 64 × 32, 64-k stages, 3 stages (2 CTAs an SM: measured faster than 128 × 128 at 8 warps, M 4096: DSA o 3.49 → 3.10
+// ms, q_b 1.27 → 1.18); 2 = 256 × 64 (fp8b kEpiGluQ: 128 SwiGLU features a CTA); P621: 9 = 128 × 64 of 4 warps in 2
+// stages of 128 k (a 128-k group a stage, the promotion at its end; rows swizzled, fmt_fp8b_sw; 49 KB: 2 CTAs an SM),
+// 8 = its kEpiGluQ form 256 × 64 of 8 warps in 2 stages of 128 k (1 CTA an SM). 3 = tests: the 8-warp 128 × 128 tile
+// of 64 × 32 warp tiles. Measured 11-30 (M 4096, one GPU, the act quant launch included): patches.def P620 / P621.
 int g_pf_force = -1;  // tests
 int pf_cfg(int fmt, const GemmOut& o, int M) {
   if (g_pf_force >= 0) return g_pf_force;
-  return o.epi == kEpiGluQ && fmt == kGemmFp8b ? 2 : M > 512 ? 0 : 1;
+  const bool glq = o.epi == kEpiGluQ && fmt == kGemmFp8b;
+  if (M > 512 && fmt == kGemmMxfp8A8 && patch::on(patch::gemm_pf_mx)) return 4;
+  if (M > 512 && fmt == kGemmFp8b && patch::on(patch::gemm_pf_fb)) return glq ? 8 : 9;
+  return glq ? 2 : M > 512 ? 0 : 1;
 }
 void pf_tile(int fmt, int cfg, int& BN, int& BM) {
-  BN = cfg == 2 ? 256 : 128;
+  BN = cfg == 2 || cfg == 8 ? 256 : 128;
   BM = fmt != kGemmFp8b ? (cfg == 1 ? 64 : 128) : (cfg == 3 ? 128 : 64);
 }
 template <class P, bool LATE>
@@ -236,10 +247,13 @@ void pf_dispatch(int cfg, const gpf::Args& a, cudaStream_t s) {
     if (cfg == 0 || cfg == 1) return pf_launch<P, 128, 64, 3, 64, 4, 1, LATE>(a, s);
     if (cfg == 2) return pf_launch<P, 256, 64, 3, 64, 4, 1, LATE>(a, s);
     if (cfg == 3) return pf_launch<P, 128, 128, 4, 64, 4, 1, LATE>(a, s);
+    if (cfg == 8) return pf_launch<gk::fmt_fp8b_sw, 256, 64, 2, 128, 4, 1, LATE>(a, s);
+    if (cfg == 9) return pf_launch<gk::fmt_fp8b_sw, 128, 64, 2, 128, 4, 1, LATE>(a, s);
   } else {
     if (cfg == 0) return pf_launch<P, 128, 128, 3, 32, 8, 2, LATE>(a, s);
     if (cfg == 1) return pf_launch<P, 128, 64, 3, 32, 4, 1, LATE>(a, s);
     if (cfg == 3) return pf_launch<P, 128, 128, 3, 64, 4, 1, LATE>(a, s);
+    if (cfg == 4) return pf_launch<P, 128, 128, 5, 32, 8, 2, LATE>(a, s);
   }
   qlog::fail("gemm", "tile config %d", cfg);
 }
@@ -398,12 +412,19 @@ GemmWs gemm_ws_alloc(int max_rows, int max_k, int max_d) {
     CUDA_CHECK(cudaMalloc(&ws.qs, (size_t)max_rows * (max_k / 32)));  // 4 bytes a token a 128-k group
   }
   if (max_d > 0) CUDA_CHECK(cudaMalloc(&ws.h, (size_t)kGemmMaxDecRows * max_d * 2));
+  if (max_d > 0) {  // P623 tickets: [128 / 8 token tiles][max_d / 32 groups], zero between calls
+    ws.cntld = cdiv(max_d, 32);
+    const size_t cb = (size_t)(kGemmMaxDecRows / 8) * ws.cntld * sizeof(int);
+    CUDA_CHECK(cudaMalloc(&ws.cnt, cb));
+    CUDA_CHECK(cudaMemset(ws.cnt, 0, cb));
+  }
   return ws;
 }
 void gemm_ws_free(GemmWs& ws) {
   if (ws.q) cudaFree(ws.q);
   if (ws.qs) cudaFree(ws.qs);
   if (ws.h) cudaFree(ws.h);
+  if (ws.cnt) cudaFree(ws.cnt);
   ws = GemmWs{};
 }
 
@@ -516,7 +537,7 @@ const char* gemm_path(int kind, const GemmLin& L, int M, int epi) {
     const int c = pf_cfg(L.fmt, o, M);
     int BN, BM;
     pf_tile(L.fmt, c, BN, BM);
-    snprintf(buf, sizeof buf, "prefill %d×%d", BN, BM);
+    snprintf(buf, sizeof buf, "prefill cfg %d %d×%d", c, BN, BM);
   }
   return buf;
 }

@@ -5,10 +5,13 @@ the checkpoint).
 1. official op (torch fp32, no TF32: vLLM mhc_post_torch / mhc_pre_torch + big_fuse's fused RMSNorm rule, b12x's
    layer-0 pre as upstream's hc_expand + full-fn pre, hc_contract + rms_norm) vs the kernels at M = 5: post + pre (dec rule: mixer on the unrounded
    r; prefill rule: on bf16 R'), layer-0 pre, pre on a stored R, head (+ final norm)
-2. dec / mid batch invariance: M = 128 batched (workspace poisoned with NaN first) == the base (one CTA a row) ==
-   rows alone (M = 1) == a 64-row batch, bitwise (R', post, comb, inp), for post + pre, layer-0 pre, pre
-3. prefill: M = 4096 post + pre and layer-0 pre in one call == the base == chunks of 1000 + 3096 rows, bitwise
-4. µs per post + pre call vs floor: dec M = 1, mid M = 64 (mixers in turn, more fn than L2), prefill M = 4096"""
+2. dec / mid batch invariance, two launches (P650 off) and one (P650 mhc_dec1 on): M = 128 batched (workspace
+   poisoned with NaN first) == the base (one CTA a row) == rows alone (M = 1) == a 64-, 24- and 6-row batch, bitwise
+   (R', post, comb, inp), for post + pre, layer-0 pre, pre; post + pre through the row-range entry as 37 + 91 rows
+3. prefill: M = 4096 post + pre and layer-0 pre in one call (base path, and the default P651 + P652) == the base ==
+   the row-range entry on rows 0 … 999 then 1000 … 4095 of the same buffers (absolute workspace rows / tickets), bitwise
+4. µs per call vs floor (bytes): post + pre dec M = 1 / 6 / 24 (c = 4: 4 × 6) / 64, P650 off / on (mixers in turn, more
+   fn than L2, back to back); prefill M = 4096, base path / P651 + P652"""
 import argparse
 import os
 import statistics
@@ -25,7 +28,7 @@ ap.add_argument("--skip-time", action="store_true")
 ap.add_argument("--skip-prefill", action="store_true")
 a = ap.parse_args()
 torch.backends.cuda.matmul.allow_tf32 = False
-m = ext.load("mhc", ["src/kernels/mhc/mhc.cu", "src/core/weights.cc"], log="/tmp/mhc-build.log")
+m = ext.load("mhc", ["src/kernels/mhc/mhc.cu", "src/core/weights.cc", "src/model/patches.cc"], log="/tmp/mhc-build.log")
 m.reserve(16384)
 sms, l2, smem_sm, smem_blk = m.device()
 print(f"[device] {sms} SMs · L2 {l2 >> 20} MB · smem {smem_sm >> 10} KB/SM, {smem_blk >> 10} KB/block")
@@ -153,36 +156,51 @@ for norm in (None, nwf):
     print(f"[mhc] head{' + norm' if norm is not None else ''}: h ≤{du} ulp ({fr:.1e} differ) · R' ≤{dr} ulp ({frr:.1e})")
     check(du <= 1 and fr < 1e-2 and dr <= 1, f"torch op: head{' + norm' if norm is not None else ''}")
 
-# ---- 2. dec / mid batch invariance --------------------------------------------------------------------------------------
+# ---- 2. dec / mid batch invariance ----------------------------------------------------------------------------------
 out, R, post, comb = inputs(128, 2)
 for what, name, (h, _) in ((1, "post + pre", mixers[0]), (2, "layer-0 pre", (h0, P0)), (0, "pre", mixers[1])):
-    m.poison()
-    big = run(what, 0, h, out, R, post, comb)
     m.force_base(True)
     bas = run(what, 0, h, out, R, post, comb)
     m.force_base(False)
-    ok = all(same(x, y) for x, y in zip(big, bas))
-    sub = run(what, 0, h, out[:64], R[:64], post[:64], comb[:64])
-    ok64 = all(same(x, y[:64]) for x, y in zip(sub, big))
-    ok1 = True
-    for row in (0, 37, 127):
-        one = run(what, 0, h, out[row:row + 1], R[row:row + 1], post[row:row + 1], comb[row:row + 1])
-        ok1 &= all(same(x, y[row:row + 1]) for x, y in zip(one, big))
-    finite = all(bool(torch.isfinite(t.float()).all()) for t in big)
-    check(ok and ok64 and ok1 and finite, f"dec {name}: M 128 (poisoned ws) == base {ok} · == 64-row {ok64} · == rows alone {ok1}")
+    for dec1 in (False, True):
+        m.set_patch("mhc_dec1", dec1)
+        m.poison()
+        big = run(what, 0, h, out, R, post, comb)
+        ok = all(same(x, y) for x, y in zip(big, bas))
+        ok64 = all(same(x, y[:n]) for n in (64, 24, 6) for x, y in zip(run(what, 0, h, out[:n], R[:n], post[:n], comb[:n]), big))
+        ok1 = True
+        for row in (0, 37, 127):
+            one = run(what, 0, h, out[row:row + 1], R[row:row + 1], post[row:row + 1], comb[row:row + 1])
+            ok1 &= all(same(x, y[row:row + 1]) for x, y in zip(one, big))
+        okr = what != 1 or all(same(x, y) for x, y in zip(m.run_rows(1, 0, h, out, R, post, comb, [0, 37, 37, 91]), big))
+        finite = all(bool(torch.isfinite(t.float()).all()) for t in big)
+        check(ok and ok64 and ok1 and okr and finite,
+              f"dec {name}, P650 {'on ' if dec1 else 'off'}: M 128 (poisoned ws) == base {ok} · == 64 / 24 / 6-row {ok64} · "
+              f"== rows alone {ok1} · rows entry 37 + 91 {okr}")
+m.set_patch("mhc_dec1", False)
 
-# ---- 3. prefill: one call == base == chunks ----------------------------------------------------------------------------
+# ---- 3. prefill: one call == base == row ranges ------------------------------------------------------------------------
+PF = [("base path", False), ("P651 + P652", True)]
+
+
+def pf_set(on):
+    m.set_patch("mhc_pf_tw", on), m.set_patch("mhc_pf_discard", on)
+
+
 out, R, post, comb = inputs(4096, 3)
 for what, name, (h, _) in () if a.skip_prefill else ((1, "post + pre", mixers[0]), (2, "layer-0 pre", (h0, P0))):
-    m.poison()
-    full = run(what, 1, h, out, R, post, comb)
     m.force_base(True)
     bas = run(what, 1, h, out, R, post, comb)
     m.force_base(False)
-    parts = [run(what, 1, h, out[s:e], R[s:e], post[s:e], comb[s:e]) for s, e in ((0, 1000), (1000, 4096))]
-    okb = all(same(x, y) for x, y in zip(full, bas))
-    okc = all(same(torch.cat([p[i] for p in parts]), full[i]) for i in range(4))
-    check(okb and okc, f"prefill {name}: M 4096 == base {okb} · == chunks 1000 + 3096 {okc}")
+    for vname, on in PF:
+        pf_set(on)
+        m.poison()
+        full = run(what, 1, h, out, R, post, comb)
+        parts = m.run_rows(what, 1, h, out, R, post, comb, [0, 1000, 1000, 3096])
+        okb = all(same(x, y) for x, y in zip(full, bas))
+        okc = all(same(x, y) for x, y in zip(parts, full))
+        check(okb and okc, f"prefill {name} ({vname}): M 4096 == base {okb} · == row ranges 0 … 999, 1000 … 4095 {okc}")
+pf_set(False)
 
 # ---- 4. µs per post + pre call vs floor ----------------------------------------------------------------------------------
 if not a.skip_time:
@@ -190,13 +208,24 @@ if not a.skip_time:
     FN = 24 * D * 2
     nmix = max(4, -(-2 * l2 // FN))  # fn of the rotation ≥ 2 × L2 (cold), as one layer after another in a step
     hs = [mixer(1000 + i)[0] for i in range(nmix)]
-    print(f"[time] post + pre, {nmix} mixers in turn (fn {nmix * FN / 2**20:.1f} MB), back to back (PDL), median of 9")
-    for kind, M, reg in ((0, 1, "decode"), (0, 64, "mid"), (1, 4096, "prefill")):
+    print(f"[time] post + pre, {nmix} mixers in turn (fn {nmix * FN / 2**20:.1f} MB), back to back, median of 9")
+    for M in (1, 6, 24, 64):  # decode · verify · c = 4 verify (4 × 6) · mid
         out, R, post, comb = inputs(M, 4)
-        hsel = hs if M < 1024 else hs[:4]
-        us = statistics.median(m.bench(1, kind, hsel, out, R, post, comb, 9))
         floor = (FN + M * (2 * D * 2 + 2 * H * 2 + 2 * 80)) / BW
-        print(f"[time] {reg:7s} M {M:5d}: {us:9.2f} µs · floor {floor:8.2f} µs · ×{us / floor:.2f}")
+        t = []
+        for dec1 in (False, True):
+            m.set_patch("mhc_dec1", dec1)
+            t.append(statistics.median(m.bench(1, 0, hs, out, R, post, comb, 9)))
+        m.set_patch("mhc_dec1", False)
+        print(f"[time] dec M {M:3d}: {t[0]:6.2f} µs · P650 {t[1]:6.2f} µs · floor {floor:5.2f} µs")
+    M = 4096
+    out, R, post, comb = inputs(M, 4)
+    floor = (FN + M * (2 * D * 2 + 2 * H * 2 + 2 * 80)) / BW
+    for vname, on in PF:
+        pf_set(on)
+        us = statistics.median(m.bench(1, 1, hs[:4], out, R, post, comb, 9))
+        print(f"[time] prefill M {M} {vname:12s}: {us:9.2f} µs · floor {floor:8.2f} µs (×{us / floor:.2f})")
+    pf_set(False)
 
 print(f"[mhc] {'all ok' if not fails else 'FAILED: ' + '; '.join(fails)}")
 sys.exit(1 if fails else 0)

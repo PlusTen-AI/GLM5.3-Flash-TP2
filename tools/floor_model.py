@@ -17,7 +17,7 @@ KDA_LAYERS, DSA_LAYERS, LAYERS = 34, 11, 45
 PARTS = {"embed": "head", "mhc.embed": "mhc", "mhc.ffn": "mhc", "mhc.attn": "mhc", "head.mhc": "mhc",
          "head.lm": "head", "moe": "moe", "sh.gu": "moe", "sh.down": "moe", "dense.gu": "dense",
          "dense.down": "dense"}
-for n in ("qkv", "b", "fa", "fb", "ga", "gb", "core", "o"):
+for n in ("qkv", "b", "fa", "fb", "ga", "gb", "bfg", "fgb", "core", "o"):
     PARTS["kda." + n] = "kda"
 for n in ("qkva", "norm", "qb", "o"):
     PARTS["dsa." + n] = "dsa"

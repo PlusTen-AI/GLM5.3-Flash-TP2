@@ -19,6 +19,10 @@
 //     → the peer's 32 heads' half sent to it (an all-gather of half pieces, 32 KiB a row) → the exact fp32 merge of this
 //     rank's heads. The absorbed q of all 64 heads: decode kind = own heads + a q_lat all-gather (32 KiB a row; fewer
 //     bytes than the other half of q_b + W_UK); prefill = q_b / kv_b whole (P602: at 128K 2984 → 2841 ms a chunk).
+//   · (session 2) the drafter's kept rows of a verify that no draft() took (a copy round that goes on, a round without
+//     drafting) are fed at the next step, before their hidden rows are overwritten (not at commit: a round's draft()
+//     writes them itself — feeding them there too would run the drafter's front twice a round); held rows are fed at
+//     verify steps too.
 #include "model/model.h"
 
 #include <algorithm>
@@ -29,6 +33,7 @@
 #include "core/log.h"
 #include "core/stage.h"
 #include "kernels/misc/misc.h"
+#include "kernels/vision/vision.h"
 #include "model/layer.h"
 #include "model/patches.h"
 
@@ -63,9 +68,9 @@ int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1
 }  // namespace
 
 Engine::Engine(const EngineCfg& c) : c_(c) {
-  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1)
-    qlog::fail("model", "config: %d slots, ctx %ld, %d rows, %d logit rows", c_.slots, c_.ctx, c_.max_rows,
-               c_.logit_rows);
+  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1 || c_.ndraft < 1 || c_.ndraft > kMtpMaxDraft)
+    qlog::fail("model", "config: %d slots, ctx %ld, %d rows, %d logit rows, %d drafts", c_.slots, c_.ctx, c_.max_rows,
+               c_.logit_rows, c_.ndraft);
   c_.logit_rows = std::max(c_.logit_rows, c_.slots);
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
@@ -310,11 +315,36 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
 #if GLM53F_MTP
-  if (mtp_) {  // a slot's held row (the last of its previous plain / prefill step) gets its next token: this step's first
+  if (mtp_) {
+    // the kept rows of the last verify that no draft() took (a copy round that goes on, a round without drafting):
+    // into the drafter before this step overwrites their hidden rows — the last one's next token is this step's first
+    // when its slot is in the step, else it is held (as a prompt's last row)
+    if (mrows_open_) {
+      std::vector<MtpRows> rws;
+      for (MtpRows& m : mrows_) {
+        if (m.n < 1 || hold_pos_[m.slot] >= 0) continue;
+        MtpRows r = m;
+        m.pos0 += m.n, m.n = 0, m.next.clear();  // (a later draft() of the slot: from the held row)
+        int nx = -1;
+        for (int b = 0; b < B; b++)
+          if (slot[b] == m.slot && pos[ss[b]] == m.pos0 + m.n) nx = ids[ss[b]];
+        r.next.push_back(nx);
+        if (nx < 0) {
+          hold_pos_[m.slot] = m.pos0 + m.n - 1;
+          CUDA_CHECK(cudaMemcpyAsync(hold_ + size_t(m.slot) * kHidden, HN_ + size_t(m.row + m.n - 1) * kHidden,
+                                     kHidden * 2, cudaMemcpyDeviceToDevice, s_));
+        }
+        rws.push_back(std::move(r));
+      }
+      mrows_open_ = false;
+      if (!rws.empty()) mtp_->feed(HN_, kHidden, rws, false);
+    }
+    // a slot's held row (the last of its previous plain / prefill step, or of unconsumed kept rows) gets its next
+    // token: this step's first
     std::vector<MtpRows> rws;
     for (int b = 0; b < B; b++) {
       const int sl = slot[b];
-      if (verify || hold_pos_[sl] < 0 || hold_pos_[sl] != pos[ss[b]] - 1) continue;
+      if (hold_pos_[sl] < 0 || hold_pos_[sl] != pos[ss[b]] - 1) continue;
       MtpRows r;
       r.slot = sl, r.pos0 = int(hold_pos_[sl]), r.n = 1, r.row = sl, r.next = {ids[ss[b]]};
       rws.push_back(r);
@@ -348,7 +378,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   if (int(lr_.size()) > c_.logit_rows) qlog::fail("step", "%zu logit rows > %d", lr_.size(), c_.logit_rows);
   R_ = int(lr_.size());
+  for (int r : vrows_)  // vision hook: given embeddings in prompt steps (any kind but verify), rows of this step
+    if (verify || r < 0 || r >= M) qlog::fail("step", "given embedding row %d (M %d, verify %d)", r, M, verify);
   run_step();
+  nv_ = 0, vemb_ = nullptr, vrows_.clear();
   if (verify) {  // the replayed records are in the states; the new rows wait for commit()
     cache_->rec_applied(k_kda_, slot);
     vslots_ = slot, vp0_.assign(B, 0), vn_.assign(B, 0);
@@ -384,7 +417,7 @@ void Engine::run_step() {
   PMode pm;
   const bool dec_kind = !prefill_;
   if (!taps_on_ && !sync_mode()) {
-    if (decode_path(M, dec_kind, 64, patch::on(patch::conc_rows), std::min(c_.logit_rows, kDecMaxRows)) &&
+    if (!nv_ && decode_path(M, dec_kind, 64, patch::on(patch::conc_rows), std::min(c_.logit_rows, kDecMaxRows)) &&
         M <= kDecMaxRows) {
       mode = kDec;
       pm.sides = patch::on(patch::dec_sides), pm.l2pf = patch::on(patch::l2pf), pm.nside = 3;
@@ -498,6 +531,7 @@ void Engine::reset(int slot) {
   CUDA_CHECK(cudaStreamSynchronize(s_));
   cache_->reset(slot, s_);
   hist_[slot] = 0, hold_pos_[slot] = -1;
+  drop_mrows(slot);
 #if GLM53F_MTP
   if (mtp_) mtp_->reset(slot);
 #endif
@@ -508,6 +542,12 @@ void Engine::set_history(int slot, long n) {
   if (slot < 0 || slot >= c_.slots || n < 0 || n > c_.ctx) qlog::fail("history", "slot %d at %ld", slot, n);
   if (cache_->rec_pending(k_kda_, slot)) flush_kda({slot});
   hist_[slot] = n, hold_pos_[slot] = -1;
+  drop_mrows(slot);
+}
+
+void Engine::drop_mrows(int slot) {
+  for (MtpRows& m : mrows_)
+    if (m.slot == slot) m.n = 0, m.next.clear();
 }
 
 SpecTarget Engine::target() {
@@ -526,12 +566,16 @@ SpecTarget Engine::target() {
       for (int j = 1; j < keep[b]; j++) r.next.push_back(ids_.at(ss_[b] + j));
       (void)n;
     }
+    mrows_open_ = true;  // (until draft() takes them, or the next step feeds them)
     commit(sl, keep);
   };
   t.draft = [this](const std::vector<SpecSeq*>& q) {
 #if GLM53F_MTP
     if (mtp_ && spec) {
+      for (const MtpRows& m : mrows_)
+        if (m.n == 0) hold_pos_[m.slot] = -1;  // (the drafter's held row is the source)
       mtp_->draft(q, HN_, kHidden, mrows_, *spec);
+      mrows_open_ = false;
       return;
     }
 #endif
@@ -542,6 +586,7 @@ SpecTarget Engine::target() {
 
 void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   mrows_.assign(q.size(), MtpRows{});
+  mrows_open_ = false;
   for (size_t b = 0; b < q.size(); b++) {
     mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
     hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
@@ -559,6 +604,7 @@ bool Engine::ckpt_save(int slot, int k) { return cache_->ckpt_save(slot, k, hist
 long Engine::ckpt_restore(int slot, int k) {
   const long q = cache_->ckpt_restore(slot, k, hist_.at(slot), s_);
   hist_[slot] = q, hold_pos_[slot] = -1;
+  drop_mrows(slot);
 #if GLM53F_MTP
   if (mtp_) mtp_->rewind(slot, q);
 #endif
@@ -567,6 +613,7 @@ long Engine::ckpt_restore(int slot, int k) {
 bool Engine::ckpt_copy(int dst, int src, int k) {
   if (!cache_->ckpt_copy(dst, src, k, hist_.at(src), s_)) return false;
   hist_[dst] = cache_->ckpt_pos(src, k), hold_pos_[dst] = -1;
+  drop_mrows(dst);
 #if GLM53F_MTP
   if (mtp_) mtp_->reset(dst), mtp_->rewind(dst, hist_[dst]);
 #endif
@@ -614,6 +661,18 @@ std::vector<std::pair<std::string, std::pair<const void*, std::vector<long>>>> E
     v.push_back({n, {t.d, sh}});
   }
   return v;
+}
+
+// ---- vision hook (agent vision; model/vision.h) ----------------------------------------------------------------------
+void Engine::set_input_embeds(const std::vector<int>& rows, const bf16* emb) {
+  if (rows.size() > size_t(c_.max_rows)) qlog::fail("step", "%zu given embedding rows > %d", rows.size(), c_.max_rows);
+  if (!d_vrows_) CUDA_CHECK(cudaMalloc(&d_vrows_, size_t(c_.max_rows) * 4));  // 32 KiB, first use
+  vrows_ = rows, nv_ = int(rows.size()), vemb_ = emb;
+  if (nv_) CUDA_CHECK(cudaMemcpyAsync(d_vrows_, vrows_.data(), size_t(nv_) * 4, cudaMemcpyHostToDevice, s_));
+}
+
+void Engine::embed_given(const PCtx& c) {
+  if (nv_) vis::vis_put_rows(b_->E, kHidden, d_vrows_, nv_, c.r0, c.n, vemb_, c.s);
 }
 
 }  // namespace glm53f
