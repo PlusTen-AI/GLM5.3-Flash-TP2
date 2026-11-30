@@ -1,4 +1,4 @@
-# Engine design — <Model> on two GB10 (TP = 2)
+# Engine design — GLM-5.3-Flash on two GB10 (TP = 2)
 
 The model's math is [model.md](model.md). This page is how the engine computes it.
 
@@ -6,31 +6,60 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 
 | tensors | stored | how they run |
 |---|---|---|
-| <the large linears> | <format, bits> | `kernels/<family>`: <decode, MMA shape, the format's rounding point> |
-| <routed experts, if any> | <format> | `kernels/<family>`: <router, top-k and tie rule, combine order> |
-| <attention / cache tensors> | <dtype> | `kernels/<family>`: <score / softmax / P·V precisions> |
-| bf16 tensors (norms, …) | bf16 | `kernels/linear` (bf16 MMA, fp32 accumulate; P013: a lossless 12-bit copy for decode) |
+| KDA q / k / v / o, dense MLP (layers 0–2), lm_head | MXFP8: e4m3 + UE8M0 per 32 along K | `kernels/gemm`: the activation → MXFP8 per token and 32-block (vLLM's torch rule), `mma.sync kind::mxf8f6f4.block_scale` e4m3 × e4m3 with both UE8M0 scales, fp32 sums |
+| DSA q_a / kv_a / q_b / o, shared experts (3–44) | FP8 e4m3, fp32 scales per 128 × 128 block (`FP8_PB_WO`) | `kernels/gemm`: the activation → e4m3 per token and 128-group (`s = amax / 448`, fp32), an e4m3 MMA chain a 128-k group, `fma(group, s_x · s_w, acc)` in fp32 |
+| routed experts (layers 3–44) | NVFP4: e2m1 + E4M3 per 16 (csf_32x2_v1 compressed) + an fp32 global scale | `kernels/moe`: router fp32 (sigmoid + bias, top-8, lower id on ties, renorm × 2.5); the activation → NVFP4 once a token with one global scale a layer for gate/up and one for down (vLLM's GB10 form); `kind::mxf4nvf4` e2m1 × e2m1; SwiGLU clamped at 10; combine `bf16(Σ_k w_k · y_k)` of the bf16 `y_k` as one fp32 FMA chain in expert-id order; P611 reads the scales compressed |
+| MTP experts (layer 45), vision MLP and merger | NVFP4 (plain E4M3 scales), W4A16 | `kernels/moe` / `kernels/vision`: bf16 activations, the weights exact in bf16 |
+| MLA latent cache (11 DSA layers + the MTP's) | FP8 `fp8_ds_mla`: 512 e4m3 + 4 fp32 scales a row (Z.ai's Blackwell serving format; the writer bitwise vLLM's) | `kernels/mla`: decode / verify read the rows back exactly and run bf16 Q / P MMAs; prefill runs FP8 Q / P as FlashInfer's `sparse_mla_sm120` (the prefill rule); fp32 softmax and partials |
+| indexer keys and queries | e4m3 with power-of-two scales after the 128-point Hadamard; keys pooled 4 tokens to one | `kernels/indexer`: pooled keys and query rows bit-identical to vLLM's Triton kernels; e4m3 MMA scores with fp32 head weights, exact top-512 pools (higher score, then lower pool), the open tail always kept |
+| KDA state | S fp32 [128 × 128] a head, short-conv history bf16 | `kernels/kda`: the gate `−5 · σ(exp(A) · (g + dt_bias))`, the delta rule token by token at decode, FlashKDA's chunk-16 form in prefill, the gated RMSNorm out |
+| mHC mixers | `fn` bf16 used as fp32, base and scale fp32 | `kernels/mhc`: fp32 FMAs in one fixed order, Sinkhorn 20, post fused with the next pre; decode mixes from the unrounded post sum, prefill from the bf16 streams (vLLM's switch at 32 tokens, here by step kind) |
+| bf16 tensors (KDA b / f / g low-rank, kv_b, indexer projections, router, embedding, norms, eh_proj, vision rest) | bf16 | `kernels/linear` (bf16 MMA, fp32 accumulate; P013 / P679: a lossless 12-bit copy for decode) |
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
 whatever else is in the step (K splits by shape only, fixed attention key chunks, no float atomics). Decode, verify
 rows, copy rounds and cache reuse therefore give the same bits for the same token. Prefill kernels may sum in their
-own order: the same rounding points, deterministic, batch- and chunk-size-invariant, but not decode's last bits; they
-are held to the reference gate instead (below).
+own order (the FP8 Q / P attention, the V-space merge of the attention partials): the same rounding points,
+deterministic, batch- and chunk-size-invariant, but not decode's last bits; they are held to the reference gate
+instead (below). Every step carries its kind (prefill chunk, or decode / verify / draft), and the kind, not M alone,
+chooses the kernels.
 
 ## TP = 2
 
 [tools/tensor_table.py](../tools/tensor_table.py) is the placement (a TSV the loader reads: file, dtype, shape,
 offset, `tp` rule — `rep`, `own:k`, `d<k>`, `heads:…`, `rng:…`, `skip`; see `engine/src/core/weights.h`);
-`engine/src/model/model.cc` the step.
+`engine/src/model/layer.cc` the op table of each layer kind, `engine/src/model/model.cc` the step.
 
-- <Each block of the model: what is split (heads, intermediate, positions, vocabulary), what is replicated, and the
-  collectives it needs.>
-- **lm_head** <split by vocabulary, fp32 logits all-gathered> · **embedding** <replicated / split>.
+- **KDA** (34 layers): q / k / v / b / f_b / g_b, the convs, A_log and dt_bias split by heads (32 of 64 a rank);
+  f_a / g_a (the rank-128 low-rank inputs) and o_norm replicated; o_proj in-split → bf16 all-reduce. Each rank keeps
+  its heads' state.
+- **DSA** (11 layers + the MTP's): q_a / kv_a and their norms replicated; the FP8 latent rows and the indexer's pooled
+  keys **split by position** — token t lives on rank `(t >> 8) & 1` (256-token pages alternate). The indexer's
+  projections are replicated; each rank pools and scores its own pools, keeps its local top-512, the candidate lists
+  are all-gathered and merged to the same global list on both ranks. Attention: each rank attends with all 64 heads
+  over its own positions (fp32 partials m, l, o). Decode: each rank absorbs its 32 heads' query (W_UK) and the rows
+  ride the candidates' all-gather (P674); the partials are exchanged and merged exactly, then W_UV and o_proj for its
+  32 heads → bf16 partial → all-reduce. Prefill: the absorbed query of all 64 heads from q_b and kv_b whole (P602), the
+  partials taken through W_UV first and exchanged in V space (16 KiB a row).
+- **MoE** (layers 3–44): router and bias replicated; every routed expert's intermediate halved (1024 of 2048 a rank:
+  each rank reads half of each selected expert), the shared expert likewise. Per rank
+  `bf16(shared partial + bf16(Σ_k w_k · y_k))`, one bf16 all-reduce (in prefill lanes: a reduce-scatter into the
+  sequence-parallel mHC boundary, P673).
+- **Dense MLP** (layers 0–2): intermediate 6144 a rank, down in-split.
+- **mHC**, norms: replicated on identical reduced activations (in prefill lanes: sequence-parallel, P261).
+- **Vision tower**: rank 0 only; rank 1 writes zeros into those prompt rows of its embedding partial, and the bf16
+  all-reduce gives them exactly.
+- **lm_head** split by vocabulary (77,440 a rank), fp32 logits all-gathered · **embedding** split by vocabulary,
+  all-reduced (exact: one non-zero).
 
-Every all-reduce of bf16 partials is `bf16(a + b)` <followed by the norm the reference fuses with it>. Collectives a
-layer: <counts>; over P001's dual-rail RDMA (NCCL with the patch off — the same sums).
+Every all-reduce of bf16 partials is `bf16(a + b)`, a two-rank sum without order. Collectives a decode step: 114
+(KDA layers 2, DSA layers 4: the candidates with the absorbed query, the attention partials, o_proj, the MLP; the
+embedding; the logits); over P001's dual-rail RDMA (NCCL with the patch off — the same sums).
 
-Memory per rank: <N> GiB of weights. Growing caches per token on one rank: <N> B; fixed per slot: <N> B.
+Memory per rank: ~87 GiB of weights and the engine's copies ([load_plan.md](../engine/src/model/load_plan.md); rank 0
+also the vision tower, 0.36 GiB + workspaces). Growing caches per token on one rank: 3,366 B (12 layers' FP8 latent
+rows 528 B and pooled keys 132 B per 4 tokens, halved by the position split); fixed per slot: the KDA state, 70.4 MiB,
+and its verify records, ~38 MiB.
 
 ## The two ranks and the server
 
@@ -42,71 +71,106 @@ Memory per rank: <N> GiB of weights. Growing caches per token on one rank: <N> B
   go through a mirror that sends each call to rank 1 before running it locally; reads that change nothing (peeks)
   skip the link. If either side goes away, the other fails its running requests and leaves; both ranks go down.
 - **HTTP front** (`server/app.py`): vLLM-shaped API and errors; requests are queued to the scheduler thread, which
-  is the only thread that calls the engine.
+  is the only thread that calls the engine. Image and video requests are fetched and prepared in a 2-thread pool,
+  off the event loop.
 - **Chat side** (`server/chat.py`, `server/proto/`): the chat template rendered with client text marked (so client
   text never becomes a control token), effort / thinking decisions, incremental detokenizing, the reasoning /
-  tool-call parser on token ids. <The model's template, markers and tool grammar.>
-- **Model hooks** (`server/model.py`): what the server needs from the model (limits, memory estimate, extra engine
-  init, the drafter's init) — the rest of the server is model-independent.
+  tool-call parser on token ids. The template is the checkpoint's file; its markers are `<think>` / `</think>` and
+  `<tool_call>` name `<arg_key>` k `</arg_key>` `<arg_value>` v `</arg_value>` `</tool_call>`, parsed as vLLM's glm47
+  parsers do, the values typed by the tool's schema.
+- **Media** (`server/media.py`): images and video to the tower's patch bytes and the prompt's placeholders, by the
+  rules of smg's `llm-multimodal` (the frontend vLLM runs for this model); video frames decoded on NVDEC at 2 fps.
+- **Model hooks** (`server/model.py`): what the server needs from the model (limits, memory estimate, the vision
+  tower's init, the drafter and its draft count) — the rest of the server is model-independent.
 
 ## Scheduler (`server/scheduler.py`)
 
-- Slots (`server.slots`): each running request holds one; prompts are read in `server.chunk`-row prefill chunks
-  (optionally in `decode_chunk` pieces between decode rounds), one prompt at a time.
+- Slots (`server.slots`, 1 … 16): each running request holds one; prompts are read in `server.chunk`-row prefill
+  chunks (optionally in `decode_chunk` pieces between decode rounds), one prompt at a time; a prompt's images run
+  through the tower before the chunk that holds them.
 - Decode is a speculative round over every decoding sequence: the drafts for each (made at the end of the previous
   round) are verified in one target step, the accepted tokens plus the target's own next one are emitted, the caches
   roll back to the accepted length, and the next drafts are made. Greedy requests get plain decoding's tokens, sampled
   ones the same distribution (acceptance with the request's own sampling, penalties and seed).
 - Forced tokens (thinking budget, loop guard, tool_choice forcing) replace the last token (`spec_last`): that
   sequence's drafts are dropped and its next round verifies none.
-- Verify lengths: every draft (the base), or P230 `verify_cost` — the drafts with the most expected tokens per ms
-  over the round (`decode.verify_ms` / `draft_ms`); a prefix of the drafts is standard speculative verification too.
-- `/metrics` speculative counters (vLLM's names) count the scheduler's rounds; the warm-up is not in them.
+- Verify lengths: every draft made (the base). How many are made is the drafter's: P684 (below). P230 `verify_cost`
+  (off) would verify, for all sequences of a round together, the drafts with the most expected tokens per ms; with the
+  MTP's drawn drafts it shortens only greedy sequences.
+- `/metrics` speculative counters (vLLM's names, also per draft position) count the scheduler's rounds; the warm-up
+  is not in them.
 
 ## Caches and the KV pool
 
-- The growing caches live in `cudaMallocManaged` arrays (preferred location + accessed by the GPU: large
-  `cudaMalloc` / VMM buffers hit GB10's address-translation cliff on random gathers), context positions a slot,
-  pages taken as rows are written. P125 `kv_pool` (`engine/src/core/kv_pool.*`) counts them in 2 MiB chunks
-  (`kv_need` / `kv_held` / `kv_free`, the server's admission in `server/kvguard.py`) and a reset or rollback discards
-  a slot's pages above its new length (`cudaMemDiscardBatchAsync`).
-- What only moves forward: <the model's state that cannot step back (rings, windows, recurrent state)>. P146 prefix
-  checkpoints copy exactly that, one size for any history; a prompt that leaves a slot's history part-way restores the
-  longest checkpoint at or below the common prefix.
-- Rollback after a verify: only the history shrinks — the next step rewrites every rejected position before reading
-  it. <Anything the model must recompute after a rejection.>
+- The growing caches are virtual ranges reserved up front (context positions a slot) with physical 2 MiB chunks of
+  P125's `kv_pool` (`engine/src/core/kv_pool.*`, CUDA VMM) mapped as a sequence grows and given back at a reset, a
+  restore or a shrink; kernels see ordinary contiguous arrays, or pages through a page table for the position-split
+  kinds. `engine/src/core/cache.h` declares the kinds — positional rows (the latent rows, split by page), pooled rows
+  (one indexer key per 4 tokens, split likewise), state blobs — and counts them for the server's admission
+  (`server/kvguard.py`).
+- What only moves forward: each KDA layer's state S and short-conv history, and each DSA layer's ring of the last raw
+  indexer keys (the open pool's members) with the open pool row. P146 prefix checkpoints copy exactly those, one size
+  for any history; a prompt that leaves a slot's history part-way restores the longest checkpoint at or below the
+  common prefix.
+- Rollback after a verify: positional rows need nothing — the next step rewrites every rejected position before
+  reading it. The KDA state is not written per draft: a verify keeps per-row records (up to 16 rows a sequence), the
+  commit stores how many rows were kept, and the state's next use replays them first — bitwise plain decoding's state.
 
-## Speculative decoding (`engine/src/model/<drafter>.cc`)
+## Speculative decoding (`engine/src/model/mtp.cc`)
 
-- **Drafter**: <what it reads from the target (hidden rows, caches, selections), its layers, block size, how drafts
-  are made (greedy / drawn)>.
+- **Drafter**: the checkpoint's MTP layer 45 (an eh_proj over [embedding ‖ the target's final-norm hidden], a DSA
+  layer with its own latent cache and indexer on the position split, an MoE with W4A16 experts, shared_head.norm),
+  the target's embedding and an NVFP4 copy of the lm_head for the draft logits (P601; verification keeps the
+  checkpoint's head). Step 0 runs over a sequence's new rows (the prompt's, or a round's kept rows) and selects the
+  token list; drafts 2 … 5 are chained on it (vLLM's index sharing) and write no rows. A sampling request's drafts are
+  drawn with its own temperature / top-k / top-p / min-p and seed, and those q rows go to the acceptance; greedy
+  drafts are argmax. The drafting is a CUDA graph in two parts (P683).
+- **Drafts a round** (P684 `spec_adapt`, `core/spec.h` SpecRule): a one-sequence round drafts j + 1 only while
+  Π_{i≤j} q_i(d_i) ≥ 0.56 / 0.61 / 0.58 / 0.59, up to `server/model.py` DRAFTS (5); rounds of more sequences, greedy
+  ones and the first round after a prompt draft 2. The decision for a draft never reads that draft, so the output
+  distribution is unchanged.
 - **Verify**: one target step over `[last, d_0 … d_k]` of every sequence (all logits); accept with `spec_accept`
-  (`kernels/sample`) and the drafts' q (greedy drafts: one-hot; accept with p(d), else resample from p without d;
-  P016 block verification for T > 0, the same distribution; greedy requests: argmax matching).
+  (`kernels/sample`) and the drafts' q (accept with p(d) / q(d), else resample from the residual; P016 block
+  verification for T > 0, the same distribution; greedy requests: argmax matching).
 - **Copy drafts** (P168, `server/copy_draft.py`): a request decoding alone whose reply repeats text of its history
-  verifies the tokens that followed that text there in place of the drafter's; each verify row is drawn as plain
-  decoding draws it, so the reply is the one it gets without copying; a wrong copy only costs rows.
+  verifies the tokens that followed that text there in place of the drafter's (up to `copy_rows` 16 rows, the KDA
+  records); each verify row is drawn as plain decoding draws it, so the reply is the one it gets without copying; a
+  wrong copy only costs rows.
+- **DFlash2** (`engine/src/model/dflash.cc`, `server/model.py` DRAFTER `"dflash"`): `incoai/GLM-5.3-Flash-DFlash2`
+  as a block drafter over the target's hidden rows, in the tree and checked (greedy drafts = plain decoding), off:
+  slower here than the MTP.
 
 ## Kernels (`engine/src/kernels/<family>`)
 
 | family | what |
 |---|---|
-| `<family>` | <the model's own kernels> |
+| `gemm` | MXFP8 and FP8-block linears: one skeleton (decode, mid and prefill tiles, K splits by shape, fused activation quantization, SwiGLU epilogues) × the format's tile load and scales |
+| `moe` | router + top-8, NVFP4 W4A4 experts (decode and mid rows as one persistent launch: router, routing, experts, combine; 128-row prefill tiles P610), W4A16 for the MTP, compressed scales (P611), combine in expert-id order |
+| `mla` | absorb (W_UK), sparse attention over the FP8 cache (bf16 Q / P at decode P633, FP8 Q / P in prefill P631–P635, warp-specialized P630), partial merge, W_UV |
+| `indexer` | head weights, query rotation, LayerNorm + pooling + ring, e4m3 scores, exact top-512 selection (long-context decode P640–P645, prefill P642 / P646), the two-rank merge (P643) |
+| `kda` | the KDA core: decode / verify recurrence with records, the chunked prefill core (warp-specialized P660–P662), snapshots |
+| `mhc` | the mHC boundary (post + pre fused, Sinkhorn), decode and prefill kinds (P651 / P652) |
+| `vision` | the tower's W4A16 and bf16 GEMM epilogues, bidirectional varlen attention, q / k norms and 2-D RoPE, the merger |
+| `dhead`, `dflash` | the drafters' glue kernels and draft rows (MTP; DFlash2) |
 | `sample` | sampling (temperature, top-k / top-p / min-p, penalties, seeds), `spec_accept` (P016 block verification) |
-| `linear` | bf16 / MXFP8 / NVFP4 linears (decode and prefill paths, P013 12-bit copy, P114 / P115 small grids) |
+| `linear`, `glue` | bf16 linears (decode and prefill paths, P013 12-bit copy, grouped parts P670 / P671), norms and small glue |
 | `comm` | the dual-rail RDMA collectives (P001 all-reduce, P076 all-gather; CPU proxy, no SMs) |
-| `misc` | small glue kernels, decode PDL (P380), paced L2 prefetch under the collectives (P350) |
+| `misc` | small kernels, decode PDL (P380), paced L2 prefetch under the collectives (P350) |
 
 ## Patches (`engine/src/model/patches.def`)
 
 One line per patch: number, name, default, what it changes and what was measured. The base implementation always
-stays; a patch adds a variant (`kernels/<family>/pNNN_<name>.cu(h)` or a branch in `model.cc`) and has an off switch:
-`[patches] name = false` in `serve.local.toml`, or `G53_PATCHES="+name,-name"`. A patch that changes arithmetic must
-give the base's bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py): a long prefill, prefill chunks,
-decode, multi-row and mixed-slot steps, drafts and verify rows, copy rounds, checkpoint restores, all with the patch
-off against on). Patches that change only the drafts or how many are verified keep the output distribution; their
-drafts differ by design. A prefill kernel under the prefill rule passes the reference gate instead. Patches shared
-with earlier engines keep their numbers; the model's own patches take new numbers.
+stays; a patch adds a variant (`kernels/<family>/pNNN_<name>.cu(h)` or a branch in the step assembly) and has an off
+switch: `[patches] name = false` in `serve.local.toml`, or `G53_PATCHES="+name,-name"`. A patch that changes
+arithmetic must give the base's bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py): a long prefill,
+prefill chunks, decode, multi-row and mixed-slot steps, drafts and verify rows, copy rounds, checkpoint restores, all
+with the patch off against on). Patches that change only the drafts or how many are made (P601, P684, P710) keep the
+output distribution; their drafts differ by design. A prefill kernel under the prefill rule passes the reference gate
+instead. The engine-generic patches keep their numbers; the model's own take 600 and up.
+
+The layer program (`engine/src/core/program.*`, the op table in `engine/src/model/layer.cc`) derives the schedules
+from what each op reads and writes — side streams, the L2 prefetch lists, graph parts, prefill lanes and their
+sequence-parallel ops — moving calls only, so each derived plan is bitwise the eager order.
 
 ## Communication (`engine/src/core/comm.*`, `engine/src/kernels/comm`)
 
@@ -119,20 +183,32 @@ with earlier engines keep their numbers; the model's own patches take new number
 
 ## Numerics against the reference
 
-The reference is <stack> @ `<commit>` on <the weights as used>, written out in plain PyTorch
-(`tools/ref/<model>_ref.py`; <why the official kernels do not run on GB10>). The rounding points follow it
-([model.md](model.md)): <the rounding points>. Where the engine differs, on purpose:
+The reference is vLLM main @ `1b9e16f` (Z.ai's `vllm/models/glm5next`) on the checkpoint's weights in their own
+formats, written out in plain PyTorch with TP2's rounding emulated ([tools/ref/glm53f_ref.py](../tools/ref/glm53f_ref.py);
+vLLM's fused kernels for KDA decode, mHC and the MoE backends need cc 10 and do not run on GB10). The checkpoint's
+formats are applied as NVIDIA's GB10 stack applies them (`local-inference-lab/vllm` @ `8244d1c4`, b12x). The rounding
+points follow it ([model.md](model.md)): bf16 activations between blocks and bf16 all-reduces, the fp32 mHC mixer and
+router, the formats' activation quantization (MXFP8 per 32, FP8 per 128-group, NVFP4 per 16 with one global scale a
+layer), e4m3 indexer keys and queries. Where the engine differs, on purpose:
 
-- <each deliberate difference and why>;
+- the MLA latent cache is FP8 (`fp8_ds_mla`, Z.ai's Blackwell serving format, `--kv-cache-dtype fp8`); the reference
+  keeps bf16 rows;
+- MXFP8 activation scales by vLLM's torch rule (on GB10 vLLM calls FlashInfer's `mxfp8_quantize`, which may choose
+  differently exactly at power-of-two amax edges);
+- indexer ties are broken by lower pool, the MoE's by lower expert id (vLLM's top-k leaves the order open);
+- the MoE combine is one fp32 FMA chain over the row's 8 experts in id order, rounded once (no atomics);
 - prefill kernels under the prefill rule sum in their own order.
 
 The gate ([engine/tests/gate.py](../engine/tests/gate.py)) compares the engine with the reference layer by layer and
-by final logits (KL, top-1, NLL) and requires the noise floor two lossless implementations show against each other.
+by final logits (KL, top-1) and the greedy tokens, and requires the noise floor two lossless implementations show
+against each other (the formats' activation quantization amplifies small differences, layer by layer). The vision
+tower is compared with vLLM's own module ([tools/ref/glm53f_vision_ref.py](../tools/ref/glm53f_vision_ref.py)).
 
 ## Phases
 
 1. **Runs and answers correctly** — every kernel in its native format, one stream, plain collectives. One gate: the
-   engine against the reference forward (`tools/ref/<model>_ref.py`, written from <stack>'s code) layer by layer,
-   prefill, the cached decode path and a draft round ([engine/tests/gate.py](../engine/tests/gate.py)).
+   engine against the reference forward ([tools/ref/glm53f_ref.py](../tools/ref/glm53f_ref.py), written from vLLM's
+   code) layer by layer, prefill and the cached decode path ([engine/tests/gate.py](../engine/tests/gate.py)); the
+   MTP's drafts against the reference's ([engine/tests/test_mtp.py](../engine/tests/test_mtp.py)).
 2. **Speed** — measured first ([engine/tests/step_prof.py](../engine/tests/step_prof.py)), then patches that keep
    the bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py)).

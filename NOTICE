@@ -1,5 +1,5 @@
-<repo> (the Plus engine for <Model>)
-Copyright <year> <owner>
+GLM-5.3-Flash-TP2 (the Plus engine for GLM-5.3-Flash)
+Copyright 2026 PlusTen-AI
 
 Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "MIT License" below.
 
@@ -11,18 +11,29 @@ MIT License (server/proto/LICENSE.GLM, a copy of zai-org/GLM-5.3-Flash's LICENSE
 This product includes code ported from or written after:
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host staging region of the RDMA all-reduce
     (engine/src/kernels/comm/rdma_ar.cu, P132), and the design of copy drafts (server/copy_draft.py; the design only,
-    no code). The paced L2 prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's
-    measurement on GB10 (the finding, no code).
-  vLLM (vllm-project/vllm @ 1b9e16f), Apache License 2.0, Copyright the vLLM authors — the indexer's kpool Triton
-    kernels (vllm/models/glm5next/nvidia/ops/kpool_compress.py), copied unchanged into engine/tests/test_indexer.py as
-    the test's reference; server/chat.py's reasoning split, tool-call grammar and argument typing are written after
-    its glm47 reasoning and tool parsers (vllm/parser/glm47_moe.py, vllm/parser/engine/, vllm/tool_parsers/utils.py).
-  <project (url @ commit), license, copyright — what was taken, and the files (each file says so)>
+    no code).
+  vLLM (https://github.com/vllm-project/vllm @ 1b9e16f), Apache License 2.0, Copyright the vLLM authors — the indexer's
+    kpool Triton kernels (vllm/models/glm5next/nvidia/ops/kpool_compress.py), copied unchanged into
+    engine/tests/test_indexer.py as the test's reference; server/chat.py's reasoning split, tool-call grammar and
+    argument typing are written after its glm47 reasoning and tool parsers (vllm/parser/glm47_moe.py,
+    vllm/parser/engine/, vllm/tool_parsers/utils.py).
+  smg (https://github.com/smg-project/smg @ f23bf087), Apache License 2.0 — server/media.py ports the image and video
+    rules of its llm-multimodal crate, which vLLM's Rust frontend runs for this model: geometry, resize, patch layout
+    and normalization (vision/processors/glm53_flash.rs), placeholders and limits (registry/glm53_flash.rs), the video
+    frame sampling and image decoding policy (media.rs, mp4_metadata.rs); engine/src/model/vision.cc computes the
+    normalization table as its PixelNorm::table_f32 does.
+  local-inference-lab/vllm (https://github.com/local-inference-lab/vllm @ 8244d1c4), Apache License 2.0 — the
+    csf_32x2_v1 scale decoder (tests/quantization/csf_fixtures.py), ported to tools/ref/glm53f_load.py
+    (csf_decode_loop) to cross-check the engine's own decoder (engine/src/model/csf.cc).
 
-The model's math (docs/model.md) and the reference forward (tools/ref/<model>_ref.py) are written from <stack> @
-<commit> (<files>), cross-checked with <other implementations @ commit> (<licenses>).
+The model's math (docs/model.md) and the reference forwards (tools/ref/glm53f_ref.py, tools/ref/glm53f_vision_ref.py)
+are written from vLLM @ 1b9e16f (vllm/models/glm5next, vllm/model_executor/layers/mhc.py,
+vllm/model_executor/kernels/mhc/); the checkpoint formats are applied as local-inference-lab/vllm @ 8244d1c4 and its
+b12x kernels (local-inference-lab/flashinfer @ 9873d7a3) apply them; the FP8 attention over the fp8_ds_mla cache
+follows FlashInfer 0.7.4's sparse_mla_sm120 (the version vLLM @ 1b9e16f pins). All Apache-2.0.
 
-Not part of this repository (fetched by ./start.sh download, each under its own license):
+Not part of this repository (each under its own license):
   the model weights — zai-org/GLM-5.3-Flash (MIT License), quantized as nvidia/GLM-5.3-Flash-FP4-Local @ 76348dd
-    (NVIDIA Open Model Agreement);
-  <other downloaded files, each with its repository, commit and license>.
+    (NVIDIA Open Model Agreement), fetched by ./start.sh download;
+  the DFlash2 drafter incoai/GLM-5.3-Flash-DFlash2 @ 6cc6c48, an optional alternative drafter (off by default; not
+    fetched by ./start.sh download).
