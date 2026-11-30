@@ -34,6 +34,8 @@ ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--tokens", type=int, default=3072, help="speed: tokens a case (c = 4: a quarter a stream)")
 ap.add_argument("--variants", default="mtp2=mtp:2;dfl7=dflash:7;dfl3=dflash:3;dfl7w4=dflash:7:w4")
+ap.add_argument("--temp", type=float, default=-1.0, help="speed: temperature (default: generation_config's)")
+ap.add_argument("--mtp-nd", type=int, default=2, help="speed: the MTP's drafts at init (variants may run fewer)")
 a = ap.parse_args()
 R0 = a.rank == 0
 EOS = (154820, 154827, 154829)
@@ -297,7 +299,7 @@ def speed():
         f = spec.split(":")
         vs.append((name, f[0], int(f[1]), len(f) > 2 and f[2] == "w4"))
     S, ctx = 4, 8192
-    E = engine(S, ctx, 2, "both")  # MTP with 2 drafts (the server's DRAFTS), DFlash2 at each variant's count
+    E = engine(S, ctx, a.mtp_nd, "both")  # MTP with --mtp-nd drafts (variants: its first n), DFlash2 at each count
     w4 = E.patch_on("dflash_w4")
     vs = [v for v in vs if not v[3] or w4]
     mem = E.mem_free()
@@ -306,6 +308,7 @@ def speed():
         f"{dm[0] / 2**30:.2f} GiB (+ work {dm[1] / 2**30:.2f}), MTP {mm[0] / 2**30:.2f} GiB (+ work {mm[1] / 2**30:.2f})")
     gen = json.load(open(os.path.join(a.model, "generation_config.json")))
     T, tp = float(gen.get("temperature", 1.0)), float(gen.get("top_p", 1.0))
+    T = a.temp if a.temp >= 0 else T
     ids = prompt_ids()
     say(f"[speed] prompt {len(ids)} tokens · T {T} top_p {tp} · variants {[v[0] for v in vs]}")
     # the aux rows of a prompt chunk in prefill lanes + SP (P260 / P261: each rank its half, gathered at the step end)
