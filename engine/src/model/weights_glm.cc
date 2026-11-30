@@ -1,20 +1,16 @@
 // weights_glm.cc — loading GLM-5.3-Flash on this rank (tools/tensor_table.py rules, model/load_plan.md): every layer's
 // weights through its kernel family's upload, the routed experts from the checkpoint's NVFP4 codes + csf scales (decoded
-// at load, model/csf.h) packed for kernels/moe, the activation input_scales the W4A4 experts need (read from the
-// table's rows directly: the loader table skips them), the embedding / lm_head vocab halves, the final norm (F32 stored
-// → bf16 RN, the official bf16 parameter). Vision tower skipped.
-#include <fcntl.h>
-#include <unistd.h>
-
+// at load, model/csf.h) packed for kernels/moe with the activation input_scales the W4A4 experts need (replicated
+// scalars), the embedding / lm_head vocab halves, the final norm (F32 stored → bf16 RN, the official bf16 parameter).
+// Vision tower skipped.
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 
 #include "core/log.h"
 #include "model/csf.h"
 #include "model/layer.h"
+#include "model/patches.h"
 
 namespace glm53f {
 
@@ -65,71 +61,6 @@ T* dev_raw(const Weights& W, const std::string& n, const char* dtype, size_t wan
   return dev_copy<T>(b.data(), b.size());
 }
 
-// The routed experts' activation input_scale (fp32 scalars; the table lists them with tp skip): [layer][expert][3]
-// (gate, up, down), from the table's file / offset columns.
-struct InputScales {
-  std::vector<float> v;  // [kLayers][288][3]
-  float at(int L, int e, int p) const { return v[(size_t(L) * moe::kE + e) * 3 + p]; }
-};
-InputScales read_input_scales(const std::string& dir, const std::string& table) {
-  InputScales r;
-  r.v.assign(size_t(kLayers) * moe::kE * 3, -1.f);
-  std::ifstream f(table);
-  if (!f) qlog::fail("load", "no tensor table: %s", table.c_str());
-  std::string line;
-  std::getline(f, line);
-  std::vector<std::string> hdr;
-  {
-    std::istringstream is(line);
-    std::string x;
-    while (std::getline(is, x, '\t')) hdr.push_back(x);
-  }
-  auto col = [&](const char* n) {
-    for (size_t i = 0; i < hdr.size(); i++)
-      if (hdr[i] == n) return int(i);
-    qlog::fail("load", "table has no %s column", n);
-  };
-  const int cn = col("name"), cf = col("file"), co = col("offset"), cd = col("dtype");
-  struct Loc {
-    std::string file;
-    uint64_t off;
-    size_t i;
-  };
-  std::vector<Loc> locs;
-  const std::string tag = ".input_scale", ex = ".mlp.experts.";
-  while (std::getline(f, line)) {
-    if (line.find(tag) == std::string::npos || line.find(ex) == std::string::npos) continue;
-    std::vector<std::string> v;
-    std::istringstream is(line);
-    std::string x;
-    while (std::getline(is, x, '\t')) v.push_back(x);
-    const std::string& n = v[cn];
-    if (n.size() < tag.size() || n.compare(n.size() - tag.size(), tag.size(), tag)) continue;
-    int L = -1, e = -1;
-    char proj[16] = {};
-    if (std::sscanf(n.c_str(), "model.language_model.layers.%d.mlp.experts.%d.%15[a-z]_proj.input_scale", &L, &e, proj) != 3)
-      continue;
-    if (L < 0 || L >= kLayers || e < 0 || e >= moe::kE || v[cd] != "F32") continue;
-    const int p = !std::strcmp(proj, "gate") ? 0 : !std::strcmp(proj, "up") ? 1 : !std::strcmp(proj, "down") ? 2 : -1;
-    if (p < 0) continue;
-    locs.push_back(Loc{v[cf], std::stoull(v[co]), (size_t(L) * moe::kE + e) * 3 + p});
-  }
-  std::map<std::string, int> fds;
-  for (const auto& l : locs) {
-    auto it = fds.find(l.file);
-    if (it == fds.end()) {
-      const int fd = open((dir + "/" + l.file).c_str(), O_RDONLY);
-      if (fd < 0) qlog::fail("load", "cannot open %s", l.file.c_str());
-      it = fds.emplace(l.file, fd).first;
-    }
-    float x;
-    if (pread(it->second, &x, 4, off_t(l.off)) != 4) qlog::fail("load", "%s: input_scale read", l.file.c_str());
-    r.v[l.i] = x;
-  }
-  for (auto& [n, fd] : fds) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), close(fd);
-  return r;
-}
-
 // One MoE layer's routed experts: weights + csf scales read on the load threads into mapped pinned staging, packed on
 // the GPU (kernels/moe) in batches of kBatch experts.
 constexpr int kBatch = 48;
@@ -152,14 +83,21 @@ struct Staging {
   }
 };
 
-moe::MoeW* load_experts(const Weights& W, int L, const InputScales& is, Staging& st, bf16*& router, float*& bias,
-                        cudaStream_t s) {
+moe::MoeW* load_experts(const Weights& W, int L, Staging& st, bf16*& router, float*& bias, cudaStream_t s) {
   const std::string m = P + "layers." + std::to_string(L) + ".mlp.";
   moe::MoeW* w = moe::moe_alloc(moe::kW4A4);
   router = dev_raw<bf16>(W, m + "gate.weight", "BF16", moe::kRouterBytes);
   bias = dev_raw<float>(W, m + "gate.e_score_correction_bias", "F32", size_t(moe::kE) * 4);
   moe::moe_set_router(w, router, bias, s);
   const char* proj[3] = {"gate_proj", "up_proj", "down_proj"};
+  std::vector<float> in(size_t(moe::kE) * 3, -1.f);  // the activation input_scale (W4A4), [expert][gate, up, down]
+  {
+    std::vector<Weights::Job> jobs;
+    for (int e = 0; e < moe::kE; e++)
+      for (int q = 0; q < 3; q++)
+        jobs.push_back(Weights::Job{m + "experts." + std::to_string(e) + "." + proj[q] + ".input_scale", &in[3 * e + q]});
+    W.read_many(jobs);
+  }
   for (int e0 = 0; e0 < moe::kE; e0 += kBatch) {
     const int ne = std::min(kBatch, moe::kE - e0);
     std::vector<Weights::Job> jobs;
@@ -198,7 +136,7 @@ moe::MoeW* load_experts(const Weights& W, int L, const InputScales& is, Staging&
   }
   std::vector<float> gu(size_t(moe::kE) * 2), dn(moe::kE);
   for (int e = 0; e < moe::kE; e++) {
-    gu[2 * e] = is.at(L, e, 0), gu[2 * e + 1] = is.at(L, e, 1), dn[e] = is.at(L, e, 2);
+    gu[2 * e] = in[3 * e], gu[2 * e + 1] = in[3 * e + 1], dn[e] = in[3 * e + 2];
     if (!(gu[2 * e] > 0.f && gu[2 * e + 1] > 0.f && dn[e] > 0.f))
       qlog::fail("load", "layer %d expert %d: input_scale missing (%g %g %g)", L, e, gu[2 * e], gu[2 * e + 1], dn[e]);
   }
@@ -220,7 +158,6 @@ void Engine::load() {
     const auto& r = W.info(P + "layers.3.mlp.gate.weight");
     if (r.shape[0] != moe::kE) qlog::fail("load", "router rows %lld, want %d", (long long)r.shape[0], moe::kE);
   }
-  const InputScales is = read_input_scales(c_.model_dir, c_.table);
   Staging st;
   st.init();
   L_.resize(kLayers);
@@ -240,7 +177,17 @@ void Engine::load() {
         qlog::fail("load", "layer %d: DSA projection shapes", L);
       w->qa_norm = dev_bf16(W, a + "q_a_layernorm.weight", 1536);
       w->kva_norm = dev_bf16(W, a + "kv_a_layernorm.weight", 512);
-      w->kvb = dev_raw<bf16>(W, a + "kv_b_proj.weight", "BF16", size_t(16384) * 512 * 2);
+      if (patch::on(patch::mla_q_rep)) {  // P602: q_b and kv_b whole (the absorbed q of all 64 heads on every rank)
+        auto qw = W.raw(a + "q_b_proj.weight"), qs = W.raw(a + "q_b_proj.weight_scale");
+        if (qw.size() != size_t(16384) * 1536 || qs.size() != size_t(128) * 12 * 4) qlog::fail("load", "layer %d: q_b whole", L);
+        w->qbf = gemm_make(kGemmFp8b, 16384, 1536, qw.data(), {qs.data()}, {16384});
+        auto kv = W.raw(a + "kv_b_proj.weight");
+        if (kv.size() != size_t(32768) * 512 * 2) qlog::fail("load", "layer %d: kv_b whole", L);
+        w->kvbf = dev_copy<bf16>(kv.data(), kv.size());
+        w->kvb = w->kvbf + size_t(c_.rank) * 16384 * 512;
+      } else {
+        w->kvb = dev_raw<bf16>(W, a + "kv_b_proj.weight", "BF16", size_t(16384) * 512 * 2);
+      }
       const std::string i = a + "indexer.";
       w->iwq = lin_upload(W, {i + "wq_b.weight"});
       w->iwk = lin_upload(W, {i + "wk.weight"});
@@ -265,7 +212,7 @@ void Engine::load() {
       w->gu = gemm_upload(W, {m + "shared_experts.gate_proj.weight", m + "shared_experts.up_proj.weight"}, 1);
       w->down = gemm_upload(W, {m + "shared_experts.down_proj.weight"});
       if (w->gu.fmt != kGemmFp8b || w->gu.n != 2048 || w->down.k != 1024) qlog::fail("load", "layer %d: shared expert", L);
-      w->experts = load_experts(W, L, is, st, w->router, w->bias, s_);
+      w->experts = load_experts(W, L, st, w->router, w->bias, s_);
     } else {
       w->gu = gemm_upload(W, {m + "gate_proj.weight", m + "up_proj.weight"}, 1);
       w->down = gemm_upload(W, {m + "down_proj.weight"});
