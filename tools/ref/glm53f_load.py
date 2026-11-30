@@ -163,6 +163,39 @@ def lin_f32(x, w_bf16):
     return x.float() @ w_bf16.float().t()
 
 
+def mxfp8_act(x):
+    """MXFP8 activation (upstream mxfp8_utils.py:61-72): per 32 along K, e = clamp(ceil(log2(max(amax, tiny)/448))+127,
+    0, 254), q = e4m3_rn(x / 2^(e−127)). Returns the dequantized values q·2^(e−127) (exact in fp32)."""
+    t, k = x.shape
+    xb = x.float().view(t, k // 32, 32)
+    amax = xb.abs().amax(-1, keepdim=True).clamp(min=torch.finfo(torch.float32).tiny)
+    e = (torch.ceil(torch.log2(amax / 448.0)) + 127.0).clamp(0, 254)
+    sc = torch.exp2(e - 127.0)
+    q = (xb / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    return (q * sc).view(t, k)
+
+
+def e2m1_rn(v):
+    """Round to the e2m1 grid {0, .5, 1, 1.5, 2, 3, 4, 6}, ties to even (upstream cast_to_fp4 thresholds)."""
+    a = v.abs()
+    r = torch.where(a <= 0.25, 0.0, torch.where(a < 0.75, 0.5, torch.where(a <= 1.25, 1.0, torch.where(
+        a < 1.75, 1.5, torch.where(a <= 2.5, 2.0, torch.where(a < 3.5, 3.0, torch.where(a <= 5.0, 4.0, 6.0)))))))
+    return torch.sign(v) * r
+
+
+def nvfp4_act(x, G):
+    """NVFP4 activation with global scale G (fp32 0-d tensor; upstream nvfp4_emulation_utils.py:791-806, kernel
+    nvfp4_utils.cuh:263-297): s = e4m3(min(G·amax/6, 448)), q = e2m1(clamp(x·G/s, ±6)). Returns q·s (exact in bf16;
+    the true value is q·s/G — the 1/G goes into the GEMM alpha)."""
+    t, k = x.shape
+    xb = x.float().view(t, k // 16, 16)
+    amax = xb.abs().amax(-1, keepdim=True)
+    s = (G * (amax * (1.0 / 6.0))).clamp(max=448.0).to(torch.float8_e4m3fn).float()
+    os_ = torch.where(s != 0, 1.0 / (s * (1.0 / G)), torch.zeros_like(s))
+    q = e2m1_rn((xb * os_).clamp(-6.0, 6.0))
+    return (q * s).view(t, k)
+
+
 def act_quant_fp8_128(x):
     """Per token, per 128-wide K group: s = max(amax, 1e-10)/448 (fp32), q = e4m3_rn(clamp(x/s, ±448))."""
     t, k = x.shape

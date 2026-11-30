@@ -48,7 +48,7 @@ struct Part {
   const bf16* e;
   int lde;
   uint8_t* q;
-  float* qs;
+  void* qs;  // kEpiGluQ scales: fp8b fp32 [M][ldq / 128], mxfp8_a8 ue8m0 [M][ldq / 32]
   int ldq;
 };
 struct Args {
@@ -56,7 +56,7 @@ struct Args {
   int np, k, M, ntiles, mtiles;
   const uint8_t* x;  // mxfp8 bf16 / fp8b e4m3 rows, row stride ldx bytes
   long ldx;
-  const float* xs;  // fp8b scales [M][ldxs]
+  const float* xs;  // activation scales, 4 bytes a token a 128-k group (fp8b fp32, mxfp8_a8 4 × ue8m0): [M][ldxs]
   int ldxs;
   float lim;
 };
@@ -154,7 +154,8 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
     for (int kb = 0; kb < KK; kb++) {
       typename P::BF B[NJ];
 #pragma unroll
-      for (int nj = 0; nj < NJ; nj++) B[nj] = P::b_frag(X, wcol * 8 * NJ + nj * 8 + g, C::RB, kb, t);
+      for (int nj = 0; nj < NJ; nj++)
+        B[nj] = P::b_frag(X, wcol * 8 * NJ + nj * 8 + g, C::RB, kb, t, X + C::XB, (s % (128 / KS)) * KK + kb);
 #pragma unroll
       for (int mi = 0; mi < 4; mi++) {
         const int tl = wrow * 4 + mi;
@@ -213,25 +214,40 @@ __global__ void __launch_bounds__(Cfg<P, BN, BM, ST, KS, NJ, EPP>::NTH, 1) k_pf(
       }
     __syncthreads();
     const int tb = tok0 + pass * EP;  // the pass's first token
-    if (P_.epi == kEpiGluQ) {  // BN = 256: 128 features a token = one quantization group; a warp a token
+    // kEpiGluQ (where the tile holds whole quantization groups: fp8b 256-row tiles, mxfp8_a8 any): a warp a token,
+    // lane i holds features F·i … F·i + F − 1 of the tile's BN / 2
+    constexpr int F = BN / 2 / 32, G = P::kActMx ? 32 : 128, LG = G / F;  // quantization group, lanes a group
+    constexpr bool kGluQ = P::kActQ && F >= 1 && F <= 4 && LG >= 1 && LG <= 32;
+    if (kGluQ && P_.epi == kEpiGluQ) {
       for (int m = warp; m < EP; m += C::NW) {
         const int tok = tb + m;
         if (tok >= a.M) break;
-        float v[4], am = kQEps;
+        float v[F], am = P::kActMx ? 0.f : kQEps;
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-          const int j = 4 * lane + i, bj = j >> 5, jj = j & 31;
+        for (int i = 0; i < F; i++) {
+          const int j = F * lane + i, bj = j >> 5, jj = j & 31;
           v[i] = swiglu(bf16r(E[m * C::ES + bj * 64 + jj]), bf16r(E[m * C::ES + bj * 64 + 32 + jj]), a.lim);
           am = fmaxf(am, fabsf(v[i]));
         }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        const float sc = act_scale(am);
+        for (int o = LG / 2; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
         uint32_t q = 0;
+        const int f = f0 + F * lane;
+        if constexpr (P::kActMx) {
+          const uint32_t sb = mx_scale(am);
 #pragma unroll
-        for (int i = 0; i < 4; i++) q |= act_q(v[i], sc) << (8 * i);
-        *reinterpret_cast<uint32_t*>(P_.q + (size_t)tok * P_.ldq + f0 + 4 * lane) = q;
-        if (lane == 0) P_.qs[(size_t)tok * (P_.ldq >> 7) + (f0 >> 7)] = sc;
+          for (int i = 0; i < F; i++) q |= mx_q(v[i], sb) << (8 * i);
+          if (lane % LG == 0) reinterpret_cast<uint8_t*>(P_.qs)[(size_t)tok * (P_.ldq >> 5) + (f >> 5)] = uint8_t(sb);
+        } else {
+          const float sc = act_scale(am);
+#pragma unroll
+          for (int i = 0; i < F; i++) q |= act_q(v[i], sc) << (8 * i);
+          if (lane % LG == 0) reinterpret_cast<float*>(P_.qs)[(size_t)tok * (P_.ldq >> 7) + (f >> 7)] = sc;
+        }
+        uint8_t* qp = P_.q + (size_t)tok * P_.ldq + f;
+        if constexpr (F == 4) *reinterpret_cast<uint32_t*>(qp) = q;
+        else if constexpr (F == 2) *reinterpret_cast<uint16_t*>(qp) = uint16_t(q);
+        else *qp = uint8_t(q);
       }
       continue;
     }

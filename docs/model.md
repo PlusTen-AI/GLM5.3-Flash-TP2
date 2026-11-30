@@ -31,23 +31,20 @@ Citations: `U:` = `vllm/` of upstream @ `1b9e16f`, `UC:` = its `csrc/` (files ou
 | MTP | 1 layer (index 45): DSA + MoE, no mHC; `index_share_for_mtp_iteration` true |
 | eps | RMSNorm 1e-5 (`rms_norm_eps`), mHC mixer 1e-5, indexer k LayerNorm 1e-6, KDA o_norm 1e-5, q/k l2norm 1e-6 |
 
-## Number formats (how the checkpoint is applied — from the fork / b12x)
+## Number formats (as the checkpoint labels them, native MMA)
 
-Every linear is `y = x Wᵀ` with exact products and an fp32 sum; its output is a bf16 tensor.
+Every linear is `y = x Wᵀ` with exact products and an fp32 sum; its output is a bf16 tensor. Activations are
+quantized as the format defines (next section); weight dequantization is exact.
 
 | format | where (`quantization_config`) | dequant (exact) | activation |
 |---|---|---|---|
-| MXFP8 `[1,32]` | KDA q/k/v/o, dense MLP gate/up/down, `lm_head` | `e4m3 · 2^(e8m0−127)` per 32 along K, exact in bf16 (`F:model_executor/layers/quantization/utils/mxfp8_utils.py:230-243`) | bf16 (W8A16) |
-| MXFP8 group 32 | MTP: q_a, kv_a, q_b, kv_b, o, indexer wq_b/wk/weights_proj, shared expert | same | bf16 |
+| MXFP8 `[1,32]` | KDA q/k/v/o, dense MLP gate/up/down, `lm_head` | `e4m3 · 2^(e8m0−127)` per 32 along K, exact in bf16 (`U:model_executor/layers/quantization/utils/mxfp8_utils.py:280-293`) | MXFP8 dynamic (W8A8) |
+| MXFP8 group 32 | MTP: q_a, kv_a, q_b, o, indexer wq_b, shared expert (kv_b → bf16 W_UK/W_UV, wk → bf16 fused GEMM, weights_proj → fp32, as upstream) | same | MXFP8 dynamic (W8A8) |
 | FP8_PB_WO `[128,128]` | DSA q_a, kv_a, q_b, o; shared experts 3–44 | `e4m3 · s[n/128, k/128]` (fp32, stored `[ob,1,ib,1]`, `F:model_executor/layers/quantization/modelopt.py:2244-2299`) | dynamic FP8, below (W8A8) |
-| NVFP4 + csf | routed experts 3–44 | `e2m1 · e4m3[n, k/16]` exact in bf16; `weight_scale_2` (fp32) multiplies the fp32 sum (equal for gate and up, `F:…/quantization/utils/nvfp4_csf_utils.py:164-165`) | bf16 (W4A16) |
-| W4A16_NVFP4 | MTP routed experts | same, plain e4m3 scale tensor | bf16 |
+| NVFP4 + csf | routed experts 3–44 | `e2m1 · e4m3[n, k/16]` exact in bf16; `weight_scale_2` (fp32) multiplies the fp32 sum (equal for gate and up, `F:…/quantization/utils/nvfp4_csf_utils.py:164-165`) | NVFP4 dynamic with the checkpoint `input_scale` (W4A4) |
+| W4A16_NVFP4 | MTP routed experts | same, plain e4m3 scale tensor | bf16 (W4A16, as labelled) |
 | bf16 | `tensors/native-QB`: KDA b/f_a/f_b/g_a/g_b, DSA kv_b, indexer wq_b/wk/weights_proj; router, embedding, `eh_proj`, norms, mHC fn | — | bf16 |
 
-- FP8_PB_WO activation (`F:model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py:69-74`, kernel
-  `FC:libtorch_stable/quantization/w8a8/fp8/per_token_group_quant.cu:44-90`): per token, per 128-wide K group
-  `s = max(amax, 1e-10)/448` (fp32, not a power of two), `q = e4m3_rn(clamp(x/s, ±448))`;
-  `y = Σ_g (Σ_{k∈g} q·W8) · s_x[g] · s_w[n/128, g]` in fp32. `q_a ‖ kv_a` share one activation quantization.
 - csf_32x2_v1 scales (`F:model_executor/layers/quantization/nvfp4_csf.py:154-253`, decoder
   fork `tests/quantization/csf_fixtures.py:133-170`): logical bytes `[rows, K/16]` (gate/up 2048×256, down 4096×128) =
   per-row `bases` + 4-bit `codes` + sparse `exceptions`. Stream: per 128-row tile, per 4-column group (`page =
@@ -56,7 +53,61 @@ Every linear is `y = x Wᵀ` with exact products and an fp32 sum; its output is 
   offsets[b+page] : … + offsets[b+page+1]]`, record `(value << 8) | (2·row + col)`. Lossless; vectorised in
   `tools/ref/glm53f_load.py:csf_decode` (cross-checked equal to the direct port on layer 3 expert 0).
 - Upstream itself runs FP8 / Quark MLA projections in bf16 (`GN:common/model.py:1660-1669`); this checkpoint is
-  ModelOpt mixed, whose formats the table above applies.
+  ModelOpt mixed, whose formats the table above applies. ModelOpt algo → (weight, activation) keys:
+  `MXFP8` → (`kMxfp8Static`, `kMxfp8Dynamic`), `NVFP4` → (`kNvfp4Static`, `kNvfp4Dynamic`), `W4A16_NVFP4` →
+  (`kNvfp4Static`, none), `FP8_PB_WO` → (`kFp8Static128BlockSym`, `kFp8Dynamic128Sym`)
+  (`U:model_executor/layers/quantization/modelopt.py:3450-3471`; the MoE method switches on `W4A16_NVFP4`, `:924-943`).
+
+## Activation quantization
+
+Upstream files: `U:model_executor/layers/quantization/utils/mxfp8_utils.py` (MX), `UC:quantization/fp4/nvfp4_utils.cuh`
+and `U:model_executor/layers/quantization/utils/nvfp4_emulation_utils.py` (NVFP4 kernel and its torch reference),
+`U:model_executor/layers/fused_moe/oracle/nvfp4.py` + `U:…/quantization/utils/flashinfer_fp4_moe.py` (which scale the
+MoE uses). e4m3 / e2m1 conversions round to nearest even with saturation.
+
+**MXFP8 (W8A8)** — every `MXFP8` linear, per token, per 32-wide K block. The formula is upstream's torch path
+`_mxfp8_e4m3_quantize_torch` (`mxfp8_utils.py:40-88`, lines 61-72), which the engine and the reference use. On GB10
+upstream dispatches to FlashInfer's `mxfp8_quantize` instead (capability ≥ 100, `:224-266`; its source is not in our
+refs), which may pick the scale differently exactly at power-of-two amax edges:
+
+```
+amax = max(max|x_blk|, FLT_MIN)
+e    = clamp(ceil(log2(amax / 448)) + 127, 0, 254)          # UE8M0 byte
+q    = e4m3_rn(x / 2^(e−127))                                # |x/2^(e−127)| ≤ 448 by construction
+y    = Σ_blk (Σ_{k∈blk} q·q_w) · 2^(e−127) · 2^(e_w−127)      # fp32; both operands exact in bf16 after scaling
+```
+
+**FP8_PB_WO (W8A8)** (`F:model_executor/kernels/linear/scaled_mm/BlockScaledMMLinearKernel.py:69-74`,
+`FC:libtorch_stable/quantization/w8a8/fp8/per_token_group_quant.cu:44-90`): per token, per 128-wide K group
+`s = max(amax, 1e-10)/448` (fp32, not a power of two), `q = e4m3_rn(clamp(x/s, ±448))`;
+`y = Σ_g (Σ_{k∈g} q·W8) · s_x[g] · s_w[n/128, g]` in fp32. `q_a ‖ kv_a` share one activation quantization.
+
+**NVFP4 (W4A4)** — routed experts of layers 3–44, per token, per 16-wide K block, with a global scale `G`
+(`nvfp4_utils.cuh:221-300`, lines 263-268 and 283-297; torch reference `nvfp4_emulation_utils.py:777-806`):
+
+```
+s  = e4m3_rn(min(G · amax_blk / 6, 448))                     # block scale (UE4M3, s ≥ 0)
+q  = e2m1_rn(clamp(x · G / s, ±6))      (q = 0 when s = 0)    # values {0, .5, 1, 1.5, 2, 3, 4, 6}, ties to even
+x ≈ q · s / G
+y  = (Σ_blk (Σ_{k∈blk} q·q_w) · s · s_w) · (weight_scale_2 / G)   # fp32; q·s and q_w·s_w exact in bf16
+```
+
+(the CUDA kernel forms `1/6` and `G/s` with `rcp.approx.ftz`; the math above is the exact form.)
+
+Which `G` (the checkpoint stores `input_scale` per expert and projection, `x_amax/(448·6)` calibrated; gate and up are
+equal per expert, values differ across experts — layer 3: 0.00088–0.00124, down 0.0076–0.0372):
+- upstream on sm12x auto-selects FlashInfer CUTLASS (TRT-LLM and CuteDSL are SM100-only; selection order
+  `oracle/nvfp4.py:234-270`, `experts/flashinfer_cutlass_moe.py:135-187`), a backend with input scales shared by all
+  experts (`oracle/nvfp4.py:72-86`): **gate/up input**: `G₁ = 1 / max_{e, proj∈{gate,up}} input_scale` — one value per
+  layer (`flashinfer_fp4_moe.py:495-503`, `quant_utils.py:81-100`, `oracle/nvfp4.py:583`); the token is quantized once
+  for all its experts. **down input**: `G₂ = 1 / max_e down_proj.input_scale` — also one value per layer, applied to the
+  bf16 activation `a` of every expert.
+- per-expert variant (vLLM CUTLASS, the fork's b12x A4): `G₁,e = 1 / max(gate, up input_scale_e)`,
+  `G₂,e = 1 / down input_scale_e` (`flashinfer_fp4_moe.py:505-506`; `F:…/nvfp4_csf_utils.py:167, 176-177`).
+- The engine and the reference use the upstream sm12x form (one `G₁`, one `G₂` per layer). `weight_scale_2` of gate
+  and up is one value per expert (`modelopt.py:1139-1147`).
+
+W4A16 (MTP experts, `W4A16_NVFP4`) keeps bf16 activations: `y = (x · W_deqᵀ) · weight_scale_2`.
 
 ## Embedding
 
@@ -199,16 +250,17 @@ router `U:model_executor/layers/fused_moe/router/gate_linear.py:302-383`, top-k 
 logit = fp32(x · W_gateᵀ)                         bf16 × bf16, fp32 out, replicated on every rank
 s     = sigmoid(logit);  choice = s + bias;  ids = top-8 of choice (ties: lower id in the CUDA kernel, :651)
 w_k   = s_{id_k} · 2.5 / Σ_k s_{id_k}               renorm, then routed_scaling_factor in the router (ROUTER mode, model.py:246)
-expert e:  g = gs·(x·W_gateᵀ), u = gs·(x·W_upᵀ)   fp32
+xq    = NVFP4(x; G₁)  once per token (layers 3–44; MTP: x stays bf16)
+expert e:  g = (xq·W_gateᵀ)·gs_e/G₁,  u = (xq·W_upᵀ)·gs_e/G₁   fp32
            a = silu(min(g, 10)) · clamp(u, −10, 10) → bf16                 (gate clamped above only, up both sides)
-           y_e = gs₂·(a·W_downᵀ) → bf16
+           y_e = (NVFP4(a; G₂)·W_downᵀ) · gs₂,e/G₂ → bf16
 routed = Σ_k w_k · y_{id_k}  (fp32) → bf16;   f_out = shared + routed → bf16  → all-reduce #2
 ```
 
 Precision: router logits and weights fp32, expert accumulators fp32; bf16 points: `a`, `y_e`, the routed sum, the
-shared output. Expert weight application (W4A16, global scale on the fp32 sum) from b12x
-(`B:moe/_shared/kernels/reference.py:148-172, 349-456`; the documented reference combine `bf16(Σ_k w_k·bf16(y_k))`,
-`B:moe/_shared/kernels/w4a16/kernel.py:283-289`). TP2: every rank holds inter 1024 of all 288 experts; per rank
+shared output. NVFP4 quantization of x and a: "Activation quantization" above (the same route structure as b12x's
+oracle, `B:moe/_shared/kernels/reference.py:349-456`); combine `bf16(Σ_k w_k·bf16(y_k))` in fp32
+(`B:moe/_shared/kernels/w4a16/kernel.py:283-289`). TP2: every rank holds inter 1024 of all 288 experts; per rank
 `bf16(shared_r + bf16(Σ_k w_k·y_k,r))`, then the bf16 all-reduce.
 
 ## Dense MLP (0–2) and shared expert
@@ -278,17 +330,19 @@ computes something different, and what the engine follows.
 | MLA KV cache | bf16 (`kv_cache_dtype` auto) | `fp8_ds_mla` required by b12x (`F:v1/attention/backends/mla/b12x_mla_sparse.py:1277-1282`) | bf16 |
 | indexer scale | `amax · (1/448)` | `amax / 448` | upstream (differs only at exact power-of-two boundaries) |
 | indexer logits | `Σ_h w_h relu(q8·k8·sk)` (DeepGEMM) | `sk · Σ_h w_h relu(q8·k8)` (b12x) | same math; any fixed order |
+| NVFP4 expert activation scale | one `G₁`, one `G₂` per layer (max over experts; FlashInfer CUTLASS on sm12x) | per expert (b12x A4 prefill; W4A16 decode) | upstream: W4A4, one per layer |
 | MoE combine | FusedMoE kernel | b12x default `bf16(w·gs)` × bf16 store, atomic sum | `bf16(Σ_k w_k·bf16(y_k))` fp32 sum, fixed order |
 | projections | merged q/k/v/b/f_a/g_a GEMM; FP8/Quark MLA in bf16 | split GEMMs by format; ModelOpt formats | ModelOpt formats as the table above (exact dequant) |
 
 ## Reference dumps
 
-`tools/ref/glm53f_ref.py` (one GB10, full weights, TP2 rounding emulated: rank partials rounded to bf16 before the
-sum) writes `<work>/dumps/ref/`: `meta.json` (prompt text and ids, generated ids, MTP drafts, notes), `pass00.safetensors`
+`tools/ref/glm53f_ref.py` (one GB10, full weights, formats as labelled — decoder experts W4A4, MTP experts W4A16,
+MXFP8 W8A8, FP8 block W8A8 — TP2 rounding emulated: rank partials rounded to bf16 before the sum) writes `<work>/dumps/ref/`: `meta.json` (prompt text and ids, generated ids, MTP drafts, notes), `pass00.safetensors`
 (64-row prefill, positions 0–63) … `pass08.safetensors` (one decode row each, positions 64–71), `mtp.safetensors`.
 Keys per pass: `tokens`, `positions`, `embed`; per layer `L{n}.`: `attn.res` (streams in, [T,4,H]), `attn.post` [T,4],
 `attn.comb` [T,4,4] (comb[i][j]), `attn.in`, `attn.out` (after the all-reduce), `ffn.res`, `ffn.post`, `ffn.comb`,
-`ffn.in`, `ffn.out`; MoE layers `moe.logits` (fp32), `moe.ids`, `moe.w`. Detail layers 0, 3, 4, 43, 44 add
+`ffn.in`, `ffn.out`; MoE layers `moe.logits` (fp32), `moe.ids`, `moe.w`, `moe.a13`/`moe.a2` (the layer's max input
+scales; G = 1/a). Detail layers 0, 3, 4, 43, 44 add
 `kda.{q,k,v,beta_raw,g_raw,g2,conv,core,y,S}` (S = state after the pass), `mla.{q_c,lat,q,q_lat,o_lat,v}`,
 `idx.{q8,sq,w,k,gate,logits,nsel,pool_k8,pool_sk}` (e4m3 values as fp32), `moe.{routed_r0,shared_r0}` (rank-0
 partials). Then `final.res`, `final.h`, `final.norm`, `logits` (bf16 values as fp32). `mtp.safetensors`:

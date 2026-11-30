@@ -3,11 +3,14 @@
 //   · AF a_frag(uint4 word, uint32_t sc): the lane's 16-byte packed weight word of one k32 block (+ its mxfp8 scale
 //     bytes) → the MMA's A operand (mxfp8: exact bf16 dequant of two k16 steps; fp8b: the e4m3 bytes as they are);
 //   · the staged activation tile (bytes an element XE, row bytes xrow(KS), 16-B chunk placement xchunk) and
-//     BF b_frag(stage, row, row bytes, kb, t): one n8 token tile's B operand of k32 block kb;
-//   · mma(d, A, B): the MMA kind (mxfp8: 2 × m16n8k16 bf16; fp8b: m16n8k32 e4m3 with unit block scales);
+//     BF b_frag(stage, row, row bytes, kb, t, scales, kq): one n8 token tile's B operand of k32 block kb (kq: its
+//     index in the 128-k group; scales: the stage's 4 bytes a token — fp8b one fp32, mxfp8_a8 four ue8m0);
+//   · mma(d, A, B): the MMA kind (mxfp8: 2 × m16n8k16 bf16; fp8b: m16n8k32 e4m3 with unit block scales;
+//     mxfp8_a8: m16n8k32 e4m3 with the weight's and the activation's ue8m0 block scales in hardware);
 //   · kStage, pscale(sw, sa), promote(acc, stage, s): whether a 128-k group's MMA chain runs into a stage accumulator
 //     from 0 that then joins acc (fp8b: the fp32 scales are applied in software), or straight into acc (mxfp8);
-//   · kActQ: the activation is quantized (fp8b) and carries fp32 scales [M][k/128].
+//   · kActQ: the activation is quantized and carries 4 scale bytes a token a 128-k group — fp8b fp32 [M][k/128],
+//     mxfp8_a8 ue8m0 [M][k/32]: the same byte layout, so the skeleton stages both the same way; kActMx: the latter.
 // A bf16 / EXL3 policy later: a wider packed word (WV uint4 a lane a k32 block) and its own a_frag; the skeleton's
 // loops, splits, folds and epilogues stay.
 #pragma once
@@ -69,6 +72,18 @@ __device__ __forceinline__ void mma_e4m3(float (&d)[4], uint32_t a0, uint32_t a1
         "r"(kUnit), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
+// D += A · B with ue8m0 block scales per 32 k: sfa = the scale of A row g + 8·(lane & 1), sfb = that of B column g
+// (scale_vec::1X, byte / thread selectors 0 — the layout DeepSeekV4.1-Flash-Pico measured on GB10, ERNIE mma.cuh)
+__device__ __forceinline__ void mma_mx(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                       uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
+        "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
 // ---- numbers ---------------------------------------------------------------------------------------------------------
 __device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 __device__ __forceinline__ float ue8m0f(uint32_t s) { return __uint_as_float(s == 0 ? 0x00400000u : (s << 23)); }
@@ -89,6 +104,18 @@ __device__ __forceinline__ uint32_t act_q(float x, float s) {
   const float q = fminf(fmaxf(__fdiv_rn(x, s), -kQMax), kQMax);
   return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
 }
+// MXFP8 activation quantization, upstream vLLM _mxfp8_e4m3_quantize_torch (U:model_executor/layers/quantization/
+// utils/mxfp8_utils.py, the torch path; on GB10 upstream calls FlashInfer's mxfp8_quantize instead, outside our refs):
+// per 32 elements amax = max(|x|, FLT_MIN); sb = clamp(ceil(log2(amax · fl(1/448))) + 127, 0, 254) (torch divides a
+// tensor by a scalar as a multiply by its float reciprocal); q = e4m3(x / 2^(sb − 127)) (|x / 2^…| ≤ 448 by
+// construction; the clamp only guards ties of log2's rounding)
+constexpr float kMxTiny = 1.17549435e-38f, kMxInv = 1.0f / 448.0f;
+__device__ __forceinline__ uint32_t mx_scale(float amax) {
+  const float sb = ceilf(log2f(__fmul_rn(fmaxf(amax, kMxTiny), kMxInv))) + 127.f;
+  return (uint32_t)fminf(fmaxf(sb, 0.f), 254.f);
+}
+__device__ __forceinline__ uint32_t mx_q(float x, uint32_t sb) { return act_q(x, ue8m0f(sb)); }
+
 // SiluAndMulWithClamp (vLLM activation_kernels.cu packed path, alpha 1, beta 0) on the bf16 GEMM outputs hg, hu
 __device__ __forceinline__ float swiglu(float hg, float hu, float lim) {
   const float g = fminf(hg, lim), u = fmaxf(fminf(hu, lim), -lim);
@@ -109,6 +136,7 @@ struct fmt_mxfp8 {
   struct BF {
     uint4 v;
   };
+  static constexpr bool kActMx = false;
   // staged rows of KS bf16 (rb = 2·KS bytes): a quarter-warp's 16-B reads hit rows 2p, 2p+1; rows of ≥ 128 B XOR
   // their 16-B chunks by row parity (conflict-free), 64-B rows need nothing (the two rows fill the 32 banks)
   __host__ __device__ static constexpr int xrow(int KS) { return KS * 2; }
@@ -124,8 +152,8 @@ struct fmt_mxfp8 {
     dq4(w.w, s1, f.a[5], f.a[7]);
     return f;
   }
-  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t) {  // token row r, k 32kb + 8t … +7
-    BF b;
+  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t, const uint8_t*, int) {
+    BF b;  // token row r, k 32kb + 8t … +7
     b.v = *reinterpret_cast<const uint4*>(st + r * rb + xchunk(r, kb * 4 + t, rb) * 16);
     return b;
   }
@@ -154,7 +182,8 @@ struct fmt_fp8b {
   __host__ __device__ static constexpr int xrow(int KS) { return KS + 16; }
   __device__ static int xchunk(int, int c, int) { return c; }
   __device__ static AF a_frag(uint4 w, uint32_t) { return AF{{w.x, w.y, w.z, w.w}}; }
-  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t) {
+  static constexpr bool kActMx = false;
+  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t, const uint8_t*, int) {
     const uint8_t* p = st + r * rb + kb * 32 + 4 * t;
     return BF{*reinterpret_cast<const uint32_t*>(p), *reinterpret_cast<const uint32_t*>(p + 16)};
   }
@@ -163,6 +192,44 @@ struct fmt_fp8b {
   }
   __device__ static float pscale(float sw, float sa) { return __fmul_rn(sw, sa); }
   __device__ static void promote(float& acc, float st, float s) { acc = __fmaf_rn(st, s, acc); }
+};
+
+// MXFP8 W8A8 (the checkpoint's MXFP8 as labelled): weights packed as fmt_mxfp8 (lane word: row g k 8t … 8t+7 ‖ row
+// g+8), the activation MXFP8 (mx_scale / mx_q), m16n8k32 with both ue8m0 scales in hardware, chained straight into
+// acc. Slot permutation of a k32 block on both operands: slots 4t … 4t+3 ↔ k 8t … 8t+3, slots 16+4t … ↔ k 8t+4 … 8t+7
+// (one scale a 32-k block: the products and their scales are the block's whatever the slot), so a lane's B operand is
+// 8 contiguous bytes of its token row.
+struct fmt_mxfp8_a8 {
+  static constexpr int kId = 3;  // kGemmMxfp8A8
+  static constexpr int XE = 1;
+  static constexpr bool kActQ = true;
+  static constexpr bool kActMx = true;
+  static constexpr bool kStage = false;
+  static constexpr int WSB = 16;  // weight scales as fmt_mxfp8
+  struct AF {
+    uint32_t a[4], sf;
+  };
+  struct BF {
+    uint32_t b0, b1, sf;
+  };
+  // staged rows of KS e4m3 (rb = KS): a half-warp's 8-B reads hit rows 4p … 4p+3, 32 B each; 128-B rows XOR their
+  // 16-B chunks by 2·(r & 3), 64-B rows by 2·((r >> 1) & 1), 32-B rows need nothing — conflict-free
+  __host__ __device__ static constexpr int xrow(int KS) { return KS; }
+  __device__ static int xchunk(int r, int c, int rb) {
+    return rb >= 128 ? c ^ ((r & 3) << 1) : rb == 64 ? c ^ (((r >> 1) & 1) << 1) : c;
+  }
+  __device__ static AF a_frag(uint4 w, uint32_t sc) {  // sc: byte 0 = row g's ue8m0, byte 1 = row g+8's
+    return AF{{w.x, w.z, w.y, w.w}, (sc >> (8 * (threadIdx.x & 1))) & 0xff};
+  }
+  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t, const uint8_t* xs, int kq) {
+    const uint2 v = *reinterpret_cast<const uint2*>(st + r * rb + xchunk(r, kb * 2 + (t >> 1), rb) * 16 + (t & 1) * 8);
+    return BF{v.x, v.y, xs[r * 4 + kq]};
+  }
+  __device__ static void mma(float (&d)[4], const AF& A, const BF& B) {
+    mma_mx(d, A.a[0], A.a[1], A.a[2], A.a[3], B.b0, B.b1, A.sf, B.sf);
+  }
+  __device__ static float pscale(float, float) { return 1.f; }
+  __device__ static void promote(float& acc, float st, float) { acc += st; }
 };
 
 }  // namespace gk

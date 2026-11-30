@@ -41,13 +41,15 @@ std::vector<int64_t> info(int h) {
 }
 std::string path(int kind, int h, int M, int epi) { return gemm_path(kind, g_lin.at(h), M, epi); }
 
-std::vector<torch::Tensor> act_quant(torch::Tensor x) {
+// fmt kGemmFp8b: (q, qs fp32 [M, k/128]); kGemmMxfp8A8: (q, qs uint8 [M, k/32])
+std::vector<torch::Tensor> act_quant(torch::Tensor x, int fmt) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2);
   x = x.contiguous();
   const int M = int(x.size(0)), k = int(x.size(1));
   auto q = torch::empty({M, k}, x.options().dtype(torch::kUInt8));
-  auto qs = torch::empty({M, k / 128}, x.options().dtype(torch::kFloat32));
-  gemm_act_quant(reinterpret_cast<const bf16*>(x.data_ptr()), k, M, k, q.data_ptr<uint8_t>(), k, qs.data_ptr<float>(),
+  auto qs = fmt == kGemmFp8b ? torch::empty({M, k / 128}, x.options().dtype(torch::kFloat32))
+                             : torch::empty({M, k / 32}, x.options().dtype(torch::kUInt8));
+  gemm_act_quant(fmt, reinterpret_cast<const bf16*>(x.data_ptr()), k, M, k, q.data_ptr<uint8_t>(), k, qs.data_ptr(),
                  cur());
   return {q, qs};
 }
@@ -69,8 +71,9 @@ Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, tor
     o.L = &L, o.epi = int(epis[i]);
     if (o.epi == kEpiGluQ) {
       auto tq = torch::empty({M, L.n / 2}, opt.dtype(torch::kUInt8));
-      auto ts = torch::empty({M, L.n / 256}, opt.dtype(torch::kFloat32));
-      o.q = tq.data_ptr<uint8_t>(), o.qs = ts.data_ptr<float>(), o.ldq = L.n / 2;
+      auto ts = L.fmt == kGemmFp8b ? torch::empty({M, L.n / 256}, opt.dtype(torch::kFloat32))
+                                   : torch::empty({M, L.n / 64}, opt.dtype(torch::kUInt8));
+      o.q = tq.data_ptr<uint8_t>(), o.qs = ts.data_ptr(), o.ldq = L.n / 2;
       c.keep.push_back(tq), c.keep.push_back(ts);
     } else {
       const int64_t w = o.epi == kEpiGlu ? L.n / 2 : L.n;
@@ -86,7 +89,7 @@ Call build(const std::vector<int64_t>& hs, const std::vector<int64_t>& epis, tor
   }
   c.a.x = reinterpret_cast<const bf16*>(x.data_ptr()), c.a.ldx = int(x.size(1));
   if (q.has_value()) {
-    c.a.q = q->data_ptr<uint8_t>(), c.a.qs = qs->data_ptr<float>(), c.a.ldq = int(q->size(1));
+    c.a.q = q->data_ptr<uint8_t>(), c.a.qs = qs->data_ptr(), c.a.ldq = int(q->size(1));
   }
   return c;
 }
@@ -114,7 +117,7 @@ double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch
       if (c > 0) {
         const GemmLin& o = g_lin.at(h);
         const size_t wb = size_t(o.npad / 16) * (o.k / 32) * 512;
-        const size_t sb = o.fmt == kGemmMxfp8 ? size_t(o.npad / 16) * (o.k / 32) * 16 : size_t(o.npad / 16) * (o.k / 128) * 4;
+        const size_t sb = o.fmt != kGemmFp8b ? size_t(o.npad / 16) * (o.k / 32) * 16 : size_t(o.npad / 16) * (o.k / 128) * 4;
         C10_CUDA_CHECK(cudaMalloc(&L.w, wb));
         C10_CUDA_CHECK(cudaMalloc(&L.s, sb));
         C10_CUDA_CHECK(cudaMemcpy(L.w, o.w, wb, cudaMemcpyDeviceToDevice));
