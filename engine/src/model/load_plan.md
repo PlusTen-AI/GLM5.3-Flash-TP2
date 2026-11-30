@@ -92,5 +92,5 @@ state of 16 slots 1.1 → **≈ 5.1 GiB** (ERNIE measured ~2.3 GiB at load with 
 - Position-split caches: **a 1M request fits** — 6.19 GiB of an ≈ 11.1 GiB pool, ≈ 1.88M tokens in the pool
   (one 1M request + ~0.8M), prefix checkpoints from what is left.
 - Replicated caches: 12.39 GiB > 11.1 — 1M does not fit at memory_free_gib 15 (fits at ≤ 13.7).
-- Node A is the hub (llama-swap and the router idle there): if its free memory before start is below B's, A decides;
-  each GiB less is ~170K tokens less.
+- The node with less free memory at start sizes the pool (both hold their halves of the same positions): each GiB less
+  there is ~320K tokens less at FP8 KV (3,366 B a token a node).
