@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.2 — 2026-12-01
+- server: `server.kv_pool_gib` caps the KV pool again (it went to the binding's unused third argument; the default 0, no cap, was unaffected)
+
 ## 0.1.1 — 2026-11-30
 - weights: `./start.sh download ablit` — Piecrust's abliterated FP4-Local (@5c15d09): the 2 edited files fetched, the 40 stock ones hardlinked after a sha256 check (variants may name their own repository)
 

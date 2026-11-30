@@ -218,8 +218,8 @@ from kvguard import KvGuard  # noqa: E402
 # P125: last thing before serving (after draft_init when the server drafts): both ranks run the serving paths once
 # (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
 # takes the room left (the same chunk count on both)
-if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, rank0_gib, max_gib); positional: the link forwards no keywords)
-    m.kv_pool_init(float(sv["memory_free_gib"]), 0.0, float(sv["kv_pool_gib"]))
+if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
+    m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), False)
 kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]))
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
