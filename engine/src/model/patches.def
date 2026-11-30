@@ -1,0 +1,45 @@
+// patches.def — numbered engine patches, one line each. The base implementation always stays; a patch adds a variant
+// (src/kernels/<family>/pNNN_<name>.cu(h) or a branch in the step assembly) that must pass the correctness gate
+// (lossless; a patch that changes arithmetic is bitwise the base). Default on/off here; at run time
+// G53_PATCHES="+name,-name" overrides (server: serve.toml [patches]). The patches below are the engine-generic ones and
+// keep their numbers in every engine; a model's own patches take new numbers (MODEL: add them after these, with the
+// measurement that justified the default in the description).
+//
+//        id  name        default  what it changes
+// ---- collectives (core/comm, kernels/comm) ------------------------------------------------------------------------
+G53_PATCH(1, rdma_ar,          true,  "every all-reduce (bf16 and fp32) over dual-rail RDMA WRITE with a CPU proxy instead of NCCL (no SMs) — the same sums")
+G53_PATCH(76, rdma_gather,     true,  "all-gathers (logits rows, row pieces, 8-byte rows up to 16 KiB) over P001's RDMA transport instead of NCCL — same bytes")
+G53_PATCH(77, ar_pdl,          true,  "decode-size all-reduces / all-gathers launched as programmatic dependents (griddepcontrol.wait first): resident when the previous kernel ends — same bits")
+G53_PATCH(79, ar_staging,      true,  "RDMA staging 32 MiB per call instead of 8: a prefill chunk's lane all-reduces in one call each, no pipeline drain every 8 MiB — same bits")
+G53_PATCH(118, ar_bf_post,     true,  "RDMA calls with a flag WRITE: the data WRITE and its flag WRITE posted as two single-WQE posts (BlueFlame) instead of one doorbell for the pair — same bytes")
+G53_PATCH(119, ar_host_seq,    true,  "RDMA small calls: the call's sequence number passed from the host (calls run on the GPU in issue order) instead of read from the device counter behind a block barrier, no grid count at the end — same doorbells, flags and bytes (the device count kept for the large path and captured streams)")
+G53_PATCH(120, ar_plan,        true,  "RDMA small-call plan: LL up to 8 KiB for all-reduces and all-gathers, 4 KiB of data per LL block, the fused all-reduce 8 KiB per block up to 64 KiB, 32-bit stream offsets — same bytes, same places")
+G53_PATCH(131, rdma_ce,        true,  "P001 large calls (> 1 MiB background, > 16 MiB otherwise): staging copies by the copy engines, each chunk's doorbell and the peer-flag wait by stream memory operations — no SM copy / wait kernels, 4 MiB chunks, 2 groups ahead — same bytes, same sums")
+G53_PATCH(132, rdma_numa,      false, "P001 staging region from cuMemCreate on the host NUMA node (GPU + CPU mapped at one address, NIC-registered) instead of cudaHostAlloc — after Pico (MIT) — same bytes; measured within noise: off")
+G53_PATCH(382, ar_graph_seq,   false, "the step graph's (P201) RDMA small calls after a part's first one: seq = gbase + the call's place in the graph instead of each call's device count (no grid count at their end) — same doorbells, flags, bytes; measured within noise: off")
+// ---- bf16 linear (kernels/linear) --------------------------------------------------------------------------------
+G53_PATCH(4, gemm_tune,        true,  "prefill: faster large-M MXFP8/bf16 GEMM tiles (same per-row arithmetic)")
+G53_PATCH(13, lin_pack12,      true,  "decode linear (M ≤ 64) reads a lossless 12-bit copy of bf16 weights (e.g. lm_head): 25% fewer bytes, same bits")
+G53_PATCH(61, lin_pdl,         true,  "decode linear (M ≤ 32) launched as a programmatic dependent: its first stages' weights requested under the previous kernel, the activation after griddepcontrol.wait, the next stages prefetched into L2 then — same bits")
+G53_PATCH(98, lin12_prefill,   true,  "prefill (M > 64) linears read P013's 12-bit copy (unpacked in registers to the same bf16 operands, the same chains and K-split sums), so such a Lin keeps only the 12-bit copy — same bits")
+G53_PATCH(114, lin_pair,       true,  "decode / verify (M ≤ 32): two column halves of one Lin (same K and split) as one launch (lin_forward_f32_pair) instead of two — same bits (needs the step assembly's call sites)")
+G53_PATCH(115, lin_small,      true,  "decode linear (M ≤ 32), grids of few 16-row tiles and ≤ 2 K splits: one-warp CTAs (4× the CTAs) with 7 stages in flight each, most requested before griddepcontrol.wait — same bits")
+G53_PATCH(165, lin_small2,     true,  "decode linear (M ≤ 32, P115's kernel): a grid whose one-warp CTAs would need a second wave but two-warp CTAs fit one runs as two-warp CTAs — same bits")
+// ---- sampling and speculative decoding (kernels/sample, server) ----------------------------------------------------
+G53_PATCH(16, block_verify,    true,  "spec_accept (T > 0, 1 ≤ k ≤ 15): block verification instead of token-by-token acceptance — same distribution")
+G53_PATCH(168, copy_draft,     true,  "copy drafts (server decode.copy, server/copy_draft.py): a round of one decoding request whose reply repeats text its history holds verifies the tokens that followed that text there (each row drawn as plain decoding draws it) — the tokens of plain decoding")
+G53_PATCH(230, verify_cost,    false, "server scheduler.VerifyCost: each round verifies, for all its sequences together, the drafts with the most expected emitted tokens per ms (acceptance estimates calibrated online; ms from decode.verify_ms / draft_ms) instead of all — a prefix of the drafts, standard verification: greedy tokens identical, sampled the same distribution")
+// ---- caches (core/kv_pool, server) ---------------------------------------------------------------------------------
+G53_PATCH(125, kv_pool,        true,  "the growing caches of all slots counted as one pool of 2 MiB chunks (pages taken as rows are written, given back at reset / shrink): requests admitted by the pool (server kvguard), KvFull before a step the pool cannot hold — the same bytes read, the same bits")
+G53_PATCH(146, prefix_ckpt,    true,  "prefix checkpoints (server, needs P125): a slot copies what its history holds beyond the positional rows (MODEL: e.g. window rings, tail state) at a prompt end / every server.checkpoint_every prefill tokens; a prompt that leaves the history part-way restores the longest one below the common prefix — the same bits as reading the whole prompt")
+// ---- execution frame (step graph, lanes, concurrent rows; core/step, core/lanes, core/spec) ------------------------
+G53_PATCH(75, ar_lanes,        true,  "prefill (M ≥ 1024): the chunk's attention in lanes, each lane's all-reduce on a highest-priority comm stream under the other lanes' compute; the FFN once per part, its all-reduce under the next work — same bits")
+G53_PATCH(201, step_graph,     true,  "decode / verify steps (M ≤ 64, no taps): the step's forward as one CUDA graph per shape, captured the second time a shape comes (least recently used out), the host inputs as one copy from pinned memory — the same kernels on the same operands, same bits")
+G53_PATCH(260, pf_lanes,       true,  "prefill (one sequence, M ≥ 1024, no taps): the chunk's rows in lanes (G53_PF_LANES), each lane a sub-step as a later prefill chunk sees it, every collective asynchronous on P075's comm stream under the other lanes' compute — same bits")
+G53_PATCH(261, pf_sp,          true,  "P260 lanes: the replicated per-row projections sequence-parallel — each rank runs them for its half of every lane's rows, the halves all-gathered in place (P076 rows) — the same kernels per row (batch-invariant): same bits")
+G53_PATCH(350, l2pf,           true,  "decode / verify (M ≤ 64): while the step waits on a collective, one block on a side stream prefetches the next weights into L2 in paced waves of 128 × 8 KiB bulk prefetches (after Pico / TensorFold; budgets G53_L2PF) — loads into L2 only, same bits")
+G53_PATCH(380, dec_pdl,        true,  "decode / verify (M ≤ 64): the step's plain-launched small kernels as programmatic dependents (p380_pdl.cuh: launch_dependents + griddepcontrol.wait at entry, then the base's code) — same bits")
+G53_PATCH(383, graph_split,    true,  "the P201 step graph captured in parts cut before layers G53_GRAPH_SPLIT, launched back to back: only the first part's upload is exposed, the later launches run on the host under the GPU's earlier parts; each part ends with its side streams joined — the same kernels in the same order, same bits")
+G53_PATCH(530, conc_rows,      true,  "decode / verify steps (a verify, or one row a sequence — never a prefill chunk) up to min(logit_rows, 128) rows instead of 64 take the decode path's scheduling (side streams, the P201 step graph, P350) — the same kernels on the same operands: same bits as eager")
+G53_PATCH(531, graph_cache,    true,  "P201 step graphs: 256 kept instead of 32 (least recently used out) — a verify step's shape varies per round: no recapture thrash — launches only, same bits")
+// ---- MODEL: the model's own patches (new numbers) ------------------------------------------------------------------
