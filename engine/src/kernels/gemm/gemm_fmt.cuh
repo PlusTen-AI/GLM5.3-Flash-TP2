@@ -2,6 +2,8 @@
 // only what depends on the weight format:
 //   · AF a_frag(uint4 word, uint32_t sc): the lane's 16-byte packed weight word of one k32 block (+ its mxfp8 scale
 //     bytes) → the MMA's A operand (mxfp8: exact bf16 dequant of two k16 steps; fp8b: the e4m3 bytes as they are);
+//   · wsc(a tile's staged scales, kb): the value a_frag takes as sc (mxfp8: its two rows' bytes; mxfp8_a8: its row's
+//     byte — kSGroup: those scales packed and staged by whole 128-k groups);
 //   · the staged activation tile (bytes an element XE, row bytes xrow(KS), 16-B chunk placement xchunk) and
 //     BF b_frag(stage, row, row bytes, kb, t, scales, kq): one n8 token tile's B operand of k32 block kb (kq: its
 //     index in the 128-k group; scales: the stage's 4 bytes a token — fp8b one fp32, mxfp8_a8 four ue8m0);
@@ -114,7 +116,13 @@ __device__ __forceinline__ uint32_t mx_scale(float amax) {
   const float sb = ceilf(log2f(__fmul_rn(fmaxf(amax, kMxTiny), kMxInv))) + 127.f;
   return (uint32_t)fminf(fmaxf(sb, 0.f), 254.f);
 }
-__device__ __forceinline__ uint32_t mx_q(float x, uint32_t sb) { return act_q(x, ue8m0f(sb)); }
+// q = e4m3(clamp(x / 2^(sb − 127))) as x · 2^(127 − sb): sb ∈ [0, 254], so the reciprocal 2^(127 − sb) is exact
+// (2^−127 … 2^127, ue8m0f(254 − sb)) and the product is one correct rounding of the same real as the IEEE division —
+// the same bits as act_q(x, ue8m0f(sb)) for every x (±0, subnormals, ±inf, NaN → the clamp), without the division
+__device__ __forceinline__ uint32_t mx_q(float x, uint32_t sb) {
+  const float q = fminf(fmaxf(__fmul_rn(x, ue8m0f(254u - sb)), -kQMax), kQMax);
+  return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
+}
 
 // SiluAndMulWithClamp (vLLM activation_kernels.cu packed path, alpha 1, beta 0) on the bf16 GEMM outputs hg, hu
 __device__ __forceinline__ float swiglu(float hg, float hu, float lim) {
@@ -137,6 +145,12 @@ struct fmt_mxfp8 {
     uint4 v;
   };
   static constexpr bool kActMx = false;
+  static constexpr bool kSGroup = false;  // weight scales [tile][kb][16 B]
+  // the lane's weight-scale word of k32 block kb from a tile's staged scales (wsc: the tile's first staged block):
+  // byte 0 = row g's ue8m0, byte 1 = row g+8's
+  __device__ static uint32_t wsc(const uint8_t* s, int kb) {
+    return *reinterpret_cast<const uint16_t*>(s + kb * 16 + 2 * ((threadIdx.x & 31) >> 2));
+  }
   // staged rows of KS bf16 (rb = 2·KS bytes): a quarter-warp's 16-B reads hit rows 2p, 2p+1; rows of ≥ 128 B XOR
   // their 16-B chunks by row parity (conflict-free), 64-B rows need nothing (the two rows fill the 32 banks)
   __host__ __device__ static constexpr int xrow(int KS) { return KS * 2; }
@@ -171,6 +185,7 @@ struct fmt_fp8b {
   static constexpr bool kActQ = true;
   static constexpr bool kStage = true;  // a group's chain from 0, then acc = fma(stage, sw · sa, acc)
   static constexpr int WSB = 0;  // weight scales: fp32 a (tile, 128-k group)
+  static constexpr bool kSGroup = false;
   struct AF {
     uint32_t a[4];
   };
@@ -210,32 +225,40 @@ struct fmt_fp8b_sw : fmt_fp8b {
   }
 };
 
-// MXFP8 W8A8 (the checkpoint's MXFP8 as labelled): weights packed as fmt_mxfp8 (lane word: row g k 8t … 8t+7 ‖ row
-// g+8), the activation MXFP8 (mx_scale / mx_q), m16n8k32 with both ue8m0 scales in hardware, chained straight into
-// acc. Slot permutation of a k32 block on both operands: slots 4t … 4t+3 ↔ k 8t … 8t+3, slots 16+4t … ↔ k 8t+4 … 8t+7
-// (one scale a 32-k block: the products and their scales are the block's whatever the slot), so a lane's B operand is
-// 8 contiguous bytes of its token row.
+// MXFP8 W8A8 (the checkpoint's MXFP8 as labelled): the activation MXFP8 (mx_scale / mx_q), m16n8k32 with both ue8m0
+// scales in hardware, chained straight into acc. Slot permutation of a k32 block on both operands: slots 4t … 4t+3 ↔
+// k 8t … 8t+3, slots 16+4t … ↔ k 8t+4 … 8t+7 (one scale a 32-k block: the products and their scales are the block's
+// whatever the slot), so a lane's B operand is 8 contiguous bytes of its token row. Packed at upload (gemm_make) in
+// the MMA's own order — lane word = a0 a1 a2 a3 = row g k 8t … 8t+3 | row g+8 k 8t … | row g k 8t+4 … | row g+8 k
+// 8t+4 … (one 16-B load is the A operand, no register shuffles) — and the weight scales per (16-row tile, 128-k group)
+// as 64 B [16 rows][4 k32 blocks] (a lane's 4 blocks of its row in one 32-bit word; the same 16 B a tile a k32 block,
+// so a tile's scales stay nkb · 16 contiguous bytes from any group boundary).
 struct fmt_mxfp8_a8 {
   static constexpr int kId = 3;  // kGemmMxfp8A8
   static constexpr int XE = 1;
   static constexpr bool kActQ = true;
   static constexpr bool kActMx = true;
   static constexpr bool kStage = false;
-  static constexpr int WSB = 16;  // weight scales as fmt_mxfp8
+  static constexpr int WSB = 16;  // weight-scale bytes a (16-row tile, k32 block)
+  static constexpr bool kSGroup = true;  // … staged by whole 128-k groups ([tile][group][16 rows][4 blocks])
   struct AF {
     uint32_t a[4], sf;
   };
   struct BF {
     uint32_t b0, b1, sf;
   };
+  // the lane's MMA scale byte (row g + 8·(lane & 1): the scale_vec::1X A layout, mma_mx) of k32 block kb, from a
+  // tile's staged scales starting at a group boundary
+  __device__ static int srow() { return ((threadIdx.x & 31) >> 2) + 8 * (threadIdx.x & 1); }
+  __device__ static uint32_t wsc(const uint8_t* s, int kb) { return s[(kb >> 2) * 64 + srow() * 4 + (kb & 3)]; }
   // staged rows of KS e4m3 (rb = KS): a half-warp's 8-B reads hit rows 4p … 4p+3, 32 B each; 128-B rows XOR their
   // 16-B chunks by 2·(r & 3), 64-B rows by 2·((r >> 1) & 1), 32-B rows need nothing — conflict-free
   __host__ __device__ static constexpr int xrow(int KS) { return KS; }
   __device__ static int xchunk(int r, int c, int rb) {
     return rb >= 128 ? c ^ ((r & 3) << 1) : rb == 64 ? c ^ (((r >> 1) & 1) << 1) : c;
   }
-  __device__ static AF a_frag(uint4 w, uint32_t sc) {  // sc: byte 0 = row g's ue8m0, byte 1 = row g+8's
-    return AF{{w.x, w.z, w.y, w.w}, (sc >> (8 * (threadIdx.x & 1))) & 0xff};
+  __device__ static AF a_frag(uint4 w, uint32_t sc) {  // sc: wsc()
+    return AF{{w.x, w.y, w.z, w.w}, sc};
   }
   __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t, const uint8_t* xs, int kq) {
     const uint2 v = *reinterpret_cast<const uint2*>(st + r * rb + xchunk(r, kb * 2 + (t >> 1), rb) * 16 + (t & 1) * 8);

@@ -72,10 +72,12 @@
 //            L2 (ticket), 4 rows a collapse pass (P072, P106). pre / layer-0 pre: k_chunk over blocks of 16 rows
 //            + k_rows (P051; once a forward).
 // head       one CTA a row (once a forward).
-// patches (patches.def 651–652; each bitwise the base above):
+// patches (patches.def 651–652, 675; each bitwise the base above):
 // P651       prefill post + pre and layer-0 pre: k_pf2 — k_pf's work with a 9th warp taking the tickets (named
 //            barriers; the block loop never waits on the fence / atomic) and 4 blocks a CTA (G53_MHC_PF_NB 2 / 4)
 // P652       with P651: a finished full aligned block's partial lines discarded from L2 once read (no write-back)
+// P675       dec kind: k_chunk lets k_rows launch right after its griddepcontrol.wait (k_rows resident, its norm weights
+//            loaded, waiting for the chunks) instead of at its end
 //
 // ---- day-1 checklist (docs/ladder.md) ------------------------------------------------------------------------------------
 // Family: mHC (norm + hyper-connection mixer)  Format: fn bf16 (layer 0 broadcast fp32), R / out / inp bf16, fp32 math

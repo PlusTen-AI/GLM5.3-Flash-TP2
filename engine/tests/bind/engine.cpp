@@ -36,7 +36,7 @@ int g_dcap = 0;  // tests (drafter_use): the MTP's drafts kept a round below its
 void dcap(const std::vector<SpecSeq*>& q) {
   if (g_dcap > 0)
     for (SpecSeq* x : q)
-      if (int(x->drafts.size()) > g_dcap) x->drafts.resize(g_dcap);
+      if (int(x->drafts.size()) > g_dcap) x->drafts.resize(g_dcap), x->qp.resize(std::min<size_t>(x->qp.size(), g_dcap));
 }
 int g_last_verify_rows = 0;
 
@@ -430,9 +430,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
   m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // (the MTP has no confidence head: empty)
+  // tests (test_dflash.py's P684 checks): P684 spec_adapt's rule (core/spec.h SpecRule; both ranks): th = [t2, t3, …]
+  // (empty: keep), fixed drafts and solo sequences (≤ 0: keep) → the rule now as [fixed, solo, t2, t3, …]
+  m.def("spec_rule", [](const std::vector<double>& th, int fixed, int solo) {
+    if (!g_spec) draft_init();
+    SpecRule& r = g_spec->rule;
+    for (size_t i = 0; i < th.size() && i + 2 <= size_t(kSpecRuleMax); i++) r.th[i + 2] = float(th[i]);
+    if (fixed > 0) r.fixed = fixed;
+    if (solo > 0) r.solo = solo;
+    std::vector<double> out{double(r.fixed), double(r.solo)};
+    for (int i = 2; i <= kSpecRuleMax; i++) out.push_back(r.th[i]);
+    return out;
+  }, py::arg("th") = std::vector<double>{}, py::arg("fixed") = 0, py::arg("solo") = 0);
   m.def("spec_last", [](int s, int tok) {
     auto& q = g_sq.at(s);
-    q.last = tok, q.drafts.clear(), q.conf.clear(), q.src_ok = false;
+    q.last = tok, q.drafts.clear(), q.conf.clear(), q.qp.clear(), q.src_ok = false;
   }, py::arg("slot"), py::arg("token"));
   m.def("spec_draft", [](const std::vector<int>& slots) {
     if (!g_spec) draft_init();

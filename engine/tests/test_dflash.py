@@ -7,10 +7,15 @@
          layers, qwen3_dflash2.py convs + selector, dflash/speculator.py fill-in layout; o / down as TP2 partials):
          final hidden rows, top-16 candidates and logits, selector scores, greedy walk; then greedy rounds with DFlash2
          drafting == plain decoding of the same prompt (48 tokens)
-  speed  one engine with both drafters (G53_PATCHES=+dflash_w4 adds the NVFP4 variant): per variant and c = 1 / 4 the
-         same prompt, serving sampling (generation_config: T 1.0, top_p 0.95), rounds until ~3K tokens: round wall ms,
-         tokens a round a sequence, tok/s, acceptance a_i = P(≥ i drafts accepted) and accepted drafts a round, verify /
-         draft ms (core/spec events)
+  speed  one engine with the drafters the variants name (G53_PATCHES=+dflash_w4 adds the NVFP4 variant): per variant
+         and c = 1 / 4 the same prompt, serving sampling (generation_config: T 1.0, top_p 0.95), rounds until ~3K
+         tokens: round wall ms, tokens a round a sequence, tok/s, acceptance a_i = P(≥ i drafts accepted) and accepted
+         drafts a round, verify / draft ms (core/spec events), drafts verified a round. Variants name=kind:N[:w4][:a]
+         (a: P684 spec_adapt — the MTP's drafts a round by its stopping rule, at most N, in single-sequence rounds;
+         2 a sequence at c 4). With an :a variant, first P684's exactness: greedy rounds with the rule's pieces ==
+         plain decoding; T 1.0 with every threshold 0 (the base's lengths through P684's pieces, c 4 too) == the base
+         bitwise (c 1 and c 4); T 1.0 with the rule: the tokens == the base's (2 drafts) through every round before
+         the first round of another length
 Rank 0 prints."""
 import argparse
 import json
@@ -35,7 +40,7 @@ ap.add_argument("--port", type=int, default=29611)
 ap.add_argument("--tokens", type=int, default=3072, help="speed: tokens a case (c = 4: a quarter a stream)")
 ap.add_argument("--variants", default="mtp2=mtp:2;dfl7=dflash:7;dfl3=dflash:3;dfl7w4=dflash:7:w4")
 ap.add_argument("--temp", type=float, default=-1.0, help="speed: temperature (default: generation_config's)")
-ap.add_argument("--mtp-nd", type=int, default=2, help="speed: the MTP's drafts at init (variants may run fewer)")
+ap.add_argument("--mtp-nd", type=int, default=0, help="speed: the MTP's drafts at init (0: the variants' most)")
 a = ap.parse_args()
 R0 = a.rank == 0
 EOS = (154820, 154827, 154829)
@@ -292,41 +297,116 @@ def check():
     E.close()
 
 
+def gen(E, ids, c, T, tp, per, seed0):
+    """c streams from the prompt, all of them every round until one reaches per tokens (or an end token): per stream
+    its rounds' tokens and drafts verified"""
+    live, toks, rnds = list(range(c)), {}, {b: [] for b in range(c)}
+    for b in live:
+        prefill(E, b, ids)
+        toks[b] = [E.spec_begin(b, T, seed0 + b, 0, 0, tp, 0.0)]
+    done = False
+    while not done:
+        ks = {b: len(E.spec_drafts(b)) for b in live}
+        out = E.spec_round(live, True)
+        for b, t in zip(live, out):
+            rnds[b].append((list(t), ks[b]))
+            cut = next((i + 1 for i, x in enumerate(t) if x in EOS), len(t))
+            toks[b] += t[:cut]
+            done |= cut < len(t) or len(toks[b]) >= per
+    return toks, rnds
+
+
+def set_variant(E, kind, nd, ad, w4=None):
+    if w4 is not None:
+        E.dfl_w4(w4)
+    E.patch("spec_adapt", bool(ad))
+    E.drafter_use(kind, nd)
+    return E.spec_rule() if ad else None
+
+
+def checks(E, ids, T, tp, nd):
+    """P684 exactness (module docstring)"""
+    N = 64  # greedy: the rule's pieces (greedy drafts = nd) == plain decoding
+    set_variant(E, "mtp", nd, True)
+    E.spec_rule([], nd)
+    g, _ = gen(E, ids, 1, 0.0, tp, N, 201)
+    lg = prefill(E, 1, ids)
+    plain, p = [int(torch.argmax(lg[0]))], len(ids)
+    while len(plain) < N:
+        plain.append(E.run([plain[-1]], [p], [1], [0, 1], [0.0], [0], [1.0], [0.0], [0], [p], [1.0], [0.0], [0.0],
+                           False)[0])
+        p += 1
+    same = g[0][:N] == plain[:N]
+    say(f"[check] greedy {N} tokens, P684 pieces ({nd} drafts a round) == plain decoding: {same}")
+    for c, per in ((1, 96), (4, 48)):  # T: every threshold 0 (the base's lengths, P684's pieces) == the base
+        set_variant(E, "mtp", nd, False)
+        tb, rb = gen(E, ids, c, T, tp, per, 301)
+        set_variant(E, "mtp", nd, True)
+        E.spec_rule([0.0] * 15, nd, 4)
+        ta, ra = gen(E, ids, c, T, tp, per, 301)
+        ok = all(tb[b] == ta[b] for b in range(c)) and all([x[1] for x in rb[b]] == [x[1] for x in ra[b]]
+                                                           for b in range(c))
+        say(f"[check] T {T} c {c}: P684 with every threshold 0 ({nd} drafts, pieces) == the base (one graph): "
+            f"{'IDENTICAL' if ok else 'DIFFERENT'} ({sum(len(x) for x in tb.values())} tokens)")
+    for c, per in ((1, 160),):  # T: the rule (2 drafts at most) vs the base's 2: equal until a length differs
+        set_variant(E, "mtp", 2, False)
+        tb, rb = gen(E, ids, c, T, tp, per, 401)
+        set_variant(E, "mtp", 2, True)
+        ta, ra = gen(E, ids, c, T, tp, per, 401)
+        msg = []
+        for b in range(c):
+            n = min(len(rb[b]), len(ra[b]))
+            f = next((i for i in range(n) if ra[b][i][1] != rb[b][i][1]), n)
+            eq = all(ra[b][i][0] == rb[b][i][0] for i in range(f))
+            after = next((i for i in range(f, n) if ra[b][i][0] != rb[b][i][0]), n)
+            msg.append(f"stream {b}: first other length at round {f} of {n} ({sum(len(x[0]) for x in rb[b]) / n:.2f} "
+                       f"tokens a round) · rounds before it {'identical' if eq else 'DIFFERENT'} (tokens first differ "
+                       f"at round {after})")
+        say(f"[check] T {T} c {c} rule vs base (2 drafts): " + " | ".join(msg))
+
+
 def speed():
     vs = []
     for v in a.variants.split(";"):
         name, _, spec = v.partition("=")
         f = spec.split(":")
-        vs.append((name, f[0], int(f[1]), len(f) > 2 and f[2] == "w4"))
+        vs.append((name, f[0], int(f[1]), "w4" in f[2:], "a" in f[2:]))
     S, ctx = 4, 8192
-    E = engine(S, ctx, a.mtp_nd, "both")  # MTP with --mtp-nd drafts (variants: its first n), DFlash2 at each count
-    w4 = E.patch_on("dflash_w4")
+    dfl = any(v[1] == "dflash" for v in vs)
+    mnd = a.mtp_nd or max([v[2] for v in vs if v[1] == "mtp"] + [2])
+    E = engine(S, ctx, mnd, "both" if dfl else "mtp")  # MTP with mnd drafts (variants: its first n)
+    w4 = dfl and E.patch_on("dflash_w4")
     vs = [v for v in vs if not v[3] or w4]
     mem = E.mem_free()
-    dm, mm = E.dfl_mem(), E.mtp_mem()
+    mm = E.mtp_mem()
+    dm = E.dfl_mem() if dfl else [0.0, 0.0]
     say(f"[mem] MemAvailable rank0/rank1 {mem[0]:.1f}/{mem[1]:.1f} GiB · drafter weights a rank: DFlash2 "
         f"{dm[0] / 2**30:.2f} GiB (+ work {dm[1] / 2**30:.2f}), MTP {mm[0] / 2**30:.2f} GiB (+ work {mm[1] / 2**30:.2f})")
-    gen = json.load(open(os.path.join(a.model, "generation_config.json")))
-    T, tp = float(gen.get("temperature", 1.0)), float(gen.get("top_p", 1.0))
+    gen_cfg = json.load(open(os.path.join(a.model, "generation_config.json")))
+    T, tp = float(gen_cfg.get("temperature", 1.0)), float(gen_cfg.get("top_p", 1.0))
     T = a.temp if a.temp >= 0 else T
     ids = prompt_ids()
-    say(f"[speed] prompt {len(ids)} tokens · T {T} top_p {tp} · variants {[v[0] for v in vs]}")
-    # the aux rows of a prompt chunk in prefill lanes + SP (P260 / P261: each rank its half, gathered at the step end)
-    # == the eager step's (taps force eager)
-    lng = prompt_ids(6)
-    E.set_taps(True)
-    prefill(E, 0, lng)
-    ae = E.dfl_t("aux", rows=len(lng))
-    E.set_taps(False)
-    prefill(E, 0, lng)
-    al = E.dfl_t("aux", rows=len(lng))
-    say(f"[speed] aux rows of a {len(lng)}-row prompt chunk, lanes + SP vs eager: {E.info()} · "
-        f"{'bitwise' if torch.equal(ae, al) else 'DIFFERENT'}")
+    say(f"[speed] prompt {len(ids)} tokens · T {T} top_p {tp} · MTP init {mnd} drafts · variants {[v[0] for v in vs]}")
+    if any(v[4] for v in vs):
+        checks(E, ids, T, tp, mnd)
+    if dfl:
+        # the aux rows of a prompt chunk in prefill lanes + SP (P260 / P261: each rank its half, gathered at the step
+        # end) == the eager step's (taps force eager)
+        lng = prompt_ids(6)
+        E.set_taps(True)
+        prefill(E, 0, lng)
+        ae = E.dfl_t("aux", rows=len(lng))
+        E.set_taps(False)
+        prefill(E, 0, lng)
+        al = E.dfl_t("aux", rows=len(lng))
+        say(f"[speed] aux rows of a {len(lng)}-row prompt chunk, lanes + SP vs eager: {E.info()} · "
+            f"{'bitwise' if torch.equal(ae, al) else 'DIFFERENT'}")
     table = []
-    for name, kind, nd, q4 in vs:
-        if kind == "dflash" and w4:
-            E.dfl_w4(q4)
-        E.drafter_use(kind, nd)
+    for name, kind, nd, q4, ad in vs:
+        rule = set_variant(E, kind, nd, ad, q4 if kind == "dflash" and w4 else None)
+        if rule:
+            say(f"[speed] {name}: P684 rule in rounds of ≤ {int(rule[1])} sequences, else (and greedy) {int(rule[0])} "
+                f"drafts · thresholds t2… {' '.join(f'{x:.3f}' for x in rule[2:nd + 1])}")
         for c in (1, 4):
             per = a.tokens // c
             toks, live = {}, list(range(c))
@@ -336,20 +416,22 @@ def speed():
             E.spec_stats(True)
             hist = [0] * (nd + 1)
             walls, emit, warm = [], 0, 8  # (the first rounds capture the verify / draft shapes: not timed)
-            r, t_all, done = 0, 0.0, False
+            r, t_all, done, kver = 0, 0.0, False, [0] * (nd + 1)
             while not done:  # all c streams every round, until one reaches its budget (or an end token)
+                ks = [len(E.spec_drafts(b)) for b in live]
                 t0 = time.perf_counter()
                 out = E.spec_round(live, True)
                 w = (time.perf_counter() - t0) * 1e3
                 r += 1
                 if r == warm:
                     E.spec_stats(True)
-                for b, t in zip(live, out):
+                for i, (b, t) in enumerate(zip(live, out)):
                     hist[min(len(t) - 1, nd)] += 1
-                    cut = next((i + 1 for i, x in enumerate(t) if x in EOS), len(t))
+                    cut = next((j + 1 for j, x in enumerate(t) if x in EOS), len(t))
                     toks[b] += t[:cut]
                     if r > warm:
                         emit += len(t)
+                        kver[min(ks[i], nd)] += 1
                     done |= cut < len(t) or len(toks[b]) >= per or t[cut - 1] in EOS
                 if r > warm:
                     walls.append(w)
@@ -362,7 +444,8 @@ def speed():
             row = dict(var=name, c=c, rounds=r, wall=statistics.mean(walls) if walls else 0.0,
                        med=statistics.median(walls) if walls else 0.0, tps=emit / t_all * 1e3 if t_all else 0.0,
                        tok=1 + mean_acc, acc=acc, verify=st["ms_verify"] / R, draft=st["ms_draft"] / R,
-                       rows=st["rows"] / R, total=sum(len(x) for x in toks.values()))
+                       rows=st["rows"] / R, total=sum(len(x) for x in toks.values()),
+                       kv=sum(i * x for i, x in enumerate(kver)) / max(1, sum(kver)))
             table.append(row)
             if kind == "dflash" and c == 1:  # where the drafting goes (synchronized stages, 3 rounds)
                 E.sync_mode(2)
@@ -380,12 +463,14 @@ def speed():
                     " · ".join(f"{k} {v:.3f}" for k, v in dr.items()))
             say(f"[round] {name} c {c}: {r} rounds ({row['total']} tokens) · round wall mean {row['wall']:.2f} median "
                 f"{row['med']:.2f} ms (verify {row['verify']:.2f} · draft {row['draft']:.2f}, {row['rows']:.1f} rows) · "
-                f"tokens/round/seq {row['tok']:.2f} · {row['tps']:.1f} tok/s (all {c}) · a_i "
+                f"tokens/round/seq {row['tok']:.2f} · {row['tps']:.1f} tok/s (all {c}) · drafts verified a round a "
+                f"sequence {row['kv']:.2f} ({' / '.join(str(x) for x in kver)}) · a_i "
                 f"{' '.join(f'{x:.3f}' for x in acc)}")
-    say("[table] variant · c · round ms (mean) · verify · draft · rows · tok/round/seq · tok/s · a_1 … a_k")
+    say("[table] variant · c · round ms (mean) · verify · draft · rows · drafts verified · tok/round/seq · tok/s · "
+        "a_1 … a_k")
     for x in table:
         say(f"[table] {x['var']} · {x['c']} · {x['wall']:.2f} · {x['verify']:.2f} · {x['draft']:.2f} · {x['rows']:.1f} · "
-            f"{x['tok']:.2f} · {x['tps']:.1f} · {' '.join(f'{v:.3f}' for v in x['acc'])}")
+            f"{x['kv']:.2f} · {x['tok']:.2f} · {x['tps']:.1f} · {' '.join(f'{v:.3f}' for v in x['acc'])}")
     E.close()
 
 

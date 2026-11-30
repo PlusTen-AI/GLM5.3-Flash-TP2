@@ -28,7 +28,8 @@
 // Patches (patches.def, all bitwise the base): P610 moe_pf_t128 prefill tiles of 128 rows · P611 moe_scale4 the W4A4
 // experts' scales compressed (fmt_nvfp4_a4.cuh cs, load-time layout, read by every kernel) · P612 moe_dec_route kDec
 // routing tail a row an item, no pair → slot pass in the plan, y by (row, combine slot) · P613 moe_pf_router2 prefill
-// router 64-row CTAs + the x quantization fused.
+// router 64-row CTAs + the x quantization fused · P614 moe_pf_hg (with P610) h rows in 128-pair groups by k step (the
+// down tile's 4-KB / 512-B stage loads contiguous).
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -1498,7 +1499,17 @@ struct PfA4Args {
   const bf16* shared;
   int ldo, bpp;            // DOWN: 256-column blocks a pass
   const uint8_t* pool;     // P611: the escape pool (expert blocks in the cs layout)
+  int hg = 0;              // P614: h (hq / hs) in 128-pair groups by k step: codes [p / 128][16][128][32 B], scales
+                           // [p / 128][16][128][4 B] (the same bytes as rows of 512 + 64 B)
 };
+
+// P614 h layout: codes byte b (of 512) / scale block k (of 64) of pair p
+__device__ __forceinline__ size_t hg_code(size_t p, int b) {
+  return (p >> 7) * 65536 + size_t(b >> 5) * 4096 + (p & 127) * 32 + (b & 31);
+}
+__device__ __forceinline__ size_t hg_scale(size_t p, int k) {
+  return (p >> 7) * 8192 + size_t(k >> 2) * 512 + (p & 127) * 4 + (k & 3);
+}
 
 template <bool UP, int NP, int TP, int NT, int ST, int MINB, bool CS>
 __global__ void __launch_bounds__(NT, MINB) k_pf_a4(PfA4Args a) {
@@ -1535,12 +1546,15 @@ __global__ void __launch_bounds__(NT, MINB) k_pf_a4(PfA4Args a) {
   const int jt = tid >> 1, bh = tid & 1;
   const bool jok = tid < 2 * TP && jt < n;
   const size_t jrow = UP ? size_t(jok ? __ldg(a.prow + p0 + jt) : 0) : size_t(p0 + (jok ? jt : 0));
-  const uint8_t* bsrc = a.bq + jrow * RB + 16 * bh;
+  const bool hg = !UP && a.hg;  // P614: the down's h rows by k step (contiguous stage loads)
+  const uint8_t* bsrc = hg ? a.bq + hg_code(jrow, 16 * bh) : a.bq + jrow * RB + 16 * bh;
+  const int bstp = hg ? 4096 : 32;
   constexpr bool kSWrap = 2 * TP + TP > NT;  // scale jobs on threads 0 … TP − 1
   const int st_ = kSWrap ? tid : tid - 2 * TP;
   const bool sok = st_ >= 0 && st_ < TP && st_ < n;
   const size_t srow = UP ? size_t(sok ? __ldg(a.prow + p0 + st_) : 0) : size_t(p0 + (sok ? st_ : 0));
-  const uint8_t* ssrc = a.bs + srow * RS;
+  const uint8_t* ssrc = hg ? a.bs + hg_scale(srow, 0) : a.bs + srow * RS;
+  const int sstp = hg ? 512 : 4;
   const bool sjob = st_ >= 0 && st_ < TP;
   auto load = [&](int c) {
     uint8_t* st = sm + (c % ST) * C::kStage;
@@ -1565,8 +1579,8 @@ __global__ void __launch_bounds__(NT, MINB) k_pf_a4(PfA4Args a) {
       const int pp = tid >> 3, gg = tid & 7;
       cp16(st + C::kOSA + pp * 128 + gg * 16, W + size_t(pp) * PB + size_t(sc) * F::kSuperB + 2048 + 32 * gg + 16 * kk);
     }
-    if (tid < 2 * TP) cp16(st + C::kOXB + jt * kA4XS + 16 * bh, bsrc + 32 * c, jok);
-    if (sjob) cp4p(st + C::kOSB + st_ * 4, ssrc + 4 * c, sok);
+    if (tid < 2 * TP) cp16(st + C::kOXB + jt * kA4XS + 16 * bh, bsrc + bstp * c, jok);
+    if (sjob) cp4p(st + C::kOSB + st_ * 4, ssrc + sstp * c, sok);
   };
   constexpr int NRG = TP / 32;
   const int pr = warp / NRG, th = warp % NRG;
@@ -1694,12 +1708,20 @@ __global__ void __launch_bounds__(NT, MINB) k_pf_a4(PfA4Args a) {
     __syncthreads();
     for (int i = tid; i < TP * (NP / 2); i += NT) {
       const int tok = i / (NP / 2), pc = i % (NP / 2);
-      if (tok < n)
-        *reinterpret_cast<uint4*>(a.hq + size_t(p0 + tok) * (kI / 2) + NP * 8 * bx + 16 * pc) =
+      if (tok < n) {
+        const size_t p = size_t(p0 + tok);
+        const int b = NP * 8 * bx + 16 * pc;
+        *reinterpret_cast<uint4*>(a.hq + (a.hg ? hg_code(p, b) : p * (kI / 2) + b)) =
             *reinterpret_cast<const uint4*>(hq_t + tok * (NP * 8) + 16 * pc);
+      }
     }
     for (int tok = tid; tok < n; tok += NT) {
-      if constexpr (NP == 8)
+      if (a.hg) {  // P614: NP / 4 words of 4 scales, one a k step
+#pragma unroll
+        for (int w4 = 0; w4 < NP / 4; w4++)
+          *reinterpret_cast<uint32_t*>(a.hs + hg_scale(size_t(p0 + tok), NP * bx + 4 * w4)) =
+              *reinterpret_cast<const uint32_t*>(hs_t + tok * NP + 4 * w4);
+      } else if constexpr (NP == 8)
         *reinterpret_cast<uint2*>(a.hs + size_t(p0 + tok) * (kI / 16) + 8 * bx) = *reinterpret_cast<const uint2*>(hs_t + tok * 8);
       else
         *reinterpret_cast<uint32_t*>(a.hs + size_t(p0 + tok) * (kI / 16) + 4 * bx) = *reinterpret_cast<const uint32_t*>(hs_t + tok * 4);
@@ -2129,6 +2151,7 @@ void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ld
       PfA4Args b{w->ex, w->ga4, sc->pxq, sc->pxs, sc->tiles, sc->meta, sc->prow, sc->rpair, sc->pslot, sc->pcw,
                  sc->phq, sc->phs, sc->run, sc->py, sc->cst, out + size_t(r0) * ldo,
                  shared ? shared + size_t(r0) * ldo : nullptr, ldo, bpp, w->pool};
+      b.hg = t128 && patch::on(patch::moe_pf_hg) ? 1 : 0;  // P614 (gate/up writes, down reads: one layout a call)
       if (g_prof) CUDA_CHECK(cudaEventRecord(g_prof[1], s));
       if (w->cs) pf_up<true>(t128, tb, b, s);
       else pf_up<false>(t128, tb, b, s);

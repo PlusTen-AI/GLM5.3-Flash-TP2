@@ -231,6 +231,7 @@ struct Args {
   unsigned* cnt;     // k_pf tickets (at the absolute row of a block's first row)
   int M;
   int wr0;           // the absolute row of the call's row 0 (workspace rows, tickets); the pointers above are at it
+  int early = 0;     // P675 (k_chunk): its dependent launched right after griddepcontrol.wait instead of at its end
 };
 
 // ---- the unit: row m, dims h0 … h0 + 7 of a chunk → v (x_q for q = 4(h0 + k) + j at v[4k + j]; MODE 2: v[k] = e) ------
@@ -455,6 +456,7 @@ __global__ void __launch_bounds__(kNT, 2) k_chunk(Args a, int rb) {
     }
   }
   griddep_wait();  // R, out, post, comb come from the previous kernels
+  if (a.early) griddep_launch();  // P675: k_rows resident (its prologue done) while the chunks run
   const int hl = (tid & 7) * 8, h0 = c * kCh + hl;
   for (int p0 = 0; p0 < MB; p0 += kPass) {
     const int mp = min(kPass, MB - p0);
@@ -468,7 +470,7 @@ __global__ void __launch_bounds__(kNT, 2) k_chunk(Args a, int rb) {
     if (p0 == 0) mbar_wait(&bar, 0);
     chains<MODE, R>(W, xs, a, c, b0 + p0, mp);
   }
-  griddep_launch();  // k_rows (its prologue: the norm weights) under the chains' tail
+  if (!a.early) griddep_launch();  // k_rows (its prologue: the norm weights) under the chains' tail
 }
 
 // ---- the row finish (k_rows): one CTA a row, programmatic dependent of k_chunk ----------------------------------------
@@ -1018,7 +1020,9 @@ void run(const MhcW& m, const bf16* in, bf16* R, int r0, int M, float* post, flo
   if constexpr (MODE == 3) {
     launch_pdl(k_pf<3>, dim3(kChunks, (M + kPfRB * kPfNB - 1) / (kPfRB * kPfNB)), kPfNT, 0, s, a);
   } else {
-    chunk_rows<MODE>(a, k == Kind::prefill ? kPfRB : kDecRB, s);
+    Args b = a;
+    b.early = k == Kind::dec && patch::on(patch::mhc_dec_early);  // P675
+    chunk_rows<MODE>(b, k == Kind::prefill ? kPfRB : kDecRB, s);
   }
 }
 

@@ -2,6 +2,7 @@
 #include "kernels/glue/glue.h"
 
 #include "core/log.h"
+#include "kernels/misc/p380_pdl.cuh"  // p380::enter / launch (P676)
 
 namespace glm53f {
 namespace {
@@ -40,9 +41,11 @@ __device__ __forceinline__ void rms_warp(const bf16* x, int n, const bf16* w, bf
   }
 }
 
+template <bool PDL>
 __global__ void __launch_bounds__(64) k_rms_pair(const bf16* __restrict__ x, long ldx, int na, const bf16* __restrict__ wa,
                                                  bf16* __restrict__ ya, long lda, int nb, const bf16* __restrict__ wb,
                                                  bf16* __restrict__ yb, long ldb, float eps) {
+  if constexpr (PDL) p380::enter();  // (P676)
   const int m = blockIdx.x, part = threadIdx.x >> 5;
   if (part == 0) rms_warp(x + size_t(m) * ldx, na, wa, ya + size_t(m) * lda, eps);
   else if (nb) rms_warp(x + size_t(m) * ldx + na, nb, wb, yb + size_t(m) * ldb, eps);
@@ -60,11 +63,12 @@ __global__ void __launch_bounds__(256) k_embed(const bf16* __restrict__ table, i
 }  // namespace
 
 void rms_pair(const bf16* x, long ldx, int M, int na, const bf16* wa, bf16* ya, long lda, int nb, const bf16* wb,
-              bf16* yb, long ldb, float eps, cudaStream_t s) {
+              bf16* yb, long ldb, float eps, cudaStream_t s, bool pdl) {
   if (M <= 0) return;
   if (na % 256 || nb % 256 || ldx % 8 || lda % 8 || (nb && ldb % 8))
     qlog::fail("glue", "rms_pair: widths %d / %d, strides %ld / %ld / %ld", na, nb, ldx, lda, ldb);
-  k_rms_pair<<<M, 64, 0, s>>>(x, ldx, na, wa, ya, lda, nb, wb, yb, ldb, eps);
+  if (pdl) p380::launch(k_rms_pair<true>, dim3(M), dim3(64), 0, s, x, ldx, na, wa, ya, lda, nb, wb, yb, ldb, eps);
+  else k_rms_pair<false><<<M, 64, 0, s>>>(x, ldx, na, wa, ya, lda, nb, wb, yb, ldb, eps);
   CUDA_CHECK(cudaGetLastError());
 }
 

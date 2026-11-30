@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <cmath>
 
+#include <cstdlib>
+
 #include "core/log.h"
+#include "core/step.h"          // parse_list
 #include "kernels/misc/misc.h"  // onehot_rows
 
 namespace glm53f {
@@ -30,6 +33,12 @@ Spec::Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s)
   a_ctr_ = dmalloc<uint64_t>(LR), a_pen_ = dmalloc<PenSeq>(LR);
   qd.assign(S_, QDraw{});
   for (auto& e : ev_) CUDA_CHECK(cudaEventCreate(&e));
+  if (const char* e = std::getenv("G53_SPEC_TH"); e && *e) {  // P684's thresholds t2, t3, … (rule.th[2 …])
+    double t[kSpecRuleMax - 1];
+    for (int i = 0; i < kSpecRuleMax - 1; i++) t[i] = rule.th[i + 2];
+    parse_list(e, t, kSpecRuleMax - 1);
+    for (int i = 0; i < kSpecRuleMax - 1; i++) rule.th[i + 2] = float(t[i]);
+  }
 }
 
 Spec::~Spec() {
@@ -93,6 +102,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     int k = q.src_ok ? int(q.drafts.size()) : 0;
     // prob drafts drawn from q are verified with that q — all of them: a verify length chosen from their content (a
     // cap at a drafted end token) would bias them; the cap then cuts the emitted tokens only (below), which is lossless.
+    // (P684's stopping rule already chose how many there are while drafting: spec.h SpecRule.)
     // Drawn with other parameters than the round's (a changed sequence): none verified.
     const QDraw& w = qd[q.slot];
     qp[b] = k > 0 && w.prob;
@@ -192,7 +202,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     SpecSeq& q = *seqs[b];
     q.pos += keep[b];
     q.last = out[b].back();
-    q.drafts.clear(), q.conf.clear();
+    q.drafts.clear(), q.conf.clear(), q.qp.clear();
     q.src_ok = true;
   }
   CUDA_CHECK(cudaEventRecord(ev_[3], s_));
@@ -263,7 +273,7 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   }
   q.pos += kp;
   q.last = t.back();
-  q.drafts.clear(), q.conf.clear();
+  q.drafts.clear(), q.conf.clear(), q.qp.clear();
   q.src_ok = true;
   CUDA_CHECK(cudaEventRecord(ev_[3], s_));
   const bool on = follow >= 0 && nacc == k && kp == M && t.back() == follow;  // the copy goes on: no drafts

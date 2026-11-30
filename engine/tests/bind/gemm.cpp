@@ -148,6 +148,28 @@ double bench(int kind, std::vector<int64_t> hs, std::vector<int64_t> epis, torch
     for (auto& L : cp[c]) cudaFree(L.w), cudaFree(L.s);
   return ms / iters;
 }
+// ms per gemm_act_quant call (x bf16 [M, k] → q, qs), back to back
+double bench_aq(torch::Tensor x, int fmt, int iters) {
+  auto st = cur();
+  const int M = int(x.size(0)), k = int(x.size(1));
+  auto q = torch::empty({M, k}, x.options().dtype(torch::kUInt8));
+  auto qs = torch::empty({M, k / 32}, x.options().dtype(torch::kUInt8));
+  auto one = [&] {
+    gemm_act_quant(fmt, reinterpret_cast<const bf16*>(x.data_ptr()), k, M, k, q.data_ptr<uint8_t>(), k, qs.data_ptr(), st);
+  };
+  for (int i = 0; i < 3; i++) one();
+  cudaEvent_t e0, e1;
+  C10_CUDA_CHECK(cudaEventCreate(&e0));
+  C10_CUDA_CHECK(cudaEventCreate(&e1));
+  C10_CUDA_CHECK(cudaEventRecord(e0, st));
+  for (int i = 0; i < iters; i++) one();
+  C10_CUDA_CHECK(cudaEventRecord(e1, st));
+  C10_CUDA_CHECK(cudaEventSynchronize(e1));
+  float ms = 0;
+  C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+  cudaEventDestroy(e0), cudaEventDestroy(e1);
+  return ms / iters;
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -159,6 +181,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("run", &run, py::arg("kind"), py::arg("hs"), py::arg("epis"), py::arg("x"), py::arg("M"),
         py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("chain") = false);
   m.def("bench", &bench);
+  m.def("bench_aq", &bench_aq);
   m.def("test_pf_cfg", &gemm_test_pf_cfg);
   m.def("set_patch", [](const std::string& name, bool on) { glm53f::patch::set(name, on); });
   m.def("patch_on", [](const std::string& name) { return glm53f::patch::on(name); });

@@ -108,6 +108,9 @@ struct PColl {
   std::vector<int> reads, writes;  // kGather / kCustom: the buffers it reads / writes (on the call's rows)
   std::function<int(const PCtx&, AgPiece*)> pieces;          // kGather: the call's pieces (≤ kAgMaxPieces), rows n
   std::function<int(const PCtx&, PComm&, bool async)> custom;  // kCustom: issues it on ctx.s → ticket (−1: ran on s)
+  // decode plans: the collective is issued (and prefetched for) only while this returns true when the plan is built
+  // (plans are keyed by the patch state; null: always) — e.g. a gather another op's collective carries (P674)
+  std::function<bool()> on;
 };
 struct POp {
   std::string name;

@@ -11,8 +11,10 @@ Per shape (one run each, brief's scope):
      SwiGLU epilogue vs torch on our own h; its fused next quantization bitwise the torch one of our SwiGLU output
   2. dec kind: M = 128 (mid) rows == the same rows alone (M = 1) and == an M = 16 call (decode) — bitwise
   3. prefill kind: M = 4096 == rows [0, 1000) + [1000, 4096) as two calls — bitwise
-  4. ms per call at decode M 1, verify M 6 (1 sequence × 6 rows), M 24 (4 × 6), mid M 64 (weights cold), prefill
-     M 4096, vs floor = max(bytes / 273 GB/s,
+  4. the patches (620–629) all on == all off, bitwise, at every point below
+  5. ms per call (--time-fmt formats) at decode M 1, verify M 3 (1 + 2 drafts), M 12 (weights cold), prefill M 4096:
+     all off (before) → all on (after), and all on but one of the new patches (its marginal ms); the MXFP8
+     activation quantization launch at 4096 × 4096; vs floor = max(bytes / 273 GB/s,
      FLOPs / (90 TFLOPS bf16 MMA | 180 assumed for fp8 MMA))"""
 import argparse
 import os
@@ -30,6 +32,7 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only", default="")
 ap.add_argument("--iters", type=int, default=10)
 ap.add_argument("--fmt", default="a8,fp8b", help="formats to run: a8 (MXFP8 W8A8), fp8b, w8a16 (MXFP8 W8A16)")
+ap.add_argument("--time-fmt", default="a8", help="formats timed (the others: checks only)")
 a = ap.parse_args()
 m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc", "src/model/patches.cc"], log=os.environ.get("G53_EXT_CACHE", "/tmp") + "/gemm-build.log")
 if a.build:
@@ -205,10 +208,13 @@ def bits_equal(a_, b_):
 only = set(a.only.split(",")) - {""}
 FMTS = {"a8": A8, "fp8b": FB, "w8a16": MX}
 want = {FMTS[f] for f in a.fmt.split(",") if f}
+timed = {FMTS[f] for f in a.time_fmt.split(",") if f}
 
 # this family's patches (patches.def 620–629): checks 1–3 run with all of them on; 4 compares on vs off bitwise; the
 # ms are taken both ways (before = all off = the base, after = all on)
-MINE = ["gemm_pf_mx", "gemm_pf_fb", "gemm_gluq_dec"]
+MINE = ["gemm_pf_mx", "gemm_pf_fb", "gemm_gluq_dec", "gemm_pf_mx2"]
+# the new patches' marginal ms (all on but this one) at the points of their kind
+DROP = {DEC: [], PF: ["gemm_pf_mx2"]}
 
 
 def set_mine(on):
@@ -216,7 +222,7 @@ def set_mine(on):
         m.set_patch(p_, on)
 
 
-POINTS = ((DEC, 1, True), (DEC, 6, True), (DEC, 24, True), (DEC, 64, True), (PF, 4096, False))
+POINTS = ((DEC, 1, True), (DEC, 3, True), (DEC, 12, True), (PF, 4096, False))
 rows_out = []
 fails = 0
 for name, fmt, rows, k, epi in SHAPES:
@@ -278,7 +284,7 @@ for name, fmt, rows, k, epi in SHAPES:
           f" · batched == alone {'yes' if ok2 else 'NO'} · chunks {'yes' if ok3 else 'NO'}"
           f" · patches == base {'yes' if ok4 else 'NO'}"
           + (" · " + ", ".join(notes) if notes else ""))
-    if not a.no_time:
+    if not a.no_time and fmt in timed:
         ob = {F32: 4 * sum(rows), GLU: sum(rows), GLUQ: sum(rows) // 2}.get(epi, 2 * sum(rows))  # bytes a row
         t = []
         for kind, M, cold in POINTS:
@@ -286,12 +292,21 @@ for name, fmt, rows, k, epi in SHAPES:
             set_mine(False)
             ms0 = m.bench(kind, S.h, S.epis, xx, M, a.iters, cold)
             set_mine(True)
+            p_on = m.path(kind, S.h[0], M, epi)
             ms = m.bench(kind, S.h, S.epis, xx, M, a.iters, cold)
+            drop = []
+            for d in DROP[kind]:
+                m.set_patch(d, False)
+                p_d = m.path(kind, S.h[0], M, epi)
+                if p_d != p_on:
+                    drop.append((d, m.bench(kind, S.h, S.epis, xx, M, a.iters, cold)))
+                m.set_patch(d, True)
             fl = floor_ms(fmt, rows, k, M, M * ob)
-            t.append((M, ms0, ms, fl, m.path(kind, S.h[0], M, epi)))
+            t.append((M, ms0, ms, fl, p_on, drop))
         rows_out.append((f"{name} ({FMT_NAME[fmt]})", t))
         print("        " + " · ".join(f"M {M}: {ms0:.4f} → {ms:.4f} ms (floor {fl:.4f}, {ms0 / fl:.2f} → {ms / fl:.2f}×) "
-                                      f"[{p}]" for M, ms0, ms, fl, p in t))
+                                      f"[{p}]" + "".join(f" −{d} {v:.4f}" for d, v in dr)
+                                      for M, ms0, ms, fl, p, dr in t))
     for h in S.h + S.hp:
         m.release(h)
     del S
@@ -299,8 +314,12 @@ for name, fmt, rows, k, epi in SHAPES:
 
 if rows_out:
     print("[gemm] ms per call before → after (× floor), per rank")
-    print(f"  {'shape':26s} " + " ".join(f"{h:>22s}" for h in ("M 1", "M 6", "M 24", "M 64", "M 4096")))
+    print(f"  {'shape':26s} " + " ".join(f"{h:>22s}" for h in ("M 1", "M 3", "M 12", "M 4096")))
     for name, t in rows_out:
-        print(f"  {name:26s} " + " ".join(f"{ms0:7.4f}→{ms:7.4f} {ms / fl:4.2f}×" for _, ms0, ms, fl, _ in t))
+        print(f"  {name:26s} " + " ".join(f"{ms0:7.4f}→{ms:7.4f} {ms / fl:4.2f}×" for _, ms0, ms, fl, _, _ in t))
+if not a.no_time and A8 in timed:  # the MXFP8 activation quantization launch (prefill: before every bf16-input GEMM)
+    xq = torch.randn(4096, 4096, device="cuda").bfloat16()
+    aq = m.bench_aq(xq, A8, a.iters)
+    print(f"[gemm] act quant mxfp8 4096 × 4096: {aq:.4f} ms (bytes floor {(4096 * 4096 * 3 + 4096 * 128) / 273e9 * 1e3:.4f})")
 print(f"[gemm] {'all OK' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

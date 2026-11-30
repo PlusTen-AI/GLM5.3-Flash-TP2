@@ -1,0 +1,257 @@
+// p645_dec.cuh — P645 idx_dec_hist (with P641, where P640 runs: decode kind, ≥ 12288 local pools): the score pass
+// also counts each row's 11-bit key prefixes (okey >> 21: P641's first level) in shared memory (16-bit counts, ≤ 65280
+// pools a CTA) and adds them to a per-row global histogram (zeroed by k_hzero before), so k_dsel starts from it instead
+// of reading the row's keys once more; k_dsel's passes then load 4 uint4 a thread ahead.
+// The pass is the form it was measured in (the dropped P644's): the counts need shared memory beside the staged rows,
+// so tiles of ≤ 8 rows (CTA x = tile, y = pool range: one range's tiles side by side, a 16-row block reads its pages
+// from DRAM once) and the keys brought in by bulk copies — a producer warp copies the CTA's whole pages (8448 B) into a
+// ring of 4 or 8 buffers (full / empty mbarriers), 8 consumer warps take MMA A fragments from it (16-byte halves
+// swapped on odd g: conflict-free); queries and head weights staged as P640. Included by indexer.cu inside its
+// anonymous namespace after p640 / p641.
+//
+// Same operands, chains, terms, head-sum tree and keys as k_score / k_sq (bitwise); the histogram counts the keys
+// P641's first pass counts (exact integers) → the same lists. Bulk copies vs plain loads measured 11-30: the same
+// stream rate (one row @1M: 0.13 ms for 17.3 MB, ~95 % of DRAM counting the dirty L2 lines the test's flush leaves).
+#pragma once
+
+namespace p645 {
+
+constexpr int kW = 8, kCT = 32 * kW, kNT = kCT + 32;  // 8 consumer warps + a producer warp
+constexpr int kRound = 32 * kW;                       // 256 pools a round = 4 pages
+constexpr int kTR = 8;                                // tile rows
+constexpr int kNPMax = 8;                             // ring pages at most
+constexpr int kBins = 2048;                           // 11-bit key prefixes
+constexpr int kHRow = kBins * 2;                      // shared histogram bytes a row (16-bit counts)
+constexpr size_t kSmemMax = 100352;                   // dynamic shared memory: 99 KiB opt-in − 1 KiB (static)
+static_assert(kSmemMax - size_t(kTR) * (4224 + kHRow) >= 4 * size_t(kIdxPage), "≥ 4 ring pages at 8 rows");
+static_assert(kCT == p640::kNT, "p640::stage strides by 256 threads");
+
+__device__ __forceinline__ uint32_t sa(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void mb_init(uint64_t* b, int n) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(sa(b)), "r"(n) : "memory");
+}
+__device__ __forceinline__ void mb_expect(uint64_t* b, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(sa(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mb_arrive(uint64_t* b) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(sa(b)) : "memory");
+}
+__device__ __forceinline__ void mb_wait(uint64_t* b, uint32_t par) {
+  asm volatile(
+      "{\n.reg .pred P1;\nLAB_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n@P1 bra DONE;\n"
+      "bra LAB_WAIT;\nDONE:\n}\n" ::"r"(sa(b)),
+      "r"(par)
+      : "memory");
+}
+__device__ __forceinline__ void bulk(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" ::"r"(sa(dst)),
+               "l"(src), "r"(bytes), "r"(sa(b))
+               : "memory");
+}
+
+// P645: the rows' global histograms [rows][2048] to zero before the score pass adds to them
+template <bool PDL = false>
+__global__ void __launch_bounds__(256) k_hzero(int* __restrict__ gh) {
+  pdl_enter<PDL>();
+  int4* o = reinterpret_cast<int4*>(gh + (size_t)blockIdx.x * kBins);
+  o[threadIdx.x] = make_int4(0, 0, 0, 0);
+  o[threadIdx.x + 256] = make_int4(0, 0, 0, 0);
+}
+
+// okeys Lk [rows][ldl] and the rows' prefix counts added to gh [rows][2048]. np ring pages (4 or 8: a multiple of the
+// 4 pages a round), ppc pools a CTA (a multiple of 256, ≤ 65280: 16-bit counts).
+template <bool PDL = false>
+__global__ void __launch_bounds__(kNT, 1) k_sqb(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
+                                                const IdxSeq* __restrict__ seqs, int B, int r0, int nrows,
+                                                IdxCache c, int ppc, int np, uint32_t* __restrict__ Lk, int ldl,
+                                                int* __restrict__ gh) {
+  extern __shared__ __align__(128) uint8_t smq[];
+  __shared__ int sul[kTR];
+  __shared__ __align__(8) uint64_t full[kNPMax], empty[kNPMax];
+  pdl_enter<PDL>();
+  int t = blockIdx.x, si = -1, tr0 = 0, tn = 0;
+  for (int i = 0; i < B; i++) {
+    const int a = max(seqs[i].row0, r0), b = min(seqs[i].row0 + seqs[i].n, r0 + nrows);
+    const int nt = b > a ? (b - a + kTR - 1) / kTR : 0;
+    if (t < nt) {
+      si = i, tr0 = a + kTR * t, tn = min(kTR, b - tr0);
+      break;
+    }
+    t -= nt;
+  }
+  if (si < 0) return;  // CTA-uniform
+  const IdxSeq q = seqs[si];
+  const int imax = row_local(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank);
+  const int ib = blockIdx.y * ppc, ie = min(imax, ib + ppc);
+  if (ib >= imax) return;  // CTA-uniform
+  const int npg = (ie - ib + 63) >> 6;  // the range's pages (ib is page-aligned)
+  uint8_t* const ring = smq;
+  uint8_t* const qs = smq + (size_t)np * kIdxPage;
+  uint32_t* const hs = reinterpret_cast<uint32_t*>(qs + (size_t)tn * p640::kStage);  // [tn][1024] 16-bit pairs
+  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+  const uint8_t* const src = c.pool + ((size_t)q.slot * c.slot_pages + (ib >> 6)) * kIdxPage;
+
+  if (w == kW) {  // producer: barriers, the first np pages
+    if (lane == 0) {
+      for (int s = 0; s < np; s++) mb_init(&full[s], 1), mb_init(&empty[s], 2);
+      asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+      for (int k = 0; k < min(np, npg); k++) {
+        mb_expect(&full[k], kIdxPage);
+        bulk(ring + (size_t)k * kIdxPage, src + (size_t)k * kIdxPage, kIdxPage, &full[k]);
+      }
+    }
+    __syncwarp();
+  } else {
+    if (tid < tn) sul[tid] = row_local(q.pos0 + tr0 + tid - q.row0, c.rank, c.nrank);
+    p640::stage(qs, q8, wq, tr0, tn);
+    p640::cp_commit();
+    for (int i = tid; i < tn * (kBins / 2); i += kCT) hs[i] = 0;
+    p640::cp_wait<0>();
+  }
+  __syncthreads();
+
+  if (w == kW) {  // producer: the rest, each into the buffer its page − np freed
+    if (lane == 0)
+      for (int k = np; k < npg; k++) {
+        const int s = k % np;
+        mb_wait(&empty[s], uint32_t((k / np) - 1) & 1u);
+        mb_expect(&full[s], kIdxPage);
+        bulk(ring + (size_t)s * kIdxPage, src + (size_t)k * kIdxPage, kIdxPage, &full[s]);
+      }
+    __syncwarp();
+  } else {
+    const int g = lane >> 2, t4 = lane & 3, odd = t4 & 1, hi = t4 >> 1, sw = g & 1;
+    const unsigned lt = (1u << lane) - 1;
+    (void)lt;
+    for (int rb = ib, j = 0; rb < ie; rb += kRound, j++) {
+      const int i0 = rb + 32 * w, k = 4 * j + (w >> 1);
+      const bool live = i0 < ie;  // warp-uniform (pools [i0, i0 + 32) of page k)
+      uint32_t ka[2][8], kb[2][8];
+      float sown = 0.f;
+      int gown = 0;
+      const int iown = i0 + 16 * hi + g + 8 * odd;
+      if (k < npg) {  // warp-uniform
+        const int s = k % np;
+        mb_wait(&full[s], uint32_t(k / np) & 1u);
+        if (live) {
+          const uint8_t* pg = ring + (size_t)s * kIdxPage;
+          const float* scl = reinterpret_cast<const float*>(pg + kIdxPagePools * kIdxKeyBytes);
+#pragma unroll
+          for (int u = 0; u < 2; u++) {
+            const int pa = 32 * (w & 1) + 16 * u + g, pb = pa + 8;  // pools in the page
+            const uint8_t* ra = pg + pa * kIdxKeyBytes + 32 * t4;
+            const uint8_t* rbp = pg + pb * kIdxKeyBytes + 32 * t4;
+            const uint4 a0 = *reinterpret_cast<const uint4*>(ra + (sw << 4));
+            const uint4 a1 = *reinterpret_cast<const uint4*>(ra + ((sw ^ 1) << 4));
+            const uint4 b0 = *reinterpret_cast<const uint4*>(rbp + (sw << 4));
+            const uint4 b1 = *reinterpret_cast<const uint4*>(rbp + ((sw ^ 1) << 4));
+            const uint4 v0 = sw ? a1 : a0, v1 = sw ? a0 : a1, v2 = sw ? b1 : b0, v3 = sw ? b0 : b1;
+            ka[u][0] = v0.x, ka[u][1] = v0.y, ka[u][2] = v0.z, ka[u][3] = v0.w;
+            ka[u][4] = v1.x, ka[u][5] = v1.y, ka[u][6] = v1.z, ka[u][7] = v1.w;
+            kb[u][0] = v2.x, kb[u][1] = v2.y, kb[u][2] = v2.z, kb[u][3] = v2.w;
+            kb[u][4] = v3.x, kb[u][5] = v3.y, kb[u][6] = v3.z, kb[u][7] = v3.w;
+            if (u == hi) {
+              sown = scl[odd ? pb : pa];
+              gown = idx_global(i0 + 16 * u + g + 8 * odd, c.rank, c.nrank);
+            }
+          }
+        }
+        __syncwarp();
+        if (lane == 0) mb_arrive(&empty[s]);
+      }
+      if (!live) continue;  // warp-uniform
+      int rs = 0;  // rows ascend in bound: skip those that see none of the warp's pools
+      while (rs < tn && sul[rs] <= i0) rs++;
+      if (rs >= tn) continue;
+
+      auto ldx = [&](int rr, int jh, uint4 (&x)[4]) {
+        const uint8_t* ha = qs + rr * p640::kStage + (16 * jh + g) * 128;
+        const uint8_t* hb = ha + 8 * 128;
+        x[0] = *reinterpret_cast<const uint4*>(ha + (((2 * t4) ^ sw) << 4));
+        x[1] = *reinterpret_cast<const uint4*>(ha + (((2 * t4 + 1) ^ sw) << 4));
+        x[2] = *reinterpret_cast<const uint4*>(hb + (((2 * t4) ^ sw) << 4));
+        x[3] = *reinterpret_cast<const uint4*>(hb + (((2 * t4 + 1) ^ sw) << 4));
+      };
+      auto ldw = [&](int rr, int jh, float2 (&wv)[2]) {
+        const float* wr = reinterpret_cast<const float*>(qs + rr * p640::kStage + p640::kQRow) + 16 * jh;
+        wv[0] = *reinterpret_cast<const float2*>(wr + 2 * t4);
+        wv[1] = *reinterpret_cast<const float2*>(wr + 8 + 2 * t4);
+      };
+      auto mma = [&](const uint4 (&x)[4], float (&d)[2][2][4]) {
+        const uint32_t b0[8] = {x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w};
+        const uint32_t b1[8] = {x[2].x, x[2].y, x[2].z, x[2].w, x[3].x, x[3].y, x[3].z, x[3].w};
+#pragma unroll
+        for (int u = 0; u < 2; u++)
+#pragma unroll
+          for (int h = 0; h < 2; h++)
+#pragma unroll
+            for (int kq = 0; kq < 4; kq++) d[u][h][kq] = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < 4; kk++)
+#pragma unroll
+          for (int u = 0; u < 2; u++) {
+            mma_e4m3(d[u][0], ka[u][2 * kk], kb[u][2 * kk], ka[u][2 * kk + 1], kb[u][2 * kk + 1], b0[2 * kk],
+                     b0[2 * kk + 1]);
+            mma_e4m3(d[u][1], ka[u][2 * kk], kb[u][2 * kk], ka[u][2 * kk + 1], kb[u][2 * kk + 1], b1[2 * kk],
+                     b1[2 * kk + 1]);
+          }
+      };
+      auto half_sum = [&](const float (&d)[2][2][4], const float2 (&wv)[2]) {
+        float P[4];
+#pragma unroll
+        for (int u = 0; u < 2; u++)
+#pragma unroll
+          for (int h = 0; h < 2; h++) {
+            const float e0 = __fadd_rn(__fmul_rn(wv[0].x, fmaxf(d[u][0][2 * h], 0.f)),
+                                       __fmul_rn(wv[1].x, fmaxf(d[u][1][2 * h], 0.f)));
+            const float e1 = __fadd_rn(__fmul_rn(wv[0].y, fmaxf(d[u][0][2 * h + 1], 0.f)),
+                                       __fmul_rn(wv[1].y, fmaxf(d[u][1][2 * h + 1], 0.f)));
+            P[2 * u + h] = __fadd_rn(e0, e1);
+          }
+        const float r0v = __shfl_xor_sync(kFull, odd ? P[0] : P[1], 1);
+        const float r1v = __shfl_xor_sync(kFull, odd ? P[2] : P[3], 1);
+        const float q0 = __fadd_rn(odd ? P[1] : P[0], r0v), q1 = __fadd_rn(odd ? P[3] : P[2], r1v);
+        const float rv = __shfl_xor_sync(kFull, hi ? q0 : q1, 2);
+        return __fadd_rn(hi ? q1 : q0, rv);
+      };
+      auto finish = [&](int rr, float T0v, float T1v) {
+        const int r = tr0 + rr;
+        const float v = __fmul_rn(__fadd_rn(T0v, T1v), sown);
+        if (iown < sul[rr]) {
+          const uint32_t kv = okey(v);
+          Lk[(size_t)(r - r0) * ldl + iown] = kv;
+          atomicAdd(hs + rr * (kBins / 2) + (kv >> 22), 1u << ((kv >> 17) & 16u));
+        }
+      };
+      uint4 x[4];
+      float2 w0[2], w1[2];
+      float d0[2][2][4], d1[2][2][4];
+      ldx(rs, 0, x), ldw(rs, 0, w0);
+      mma(x, d0);
+      for (int rr = rs; rr < tn; rr++) {
+        ldx(rr, 1, x), ldw(rr, 1, w1);
+        mma(x, d1);  // half 1 of row rr
+        const float T0v = half_sum(d0, w0);
+        if (rr + 1 < tn) {  // half 0 of row rr + 1 (warp-uniform)
+          ldx(rr + 1, 0, x), ldw(rr + 1, 0, w0);
+          mma(x, d0);
+        }
+        finish(rr, T0v, half_sum(d1, w1));
+      }
+    }
+  }
+  {  // the CTA's counts → the rows' histograms (non-zero bins only)
+    __syncthreads();
+    for (int i = tid; i < tn * (kBins / 2); i += kNT) {
+      const uint32_t v = hs[i];
+      if (v) {
+        const int rr = i / (kBins / 2), b = 2 * (i - rr * (kBins / 2));
+        int* o = gh + (size_t)(tr0 + rr - r0) * kBins + b;
+        if (v & 0xffffu) atomicAdd(o, int(v & 0xffffu));
+        if (v >> 16) atomicAdd(o + 1, int(v >> 16));
+      }
+    }
+  }
+}
+
+}  // namespace p645

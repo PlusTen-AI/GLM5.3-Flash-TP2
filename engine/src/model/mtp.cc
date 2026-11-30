@@ -17,6 +17,10 @@
 // shared gate / up, W4 MoE AR → the head, W5 candidates gather → W_UK; joined at the forward's end), P682 mtp_qs_side
 // (each step's q rows into spec.qs on the side stream cps inside the graph instead of copies after it), P683
 // mtp_graph_parts (the draft graph as two: the front, then the rest — the second's launch under the first's work).
+// P684 spec_adapt (core/spec.h SpecRule): step 0 and each chain step as their own pieces (graphs), each piece's drafts
+// and q probabilities read back, the next chain step run only while some sequence's stopping rule continues; each
+// sequence keeps the drafts its rule reached (the same draws, counters and kernels as the whole chain: a kept draft is
+// bitwise the base's).
 #include "model/mtp.h"
 
 #include <algorithm>
@@ -171,6 +175,9 @@ struct Mtp::Impl {
   bf16* UH;  // [FR][2048]: this rank's eh output columns (eh_split)
   int nd_run = 0;
   int* htok = nullptr;  // pinned [ND][S]
+  float *PRB = nullptr, *hprb = nullptr;  // [ND][S] each draft's own q probability (sample_rows' prob): device, pinned
+  int k_end = 0;        // forward(): chain steps 1 … k_end − 1 (the whole chain: nd_run; P684 pieces: 1)
+  int pf_end = 0;       // head_step k prefetches the next step's eh_proj (P681 window 0) while k + 1 < pf_end
   GemmWs ws;
   moe::MoeScratch* msc = nullptr;
   // P681 mtp_l2pf: paced L2 prefetches of the next weights on a side stream while the chain waits on a collective
@@ -207,6 +214,7 @@ struct Mtp::Impl {
   void chain_step(int k, int B);
   void head_step(int k, int B);
   void forward(int M, int B, bool sel, int bucket, int part = -1);
+  void get_step(int k, int B);  // step k's drafts and q probabilities → htok / hprb row k (host), synchronized
   // P681: window w's prefetch of the ranges (in order, up to its budget) — forked from main here, joined at the end
   void pf(int w, const std::vector<L2Range>& r) {
     if (!pf_on || pfc[w] <= 0) return;
@@ -296,6 +304,9 @@ Mtp::Mtp(const MtpCfg& c, const MtpShared& sh) : p_(std::make_unique<Impl>()) {
   b += S * (2 * kIq + 2 * kShI) + S * kIdxHeads * 8 + (S * P.VH + ND * S * P.V) * 4 + 3 * S * kIdxList * 8 +
        (S * kIdxLd + S + ND * S) * 4;
   CUDA_CHECK(cudaHostAlloc(&P.htok, ND * S * sizeof(int), cudaHostAllocDefault));
+  CUDA_CHECK(cudaHostAlloc(&P.hprb, ND * S * sizeof(float), cudaHostAllocDefault));
+  P.PRB = dmalloc<float>(ND * S);
+  b += ND * S * 4;
   P.ws = gemm_ws_alloc(int(FR), 8192, kShI);
   b += FR * 8192 + FR * 256 + size_t(kGemmMaxDecRows) * kShI * 2;
   P.msc = moe::moe_scratch(64, sh.s);
@@ -322,12 +333,13 @@ Mtp::~Mtp() {
                   (void*)P.QX, (void*)P.PART, (void*)P.LSE, (void*)P.LX,
                   (void*)P.V8, (void*)P.A, (void*)P.R, (void*)P.HM, (void*)P.SH, (void*)P.MO, (void*)P.G, (void*)P.UC,
                   (void*)P.pend, (void*)P.Q8, (void*)P.SQ, (void*)P.SQS, (void*)P.WTS, (void*)P.WQ, (void*)P.LH,
-                  (void*)P.LF, (void*)P.CM, (void*)P.C2, (void*)P.LIST, (void*)P.CNT, (void*)P.TOK, (void*)P.IDS, (void*)P.UH, (void*)P.kvb, (void*)P.kvb8, (void*)P.kvbs,
+                  (void*)P.LF, (void*)P.CM, (void*)P.C2, (void*)P.LIST, (void*)P.CNT, (void*)P.TOK, (void*)P.PRB, (void*)P.IDS, (void*)P.UH, (void*)P.kvb, (void*)P.kvb8, (void*)P.kvbs,
                   (void*)P.enorm, (void*)P.hnorm, (void*)P.in_norm, (void*)P.post_norm, (void*)P.sh_norm,
                   (void*)P.qa_norm, (void*)P.kva_norm, (void*)P.wp, (void*)P.kn_w, (void*)P.kn_b, (void*)P.ape,
                   (void*)P.router, (void*)P.rbias, (void*)P.idx_own})
     if (x) cudaFree(x);
   if (P.htok) cudaFreeHost(P.htok);
+  if (P.hprb) cudaFreeHost(P.hprb);
   lin_free(P.eh), lin_free(P.eh_h), lin_free(P.wk), lin_free(P.kgate), lin_free(P.lmq);
   for (GemmLin* L : {&P.qkva, &P.qb, &P.wqb, &P.o, &P.sh_gu, &P.sh_dn}) gemm_free(*L);
   gemm_ws_free(P.ws);
@@ -569,12 +581,12 @@ void Mtp::Impl::head_step(int k, int B) {
   else gemm(kGemmDec, GemmOut{sh.lm_head, LH, VH, kEpiF32}, GemmAct{g, kH}, B, ws, s);
   MTP_CHK(s, "mtp.head");
   float* lf = LF + size_t(k) * S * V;
-  if (k + 1 < nd_run) pf(0, {lr(ehs ? eh_h : eh)});  // P681 window 0 (logits gather, sampling, embedding): the next eh_proj
+  if (k + 1 < pf_end) pf(0, {lr(ehs ? eh_h : eh)});  // P681 window 0 (logits gather, sampling, embedding): the next eh_proj
   const AgPiece pc{LH, lf, (long long)VH * 4, (long long)V * 4, 0, (long long)VH * 4, VH * 4};
   sh.comm->gather_rows(&pc, 1, B, s, false);
   MTP_CHK(s, "mtp.logits_ag");
   sample_rows(lf, B, V, at<float>(I_TEMP), at<int>(I_TOPK), at<float>(I_TOPP), at<float>(I_MINP), at<uint64_t>(I_SEED),
-              at<uint64_t>(I_CTR) + size_t(k) * S, TOK + size_t(k) * S, nullptr, s);
+              at<uint64_t>(I_CTR) + size_t(k) * S, TOK + size_t(k) * S, PRB + size_t(k) * S, s);
   MTP_CHK(s, "mtp.sample");
   if (qs_dst) {  // P682: this step's q rows under the next step
     CUDA_CHECK(cudaEventRecord(qs_fork, s));
@@ -711,8 +723,15 @@ void Mtp::Impl::forward(int M, int B, bool sel, int bucket, int part) {
   if (part <= 0) front(M, B, true, kGemmDec);
   if (part == 0) return pf_join();
   back(B, sel, bucket);
-  for (int k = 1; k < nd_run; k++) chain_step(k, B);
+  for (int k = 1; k < k_end; k++) chain_step(k, B);
   pf_join();
+}
+
+void Mtp::Impl::get_step(int k, int B) {
+  cudaStream_t s = st();
+  CUDA_CHECK(cudaMemcpyAsync(htok + size_t(k) * S, TOK + size_t(k) * S, size_t(B) * 4, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaMemcpyAsync(hprb + size_t(k) * S, PRB + size_t(k) * S, size_t(B) * 4, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
 // ---- calls ---------------------------------------------------------------------------------------------------------
@@ -782,7 +801,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   for (size_t b = 0; b < seqs.size(); b++) {
     SpecSeq& q = *seqs[b];
     const MtpRows& r = rows[b];
-    q.drafts.clear(), q.conf.clear();
+    q.drafts.clear(), q.conf.clear(), q.qp.clear();
     if (q.slot < 0 || q.slot >= P.S || r.slot != q.slot) qlog::fail("mtp", "draft: slot %d / rows of slot %d", q.slot, r.slot);
     auto& z = P.sl[q.slot];
     const int M0 = int(P.h_ids.size());
@@ -832,17 +851,71 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   CUDA_CHECK(cudaEventRecord(P.ev0, s));
   P.send();
   P.pf_on = patch::on(patch::mtp_l2pf) && !sync_mode();
-  auto fwd = [&] { P.forward(M, B, sel, bucket); };
-  if (P.c.graphs && !P.eager && !sync_mode()) {
-    const int np = patch::on(patch::mtp_graph_parts) ? 2 : 1;  // P683: the front as its own graph
-    const std::vector<long> key{B, M, P.nd_run, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, patch::on(patch::mtp_pdl),
-                                long(reinterpret_cast<uintptr_t>(P.qs_dst)), np};
-    P.graphs.run(key, np, P.c.graph_cap, s, P.sh.comm->comm(), fwd,
-                 [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
+  const bool gr = P.c.graphs && !P.eager && !sync_mode();
+  const long pdl = patch::on(patch::mtp_pdl), qsd = long(reinterpret_cast<uintptr_t>(P.qs_dst));
+  const int np = patch::on(patch::mtp_graph_parts) ? 2 : 1;  // P683: the front as its own graph
+  const bool adapt = patch::on(patch::spec_adapt);
+  // the whole chain in one program: the base (nd_run drafts) or P684 in a call of more than rule.solo sequences
+  const int ke = adapt ? std::min(P.nd_run, std::max(1, spec.rule.fixed)) : P.nd_run;
+  std::vector<int> nk(B, ke);  // drafts each sequence keeps
+  int steps = ke;              // chain steps run (step 0 included)
+  if (!adapt || B > spec.rule.solo) {
+    P.k_end = P.pf_end = ke;
+    auto fwd = [&] { P.forward(M, B, sel, bucket); };
+    if (gr) {
+      const std::vector<long> key{B, M, ke, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np};
+      P.graphs.run(key, np, P.c.graph_cap, s, P.sh.comm->comm(), fwd,
+                   [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
+    } else {
+      fwd();
+    }
+    CUDA_CHECK(cudaMemcpyAsync(P.htok, P.TOK, size_t(P.ND) * P.S * 4, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(P.hprb, P.PRB, size_t(P.ND) * P.S * 4, cudaMemcpyDeviceToHost, s));
   } else {
-    fwd();
+    // P684 spec_adapt (core/spec.h SpecRule): step 0, then chain step k only while some sequence's rule continues —
+    // each piece its own graph, its drafts and q probabilities read back before the next is decided (every rank the
+    // same values: the logits rows are gathered, the draws and the rule the same)
+    P.k_end = 1, P.pf_end = P.nd_run;
+    auto f0 = [&] { P.forward(M, B, sel, bucket); };
+    if (gr) {
+      const std::vector<long> key{B, M, P.nd_run, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, -1};
+      P.graphs.run(key, np, P.c.graph_cap, s, P.sh.comm->comm(), f0,
+                   [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
+    } else {
+      f0();
+    }
+    P.get_step(0, B);
+    std::vector<char> go(B);
+    std::vector<float> qp(P.ND);
+    auto decide = [&](int n) {  // after n drafts: which sequences draft n + 1
+      bool any = false;
+      for (int b = 0; b < B; b++) {
+        if (nk[b] < n) { go[b] = 0; continue; }  // (stopped earlier)
+        if (on[b]->temp > 0.f) {
+          for (int i = 0; i < n; i++) qp[i] = P.hprb[size_t(i) * P.S + b];
+          go[b] = spec.rule.next(qp.data(), n, P.nd_run);
+        } else {
+          go[b] = n < ke;
+        }
+        any |= bool(go[b]);
+      }
+      return any;
+    };
+    std::fill(nk.begin(), nk.end(), 1);
+    steps = 1;
+    for (int k = 1; k < P.nd_run && decide(k); k++) {
+      auto fk = [&] { P.chain_step(k, B), P.pf_join(); };
+      if (gr) {
+        const std::vector<long> key{B, k, P.nd_run, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, -2};
+        P.graphs.run(key, 1, P.c.graph_cap, s, P.sh.comm->comm(), fk, [&](int) { fk(); });
+      } else {
+        fk();
+      }
+      P.get_step(k, B);
+      for (int b = 0; b < B; b++) nk[b] += go[b];
+      steps = k + 1;
+    }
   }
-  CUDA_CHECK(cudaMemcpyAsync(P.htok, P.TOK, size_t(P.ND) * P.S * 4, cudaMemcpyDeviceToHost, s));
   for (int b = 0; b < B; b++) {
     SpecSeq& q = *on[b];
     Spec::QDraw& w = spec.qd[q.slot];
@@ -851,16 +924,20 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     w.t = q.temp, w.tp = q.top_p, w.mp = q.min_p, w.tk = q.top_k;
     if (!P.qs_dst)  // (P682 copied them inside the forward)
       CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * P.ND * P.V, size_t(P.V) * 4, P.LF + size_t(b) * P.V,
-                                   size_t(P.S) * P.V * 4, size_t(P.V) * 4, P.ND, cudaMemcpyDeviceToDevice, s));
+                                   size_t(P.S) * P.V * 4, size_t(P.V) * 4, steps, cudaMemcpyDeviceToDevice, s));
   }
   CUDA_CHECK(cudaEventRecord(P.ev1, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   float ms = 0.f;
   CUDA_CHECK(cudaEventElapsedTime(&ms, P.ev0, P.ev1));
   P.last_ms = ms;
-  for (int b = 0; b < B; b++) {
-    on[b]->drafts.resize(P.ND);
-    for (int k = 0; k < P.ND; k++) on[b]->drafts[k] = P.htok[size_t(k) * P.S + b];
+  for (int b = 0; b < B; b++) {  // (the base: all ND — rows past nd_run stale, the caller's cut: bind/engine.cpp dcap)
+    const int n = adapt ? nk[b] : P.ND;
+    on[b]->drafts.resize(n), on[b]->qp.resize(n);
+    for (int k = 0; k < n; k++) {
+      on[b]->drafts[k] = P.htok[size_t(k) * P.S + b];
+      on[b]->qp[k] = P.hprb[size_t(k) * P.S + b];
+    }
   }
 }
 

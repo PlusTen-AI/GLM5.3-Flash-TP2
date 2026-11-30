@@ -1,6 +1,7 @@
 // mla.h — the sparse MLA attention core of GLM-5.3-Flash's DSA layers (3, 7, …, 43 and the MTP layer). TP2: the
 // latent cache split by token position (MlaCache), each rank's attention over all 64 heads and its own tokens, the
-// partials exchanged by heads and merged (mla_merge); W_UV on this rank's 32 heads. Reference (zai): upstream vLLM main @1b9e16f vllm/models/glm5next/common/attention.py
+// partials exchanged by heads and merged (mla_merge); W_UV on this rank's 32 heads (decode / verify; prefill chunks merge
+// in V space: mla_vup_heads + mla_merge_v). Reference (zai): upstream vLLM main @1b9e16f vllm/models/glm5next/common/attention.py
 // (Glm5NextMLAAttention → MultiHeadLatentAttentionWrapper, the absorbed MQA path) and nvidia/specialized_decode/
 // dsa_attention.py (DsaAttentionStage: absorb bmm → sparse MLA → W_UV bmm). Not here: q_a / q_b / kv_a / o
 // projections, the q_a / kv_a norms, the indexer (its token list is this family's input).
@@ -57,8 +58,9 @@
 //     first, one online softmax over the row (no chunks, no fold), upstream's Q / score / P math per block (mla.cu
 //     "FP8 Q and P"; Σw a lane's 16 keys then xor 1, 2; xv's MMA chain keys 0…31 hi, lo, then 32…63 hi, lo, the second
 //     half skipped for blocks of ≤ 32 keys); deterministic, chunk-size invariant.
-// Prefill V-space merge (mla_vup_heads + mla_merge_v, the model's choice): each rank's bf16 partial of all 64 heads
-//   through W_UV (bf16 out), the peer's half exchanged, merged in fp32 as mla_merge → bf16 o_proj input.
+// Prefill V-space merge (mla_vup_heads + mla_merge_v; the engine's prefill chunks since 11-30 batch 2): each rank's
+//   bf16 partial of all 64 heads through W_UV (bf16 out), the peer's half exchanged (16 KiB a row instead of 32), merged
+//   in fp32 as mla_merge → bf16 o_proj input.
 // W_UK / W_UV: one m16n8k16 chain over k (k16 steps ascending from +0) per output element in every regime: the same
 // bits for any M, tile or kind.
 //
@@ -164,10 +166,11 @@ void mla_vup(const bf16* o_lat, const bf16* kvb, int M, bf16* o, long ldo, MlaKi
 // bf16, head h at cols 256h … (the same chain per element as mla_vup) …
 void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s);
 // … the peer's 32 heads of it exchanged (16 KiB a row instead of 32), then the exact merge of the two ranks' V
-// partials of this rank's heads: p_r rows [M] at stride ldp elements, 32 × 256 bf16 each, l_r as mla_merge; fp32,
-// rank order, mla_merge's formula → o [M][ldo] bf16 (head h at cols 256h …: o_proj's input)
-void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp, long ldl, int M, bf16* o,
-                 long ldo, cudaStream_t s);
+// partials of this rank's heads: p_r rows [M] at stride ldp_r elements, 32 × 256 bf16 each, l_r as mla_merge; fp32,
+// rank order, mla_merge's formula → o [M][ldo] bf16 (head h at cols 256h …: o_proj's input). The engine's prefill
+// chunks under the position split take this path (layer.cc mla.vuph / mla.merge; kv_b whole on every rank).
+void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp0, long ldp1, long ldl,
+                 int M, bf16* o, long ldo, cudaStream_t s);
 
 // The step's cache rows: kvn [M][ldk] bf16 (kv_a_layernorm output, cols 0…511) → token pos[m] of slot[m], the rows this
 // rank owns (fp8: upstream's quantization, above)

@@ -10,9 +10,10 @@ experts for gate/up and for down), random bf16 rows and router. Decoder format f
   batch   kDec M = 64 == each row alone (M = 1), bitwise
   chunk   kPrefill M = 4096 == two calls of 2048 rows, bitwise; and its first 64 rows == the kDec call
   patch   P611: experts packed with compressed scales == expanded scales, bitwise (kDec M 1 / 6 / 24 / 64, kPrefill
-          4096 / 8192, with shared); each runtime patch (P610, P612, P613) on == off, bitwise, on the regimes it changes
-  ms      decode M = 1, mid M = 6 / 24 / 64, prefill M = 4096 / 8192 (median of 5 calls, L2 flushed): base (P610–P613 off,
-          expanded scales) · the regime's runtime patch on · + P611 (all on) vs the floor: bytes = distinct experts × the
+          4096 / 8192, with shared); each runtime patch (P610, P612–P614) on == off, bitwise, on the regimes it changes
+  ms      decode M = 1, mid M = 6 / 24 / 64, prefill M = 4096 / 8192 (median of 5 calls, L2 flushed): base (P610–P614 off,
+          expanded scales) · the regime's runtime patches on (prefill: P610 + P613 + P611, then + P614 = all on;
+          and the down + combine stage alone, before → after P614) vs the floor: bytes = distinct experts × the
           expert block (expanded / compressed) + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096 + 4096·1024) at
           the FP4 mma.sync rate (402 TFLOPS, measured on GB10) + router at 101 (bf16); floor = max; kDec: µs to the plan
 usage: python3 engine/tests/test_moe.py [ref batch chunk patch ms | ms:<M,…>]"""
@@ -31,7 +32,8 @@ torch.backends.cuda.matmul.allow_tf32 = False
 
 
 # this family's patches (patches.def 610–619): name, step kind, M checked
-PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_dec_route", 0, (1, 6, 24, 64)), ("moe_pf_router2", 1, (4096, 8192))]
+PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_dec_route", 0, (1, 6, 24, 64)), ("moe_pf_router2", 1, (4096, 8192)),
+           ("moe_pf_hg", 1, (4096, 8192))]
 
 
 def synth(seed=1):
@@ -299,16 +301,35 @@ def main(parts):
                 continue
             xx = x8[:M].contiguous()
             pn = ["moe_dec_route"] if kind == 0 else ["moe_pf_t128", "moe_pf_router2"]
+            nw = [] if kind == 0 else ["moe_pf_hg"]  # this batch's patches (off in the first columns)
             res, plan = [], []
-            for label, hh, on in (("base", hx, False), ("+" + " +".join(pn), hx, True), ("+ moe_scale4", h4, True)):
+            cols = [("base", hx, False, 0), ("+" + " +".join(pn), hx, True, 0), ("+ moe_scale4", h4, True, 0)]
+            cols += [("+ " + nw_, h4, True, i + 1) for i, nw_ in enumerate(nw)]
+            for label, hh, on, k in cols:
                 for p_ in pn:
                     m.set_patch(p_, on)
+                for i, nw_ in enumerate(nw):
+                    m.set_patch(nw_, i < k)
                 m.forward(hh, sc, kind, xx)
                 nd = m.distinct(sc)
                 res.append((label, time_ms(m, hh, sc, kind, xx)))
                 if kind == 0:
                     m.forward(hh, sc, kind, xx)
                     plan.append(m.phases(sc)[4])
+            if nw:  # the down + combine stage alone (stage events), before → after this batch's patches
+                fl = torch.empty(32 << 20, device="cuda")
+                dn = []
+                for k in (0, len(nw)):
+                    for i, nw_ in enumerate(nw):
+                        m.set_patch(nw_, i < k)
+                    t = []
+                    for i in range(6):
+                        fl.sum()
+                        r = m.pf_prof(h4, sc, xx)
+                        if i:
+                            t.append(r[2])
+                    dn.append(sorted(t)[2])
+                print(f"[ms] prefill M {M} down + combine stage: {dn[0]:.3f} → {dn[1]:.3f} ms", flush=True)
             fx, ks = floor_ms(M, nd)
             fc, _ = floor_ms(M, nd, ebc)
             print(f"[ms] W4A4 {name} M {M} ({nd} experts): " + " · ".join(f"{l} {t:.3f}" for l, t in res) +

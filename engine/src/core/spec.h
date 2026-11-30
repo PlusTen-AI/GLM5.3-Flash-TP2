@@ -21,7 +21,9 @@ namespace glm53f {
 // drafts are all verified and the cap cuts the emitted tokens only — a verify length chosen from random drafts would
 // bias them). Sampling as kernels/sample: temp 0 = greedy, top_k, top_p, min_p, penalties (target rows only; pen
 // owned by the caller, cnt == null = off), seed (Philox key). conf: per draft a confidence logit (the drafter's head;
-// empty without one) — read by a verify-length gate / the server only, never changes a token.
+// empty without one) — read by a verify-length gate / the server only, never changes a token. qp: per draft the
+// drafter's own probability of it (q_i(d_i) of the truncated distribution it was drawn from; 1 for greedy drafts; the
+// MTP) — SpecRule's input for the LATER drafts only.
 struct SpecSeq {
   int slot = 0, pos = 0, last = 0, cap = 0;
   float temp = 0.f, top_p = 1.f, min_p = 0.f;
@@ -31,8 +33,44 @@ struct SpecSeq {
   uint64_t seed = 0;
   bool src_ok = false;
   std::vector<int> drafts;
-  std::vector<float> conf;
+  std::vector<float> conf, qp;
   bool penal() const { return pen.cnt && (rep != 1.f || freq != 0.f || pres != 0.f); }
+};
+
+// P684 spec_adapt (patches.def; the drafter applies it while it drafts, model/mtp): how many drafts a sequence's round
+// drafts and verifies. In a draft call of at most `solo` sequences, a sampling sequence: draft 1 always; draft j + 1
+// (j ≥ 1) is drafted and verified only while
+//   Π_{i ≤ j} qp_i ≥ th[j + 1]
+// — the decision for draft j + 1 reads drafts 1 … j only (their own q probabilities), never draft j + 1 itself: a
+// stopping time of the drafts. Exact: it is the fixed-length verification (token-wise or P016 block) of a drafter
+// whose step j + 1 is "draw from q_{j+1}" while the rule continues and "draw from the target p_{j+1}" once it stopped
+// (a choice made from drafts ≤ j, before the draw) — those oracle drafts are accepted with probability 1 and the
+// bonus then comes from p, so stopping there is the same output law; any fixed-length verification is exact for any
+// drafter. Greedy sequences, and every sequence of a larger call: the first `fixed` drafts (the base's count; any
+// length is exact for greedy). Stopping early also skips the drafter's later chain steps when no sequence of the call
+// continues. solo 1 (11-30 TP2, T 1.0, SQL prompt ~3K tokens, MTP 2 → the rule with 5 at most: c 1 40.4 → 43.7 tok/s,
+// c 4 89.4 → 85.6 — at B 4 the chain runs to the longest sequence's length, draft 5.1 → 11.0 ms, rows 12 → 15.3).
+// th (11-30, from expected tokens per ms — no tuning): draft j is worth its row when the tokens it is expected to add,
+// P(drafts 1 … j accepted | drafts < j), reach λ · ΔT_j. Estimate: the drafts already drawn are accepted with their own
+// q probability (a draft's confidence as its acceptance, EAGLE-2), draft j with the measured conditional rate r_j =
+// a_j / a_{j−1} (T 1.0: MTP 2 .767 .517, 5 drafts .737 .479 .299 .196 .126 → r 0.674 0.624 0.656 0.643); λ = MTP 2's
+// 41.5 tok/s c 1 (90.8 c 4), ΔT_j = the verify ms of one more row (c 1 in-round 3 / 4 / 6 rows 51.4 / 57.9 / 72.3 ms:
+// 6.5–7.4 a row; c 4 4.2 a row at 12–16 rows) + one chain step (1.75 ms, c 1) → θ_j ≈ 0.38 at c 1 and c 4 →
+// th_j = θ_j / r_j = 0.56 0.61 0.58 0.59 (drafts 2 … 5). G53_SPEC_TH="t2,t3,…" overrides (both ranks read the env).
+constexpr int kSpecRuleMax = 16;
+struct SpecRule {
+  int fixed = 2;  // drafts a round for greedy sequences and in calls of more than solo sequences
+  int solo = 1;   // the rule runs in draft calls of at most this many sequences
+  float th[kSpecRuleMax + 1] = {0.f,  0.f,  .56f, .61f, .58f, .59f, .59f, .59f, .59f,
+                                .59f, .59f, .59f, .59f, .59f, .59f, .59f, .59f};
+  // drafts a round for a sequence whose first n drafts have q probabilities qp[0 … n − 1] (n ≥ 1): the decision for
+  // draft n + 1 (true: draft and verify it, within kmax)
+  bool next(const float* qp, int n, int kmax) const {
+    if (n >= kmax || n >= kSpecRuleMax) return false;
+    float pr = 1.f;
+    for (int i = 0; i < n; i++) pr *= qp[i];
+    return pr >= th[n + 1];
+  }
 };
 // round wall time per phase (cudaEvents, ms summed over rounds): verify = the target step, accept = penalties +
 // spec_accept, commit = history / rollback / draft source, draft = the drafter for the next round
@@ -79,6 +117,7 @@ class Spec {
   std::vector<QDraw> qd;
   float* qs = nullptr;  // [slots][ndraft][V] fp32 (allocated on first use: qs_alloc)
   void qs_alloc();
+  SpecRule rule;        // P684's thresholds (the drafter reads them when the patch is on)
 
  private:
   int S_, LR_, ND_, V_;

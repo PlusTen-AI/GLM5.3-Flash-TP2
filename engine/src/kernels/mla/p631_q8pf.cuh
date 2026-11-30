@@ -8,6 +8,11 @@
 //   16 keys in fragment order, then xor 1, xor 2); final o / l, lse = m + log2 l. Scores as k_q8:
 //   qk = (((0 + acc0·(s_q0·s_k0)) + acc1·…) + …), s2 = qk · (log2 e / 16), Q per (head, 128 dims) as k_q8.
 // Deterministic, chunk-size invariant: a row's chain depends on its own list, q and the cache only.
+// P634 (mla_pf8_cpa): the producer fills the ring by warp-wide cp.async instead of TMA row copies (the consumers and
+// every value unchanged: bitwise the base; and no bulk copy → no driver fallback CALL in the kernel, so ptxas keeps
+// setmaxnreg: consumers at 224 registers without spills — the base runs all threads at 168 with 88 B of spills).
+// P635 (mla_pf8_trim, with P634): P's limbs without the redundant clamps, the o rescale skipped when it is × 1 — the
+// same values.
 //
 // Schedule (after P630 / ERNIE P210): persistent CTAs over (row, head pair) items; 384 threads = two groups of 4
 // consumer warps (16 heads each, running free; setmaxnreg 224) + a producer warpgroup (48): the item's list compacted
@@ -44,6 +49,15 @@ struct Smem {
 };
 
 __device__ __align__(16) uint8_t zero_row[RS];  // padding keys of a block's tail: zero codes, zero scales
+
+// P634: 16 B global → shared by cp.async (L2 hint), and the thread's async arrive on a full barrier when its copies land
+__device__ __forceinline__ void cp16(void* dst, const void* src, uint64_t pol) {
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sm(dst)), "l"(src), "l"(pol)
+               : "memory");
+}
+__device__ __forceinline__ void cp_arrive(uint64_t* bar) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(sm(bar)) : "memory");
+}
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
   uint32_t r;
@@ -109,6 +123,15 @@ struct Producer {
   }
 };
 
+// P635: P's two limbs without the ±448 clamps — cvt.satfinite saturates to ±448 itself and |x − hi| is below half an
+// e4m3 step, so for finite x (always: w ≤ 1, finite scales) the codes are p_limbs' bit for bit
+__device__ __forceinline__ void p_limbs_nc(float4 x, uint32_t& hi, uint32_t& lo) {
+  hi = q8::e4m3x4(x.x, x.y, x.z, x.w);
+  const float4 h = q8::e4m3x4_to_f(hi);
+  lo = q8::e4m3x4(__fsub_rn(x.x, h.x), __fsub_rn(x.y, h.y), __fsub_rn(x.z, h.z), __fsub_rn(x.w, h.w));
+}
+
+template <bool CPA, bool TRIM>  // P634 mla_pf8_cpa: the block's rows by warp-wide cp.async (see the producer) · P635
 __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
   extern __shared__ __align__(128) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
@@ -118,7 +141,7 @@ __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
   const int nit = nitem > (int)blockIdx.x ? (nitem - 1 - (int)blockIdx.x) / (int)gridDim.x + 1 : 0;
   if (tid == 0) {
 #pragma unroll
-    for (int b = 0; b < NB; b++) mb_init(&S.full[b], 1), mb_init(&S.empty[b], kCW);
+    for (int b = 0; b < NB; b++) mb_init(&S.full[b], CPA ? kPT + 1 : 1), mb_init(&S.empty[b], kCW);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -129,6 +152,42 @@ __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
     Producer Q;
     Q.pt = tid - kCT, Q.nit = nit, Q.pol = pol_last(), Q.it = 0;
     int ti = 0;
+    if constexpr (CPA) {
+      // P634: a block's 64 rows by 4 warps × 16 rows, a row by one warp-wide cp.async (lane i: bytes 16i … 16i + 15
+      // of the 512 codes; lane r also the row's 16 scale bytes) — coalesced 512-byte requests instead of 64 TMA row
+      // copies; full[b] completes on the 128 threads' async arrives + thread 0's (S.n). Lane l looks up row l & 15 of
+      // the warp's slice for the blocks of parity l >> 4, two blocks ahead of their issue.
+      const int lane = Q.pt & 31, pw = Q.pt >> 5, row = 16 * pw + (lane & 15), par = lane >> 4;
+      for (; Q.it < nit; Q.it++) {
+        Q.compact(P, S);
+        const int ntile = (Q.nk + QT - 1) / QT;
+        const uint8_t* src = par < ntile ? Q.look(P, S, par * QT + row) : zero_row;
+        for (int j = 0; j <= ntile; j++, ti++) {  // the item's blocks, then its end marker
+          const int b = ti % NB;
+          if (ti >= NB) mb_wait(&S.empty[b], ((ti / NB) - 1) & 1);
+          if (j < ntile) {
+            if (Q.pt == 0) S.n[b] = min(QT, Q.nk - j * QT);
+            uint8_t* d = &S.k[b][16 * pw][0];
+            const int sl = 16 * (j & 1);
+#pragma unroll 4
+            for (int x = 0; x < 16; x++, d += RS) {
+              const uint64_t a = (uint64_t(__shfl_sync(0xffffffffu, uint32_t(uint64_t(src) >> 32), sl + x)) << 32) |
+                                 __shfl_sync(0xffffffffu, uint32_t(uint64_t(src)), sl + x);
+              const uint8_t* sr = reinterpret_cast<const uint8_t*>(a);
+              cp16(d + 16 * lane, sr + 16 * lane, Q.pol);
+              if (lane == x) cp16(d + kMlaLat, sr + kMlaLat, Q.pol);
+            }
+            if (par == (j & 1) && j + 2 < ntile) src = Q.look(P, S, (j + 2) * QT + row);
+          } else if (Q.pt == 0) {
+            S.n[b] = 0;
+          }
+          cp_arrive(&S.full[b]);
+          if (Q.pt == 0) mb_arrive(&S.full[b]);
+        }
+        bar_sync(kBarP, kPT);  // (every look of this item done before the next compaction)
+      }
+      return;
+    }
     for (; Q.it < nit; Q.it++) {
       Q.compact(P, S);
       const int ntile = (Q.nk + QT - 1) / QT;
@@ -286,12 +345,15 @@ __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
       // ---- P·V: V chunk c × the group's 16 heads × the block's keys
       {
         const float ag = S.al[grp][g], ag8 = S.al[grp][g + 8];
+        // (P635: o · 1 is o — the rescale skipped when no head of the group's warp raised its max in this block)
+        if (!TRIM || !__all_sync(0xffffffffu, ag == 1.f && ag8 == 1.f)) {
 #pragma unroll
-        for (int D = 0; D < 8; D++) {
-          oE[D][0] = __fmul_rn(oE[D][0], ag), oE[D][1] = __fmul_rn(oE[D][1], ag);
-          oE[D][2] = __fmul_rn(oE[D][2], ag8), oE[D][3] = __fmul_rn(oE[D][3], ag8);
-          oO[D][0] = __fmul_rn(oO[D][0], ag), oO[D][1] = __fmul_rn(oO[D][1], ag);
-          oO[D][2] = __fmul_rn(oO[D][2], ag8), oO[D][3] = __fmul_rn(oO[D][3], ag8);
+          for (int D = 0; D < 8; D++) {
+            oE[D][0] = __fmul_rn(oE[D][0], ag), oE[D][1] = __fmul_rn(oE[D][1], ag);
+            oE[D][2] = __fmul_rn(oE[D][2], ag8), oE[D][3] = __fmul_rn(oE[D][3], ag8);
+            oO[D][0] = __fmul_rn(oO[D][0], ag), oO[D][1] = __fmul_rn(oO[D][1], ag);
+            oO[D][2] = __fmul_rn(oO[D][2], ag8), oO[D][3] = __fmul_rn(oO[D][3], ag8);
+          }
         }
         const int nks = n > 32 ? 2 : 1;
         // v = w · s_k,c of the fragment keys 32ks + 8j + 2t + i (j < 4, i < 2), heads g (0) | g + 8 (1)
@@ -334,7 +396,8 @@ __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
               const float* vv = &v[ks][hh][4 * hf];
               const float4 x = make_float4(__fmul_rn(vv[0], si), __fmul_rn(vv[1], si), __fmul_rn(vv[2], si),
                                            __fmul_rn(vv[3], si));
-              q8::p_limbs(x, ph[ks][2 * hf + hh], pl[ks][2 * hf + hh]);
+              if (TRIM) p_limbs_nc(x, ph[ks][2 * hf + hh], pl[ks][2 * hf + hh]);
+              else q8::p_limbs(x, ph[ks][2 * hf + hh], pl[ks][2 * hf + hh]);
             }
 #pragma unroll
         for (int jh = 0; jh < 2; jh++) {

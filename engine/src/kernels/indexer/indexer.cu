@@ -870,6 +870,8 @@ __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, c
 #include "kernels/indexer/p640_score.cuh"
 #include "kernels/indexer/p641_dsel.cuh"
 #include "kernels/indexer/p643_merge2.cuh"
+#include "kernels/indexer/p645_dec.cuh"
+#include "kernels/indexer/p646_pfsel.cuh"
 
 // tests: the LayerNorm of k_pool / k_ring, warp per row
 __global__ void __launch_bounds__(128) k_knorm(const bf16* __restrict__ kraw, int M, IdxW w, bf16* __restrict__ kn) {
@@ -910,7 +912,7 @@ Plan plan(int M, int max_pos, int rank, int nrank, bool prefill) {
   if (p.sampled) {
     p.st = stride_for(p.nmax);
     p.ldk = round_up(sample_count(p.nmax, p.st), 4);
-    p.ldc = round_up(p.nmax, 2);
+    p.ldc = round_up(p.nmax, 4);  // 16-byte candidate rows (P646 reads them as uint4)
     p.per_row = size_t(p.ldk) * 4 + size_t(p.ldc) * sizeof(IdxCand) + 16;
   } else {
     p.ldl = round_up(p.nmax, kCG);
@@ -949,6 +951,33 @@ void sq_init() {
     return true;
   }();
   (void)done;
+}
+// P645's ring + staged rows + counts: up to 98 KiB
+void sqh_init() {
+  static const bool done = [] {
+    const int b = int(p645::kSmemMax);
+    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    return true;
+  }();
+  (void)done;
+}
+// P645: one decode-kind score pass (okeys) counting the rows' prefixes into gh — about one wave of CTAs (one an SM),
+// tiles of ≤ 8 rows side by side per pool range
+void score_hist(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B,
+                int r0, int rows, IdxCache c, uint32_t* Lk, int ldl, int* gh) {
+  if (imax <= 0 || rows <= 0) return;
+  sqh_init();
+  const int tnm = std::min(rows, p645::kTR);
+  const size_t fixed = size_t(tnm) * (p640::kStage + p645::kHRow);
+  // ring pages: a multiple of 4, so buffer k % np always serves the warp pair (k % 4) that consumed its previous page
+  // (a waiter is never two phases ahead of its mbarrier)
+  const int np = std::min<int>(p645::kNPMax, int((p645::kSmemMax - fixed) / kIdxPage)) & ~3;
+  const int tiles = std::max(B, cdiv(rows, p645::kTR)), rounds = cdiv(imax, p645::kRound);
+  const int R = std::min(255, std::max(1, cdiv(rounds * tiles, sm_count())));  // ≤ 65280 pools a CTA (16-bit counts)
+  const int ppc = p645::kRound * std::min(R, rounds);
+  go(pdl, p645::k_sqb<false>, p645::k_sqb<true>, dim3(cdiv(rows, p645::kTR) + B, cdiv(imax, ppc)), dim3(p645::kNT),
+     fixed + size_t(np) * kIdxPage, s, q8, wq, seqs, B, r0, rows, c, ppc, np, Lk, ldl, gh);
 }
 
 // one score pass over local (or sample / outside-sample) indices [0, imax): the base k_score, or (sq: decode-kind
@@ -1018,8 +1047,11 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
 }
 
 size_t idx_ws_bytes(int rows, int max_pos, int nrank, bool prefill) {
-  size_t m = 0;  // the base's layouts (P641's decode keys, ≤ 4 B a local pool, fit the dense one)
-  for (int r = 0; r < nrank; r++) m = std::max(m, plan(rows, max_pos, r, nrank, prefill).per_row);
+  size_t m = 0;  // the base's layouts; P641's decode keys (+ P645's 8 KiB of counts) a row fit the dense one from
+  for (int r = 0; r < nrank; r++) {  // 12288 local pools on — below (tests' opened gates) the larger of the two
+    const Plan p = plan(rows, max_pos, r, nrank, prefill);
+    m = std::max({m, p.per_row, size_t(round_up(p.nmax, 4)) * 4 + 8192});
+  }
   return m * size_t(std::max(rows, 1));
 }
 
@@ -1032,17 +1064,28 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
   if (sq) sq_init();
   char* w = static_cast<char*>(ws);
   if (sq && patch::on(patch::idx_dec_sel)) {  // P641: okeys at the local index, then a CTA a row
+    const bool hist = patch::on(patch::idx_dec_hist);  // P645
     const int ldk = round_up(nmax, 4);
-    const size_t per_row = size_t(ldk) * 4;
+    const size_t per_row = size_t(ldk) * 4 + (hist ? size_t(p645::kBins) * 4 : 0);
     const int P = int(std::min<size_t>(M, ws_bytes / per_row));
     if (P < 1) qlog::fail("indexer", "workspace %zu B < one row (%zu B)", ws_bytes, per_row);
     uint32_t* Lk = reinterpret_cast<uint32_t*>(w);
+    int* gh = reinterpret_cast<int*>(w + size_t(P) * ldk * 4);  // P645: [P][2048] counts
+    const int cap = g_cap > 0 ? std::min(g_cap, p641::kCap) : p641::kCap;
     for (int r0 = 0; r0 < M; r0 += P) {
       const int rows = std::min(P, M - r0);
+      IdxCand* o = cand + (size_t)r0 * kIdxList;
+      if (hist) {
+        go(pdl, p645::k_hzero<false>, p645::k_hzero<true>, dim3(rows), dim3(256), 0, s, gh);
+        score_hist(nmax, pdl, s, q8, wq, seqs, B, r0, rows, c, Lk, ldk, gh);
+        go(pdl, p641::k_dsel<false, true>, p641::k_dsel<true, true>, dim3(rows), dim3(p641::kNT), 0, s, Lk, ldk, seqs,
+           B, r0, c, o, cap, (const int*)gh);
+        continue;
+      }
       score<1>(nmax, true, pdl, s, q8, wq, seqs, B, r0, rows, c, 1, nullptr, Lk, ldk, nullptr, nullptr, nullptr,
                nullptr, 0);
-      go(pdl, p641::k_dsel<false>, p641::k_dsel<true>, dim3(rows), dim3(p641::kNT), 0, s, Lk, ldk, seqs, B, r0, c,
-         cand + (size_t)r0 * kIdxList, g_cap > 0 ? std::min(g_cap, p641::kCap) : p641::kCap);
+      go(pdl, p641::k_dsel<false>, p641::k_dsel<true>, dim3(rows), dim3(p641::kNT), 0, s, Lk, ldk, seqs, B, r0, c, o,
+         cap, (const int*)nullptr);
     }
     return;
   }
@@ -1051,6 +1094,7 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
   if (P < 1) qlog::fail("indexer", "workspace %zu B < one row (%zu B)", ws_bytes, p.per_row);
   if (p.sampled) {
     const bool app = patch::on(patch::idx_sample_once) && p.st > 1;  // P642
+    const bool pfsel = patch::on(patch::idx_pf_sel);                 // P646
     uint64_t* T0 = reinterpret_cast<uint64_t*>(w);
     int* cnt = reinterpret_cast<int*>(w + size_t(P) * 8);
     uint32_t* ck = reinterpret_cast<uint32_t*>(w + size_t(P) * 16);
@@ -1061,14 +1105,20 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
       const int rows = std::min(P, M - r0);
       score<1>(ns, false, pdl, s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr, nullptr,
                nullptr, 0);
-      k_t0<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt, ck, cg, p.ldc, app ? 1 : 0);
+      if (pfsel)  // P646
+        p646::k_t0s<<<rows, p646::kNT, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt, ck, cg, p.ldc, app ? 1 : 0);
+      else
+        k_t0<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt, ck, cg, p.ldc, app ? 1 : 0);
       if (app)
         score<2, true>(ns_count(p.nmax, p.st), false, pdl, s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0,
                        T0, cnt, ck, cg, p.ldc);
       else
         score<2>(p.nmax, false, pdl, s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
                  p.ldc);
-      k_csel<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
+      if (pfsel)
+        p646::k_csels<<<rows, p646::kNT, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
+      else
+        k_csel<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
     }
     return;
   }

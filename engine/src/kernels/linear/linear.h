@@ -41,6 +41,7 @@ struct Lin {
   uint32_t* pk_xo = nullptr;   // device: per tile first exception [npad/16 + 1]
   uint32_t* pk_x = nullptr;    // device: exceptions (kb, lane, slot, exact high byte), sorted per tile
   int pk_nx = 0;               // exceptions in pk_x
+  bool dec12 = false;          // P679: the 12-bit copy is for decode only — M > 64 reads the bf16 copy (not P098)
 };
 
 // pack12 modes of lin_upload / lin_make (bf16 only): no 12-bit copy · both copies (P013) · the 12-bit copy only (P097 /

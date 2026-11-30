@@ -2,19 +2,21 @@
 """test_indexer.py — the indexer family (kernels/indexer: head weights, query rotation, LayerNorm + pooling + ring,
 scores, local selection, rank merge + expand) on random data (no checkpoint needed).
   python3 engine/tests/test_indexer.py            # the three checks
-  python3 engine/tests/test_indexer.py --time     # ms vs floor, base (P640–P643 off) → patches (defaults), one run:
-                                                  # decode M 1 · verify 6 · c=4 24 (4 × 6) · mid 64 (4 × 16) · prefill 4096
+  python3 engine/tests/test_indexer.py --time     # ms vs floor at 128K and 1M, one run: before (P640–P643) →
+                                                  # + P645 P646 at decode M 1 · verify 3 · c=4 12 (4 × 3) ·
+                                                  # mid 64 (4 × 16) · prefill 4096
 Checks (one each):
   1. exactness: pooled keys (bytes + scales) and the query's e4m3 rows / scales / scaled head weights bit for bit
      against upstream's Triton kernels (copied below from vllm main @1b9e16f glm5next/nvidia/ops/kpool_compress.py,
      Apache-2.0) and its head-weight scaling (common/attention.py); scores vs exact e4m3 dots
      in the fixed head tree (bitwise count, max rel err); the token lists == torch's top-512 of the engine's scores
      by (higher score, lower pool) + the tail, on one rank and on the 2-rank split + merge, dense and sampled paths,
-     with an all-tie row; with this family's patches (P640 score, P641 decode select, P642 sample once, P643 merge;
-     their long-context / row-count gates opened) on and off — scores bitwise P640 == base, every list == the
-     reference in both states, P641 also with a small member cap (its refinement and tie branches).
+     with an all-tie row; with this family's patches (P640 score, P641 / P645 decode select, P642 sample once, P643
+     merge, P646 prefill select; their long-context / row-count gates opened) on and off — scores bitwise P640 ==
+     base, every list == the reference in both states, P641 + P645 also with a small member cap (its refinement and
+     tie branches).
   2. batch invariance: a mixed decode batch (2 sequences, verify blocks) vs every row alone: lists bitwise
-     (with the patches: P641's path).
+     (with the patches: P641 + P645's path).
   3. prefill chunk split: one chunk vs two (split mid-pool, on the 2-rank cache): pooled cache + ring bitwise, the
      second chunk's lists == the same rows of the one-chunk run."""
 import argparse
@@ -34,7 +36,7 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--time", action="store_true")
-ap.add_argument("--ctx", default="8,128,1024", help="timing contexts, K tokens")
+ap.add_argument("--ctx", default="128,1024", help="timing contexts, K tokens")
 ap.add_argument("--ws-mb", type=int, default=1024, help="timing: idx_select workspace MiB")
 a = ap.parse_args()
 m = ext.load("indexer", ["src/kernels/indexer/indexer.cu", "src/model/patches.cc"], log=os.environ.get("G53_BUILD_LOG"))
@@ -45,7 +47,7 @@ TOP, LD, PAGE = 512, 2056, 8448
 PERM = torch.tensor(m.perm(), device=dev)  # byte position of each dim: natural = mma[..., PERM]
 
 
-MINE = ("idx_score_sq", "idx_dec_sel", "idx_sample_once", "idx_merge2")  # P640–P643
+MINE = ("idx_score_sq", "idx_dec_sel", "idx_sample_once", "idx_merge2", "idx_dec_hist", "idx_pf_sel")  # P640–P646
 
 
 def patches(on):
@@ -459,32 +461,27 @@ def rand_cache(slots, pools, rank, nrank):
     return pl, rg
 
 
+NEW = ("idx_dec_hist", "idx_pf_sel")  # this batch (P645–P646)
+STATES = {"before": (), "new": NEW}  # P640–P643 on in both
+
+
+def state(name):
+    patches(True)
+    for n in NEW:
+        m.set_patch(n, n in STATES[name])
+
+
 def timing():
     W = rand_w()
     ws = torch.zeros(a.ws_mb << 20, dtype=torch.uint8, device=dev)
     print("[time] per rank (rank 0 of 2), ms (median of 5, L2 flushed) vs floor = max(bytes / 273 GB/s, FLOPs / 204 TFLOPS);"
-          " base = P640–P643 off → patches = defaults")
-    for M in (1, 6, 24, 64, 4096):
-        x = torch.randn(M, 4096, device=dev).bfloat16()
-        q = torch.randn(M, 32, 128, device=dev).bfloat16()
-        kr, gt = torch.randn(M, 128, device=dev).bfloat16(), torch.randn(M, 128, device=dev).bfloat16()
-        hw = m.weights(x, W)
-        pl, rg = new_cache(2, 0, 1, 8192)
-        sq = seqs_t([0, 16384, 0, M])
-        tw = timed(lambda: m.weights(x, W))
-        tq = timed(lambda: m.query(q, hw))
-        tp = timed(lambda: m.kpool(kr, gt, sq, W, pl, rg, 0, 2))
-        fb = (M * 4096 * 2 + 32 * 4096 * 2) / BW * 1e3
-        print(f"  prep M {M:5d}: weights {tw:.4f} (floor {fb:.4f}) · query {tq:.4f} · kpool {tp:.4f} ms")
-    dec = [("decode M 1", 1, 1, False), ("verify M 6", 1, 6, False), ("c=4 M 24 (4 seq × 6)", 4, 6, False)]
-    big = [("mid M 64 (4 seq × 16)", 4, 16, False), ("prefill 4096", 1, 4096, True)]
+          " select: before (P640–P643) → +P645 +P646")
+    cases = [("decode M 1", 1, 1, False), ("verify M 3", 1, 3, False), ("c=4 M 12 (4 seq × 3)", 4, 3, False),
+             ("mid M 64 (4 seq × 16)", 4, 16, False), ("prefill 4096", 1, 4096, True)]
     for ck in (int(c) for c in a.ctx.split(",")):
         C = ck * 1024
         U = C // 4
         nloc = local_count(U, 0, 2)
-        cases = dec + (big if ck >= 64 else [])
-        if ck >= 1024:
-            cases = [c for c in cases if c[1] == 1 or c[0].startswith("mid")]
         for name, nseq, n, pf in cases:
             caches = [rand_cache(nseq, U, r, 2) for r in (0, 1)]
             M = nseq * n
@@ -495,27 +492,24 @@ def timing():
             need = m.ws_bytes(M, C - 1, 2, pf)
             passes = -(-need // ws.numel())
             pl, rg = caches[0]
+            sel = lambda: m.select(q8, wq, seqs, C - 1, pf, pl, rg, 0, 2, ws)  # noqa: E731
             t = {}
-            for on in (False, True):
-                patches(on)
-                t[on] = timed(lambda: m.select(q8, wq, seqs, C - 1, pf, pl, rg, 0, 2, ws))
+            for st in STATES:
+                state(st)
+                t[st] = timed(sel)
+            state("new")
             c1 = m.select(q8, wq, seqs, C - 1, pf, caches[1][0], caches[1][1], 1, 2, ws)
-            c0 = m.select(q8, wq, seqs, C - 1, pf, pl, rg, 0, 2, ws)
+            c0 = sel()
             cs = torch.stack([c0, c1]).contiguous()
-            t_mrg = {}
-            for on in (False, True):
-                patches(on)
-                t_mrg[on] = timed(lambda: m.merge(cs, seqs))
-            patches(True)
+            tm = timed(lambda: m.merge(cs, seqs))
             # floor: this rank's keys of every sequence (+ q8, wq), the rows' MMA work (pools each row sees)
             pools_row = [local_count((C - n + i + 1) // 4, 0, 2) for i in range(n)]
             flops = nseq * sum(pools_row) * 32 * 128 * 2
             byts = nseq * nloc * 132 + M * (4096 + 128)
             fl = max(byts / BW, flops / TF) * 1e3
-            print(f"  {ck:5d}K {name:22s}: select {t[False]:8.3f} → {t[True]:8.3f} + merge {t_mrg[False]:.3f} → "
-                  f"{t_mrg[True]:.3f} ms · floor {fl:8.3f} ({'mem' if byts / BW >= flops / TF else 'mma'}; "
-                  f"{byts / 1e6:.1f} MB, {flops / 1e9:.1f} GFLOP) · ratio {(t[False] + t_mrg[False]) / fl:.2f} → "
-                  f"{(t[True] + t_mrg[True]) / fl:.2f}"
+            print(f"  {ck:5d}K {name:22s}: select {t['before']:7.3f} → {t['new']:7.3f} + merge "
+                  f"{tm:.3f} ms · floor {fl:7.3f} ({'mem' if byts / BW >= flops / TF else 'mma'}; {byts / 1e6:.1f} MB, "
+                  f"{flops / 1e9:.1f} GFLOP) · ratio {(t['before'] + tm) / fl:.2f} → {(t['new'] + tm) / fl:.2f}"
                   + (f" · {passes} passes" if passes > 1 else ""))
             del caches, cs, c0, c1
             torch.cuda.empty_cache()

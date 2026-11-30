@@ -312,9 +312,13 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
       if (join[i] >= 0) joins_at[join[i]].push_back(i);
       else if (join[i] == -1) end_joins[part[fork[i]]].push_back(i);
     }
+  std::vector<char> con(N, 0);  // the collectives this plan issues (PColl::on)
+  for (int i = 0; i < N; i++) {
+    const PColl& c = insts_[i].op->coll;
+    con[i] = c.kind != PColl::kNone && (!c.on || c.on());
+  }
   std::vector<int> nxt(N + 1, -1);  // the next main call at or after a position
-  for (int i = N - 1; i >= 0; i--)
-    nxt[i] = !sid[i] && (insts_[i].op->run || insts_[i].op->coll.kind != PColl::kNone) ? i : nxt[i + 1];
+  for (int i = N - 1; i >= 0; i--) nxt[i] = !sid[i] && (insts_[i].op->run || con[i]) ? i : nxt[i + 1];
   auto pdl = [&](int i) { return i >= 0 && insts_[i].op->pdl && insts_[i].op->pdl(M); };
   std::vector<int> ev(N, -1);
   std::vector<char> evf(kEvents, 1);
@@ -348,7 +352,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
       const Inst& in = insts_[pos];
       if (in.layer != layer) it.push_back(It{It::kLayer, pos, 0, 0, -1, 0, in.layer}), layer = in.layer;
       if (in.op->run) it.push_back(It{It::kRun, pos, 0, M, -1, 0});
-      if (in.op->coll.kind == PColl::kNone) continue;
+      if (!con[pos]) continue;
       if (m.l2pf) {  // the weights read next, up to the second collective after this one, inside this part
         std::vector<L2Range> r, w;
         int seen = 0;
@@ -360,7 +364,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
             for (const L2Range& x : w)
               if (x.p && x.bytes && int(r.size()) < kL2pfMax) r.push_back(x);
           }
-          if (insts_[j].op->coll.kind != PColl::kNone) seen++;
+          if (con[j]) seen++;
         }
         if (!r.empty()) {
           P->pf.push_back(std::move(r));

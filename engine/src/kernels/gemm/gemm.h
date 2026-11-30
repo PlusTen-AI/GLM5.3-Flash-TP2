@@ -50,6 +50,7 @@
 //   side-stream safe (state only in the caller's GemmWs, one per stream).
 // - Mid: weights from DRAM once across row tiles (a weight block's token tiles are adjacent CTAs). Per-shape winner
 //   table: not yet (one rule: MT 32 at ≤ 64 rows, 64 above).
+// - Prefill MXFP8 W8A8 (P624): ERNIE P103's inner loop (3 stages of 64 k, scale words in registers a group ahead).
 // - Prefill: 128×128 / 128×64 / 256×64 tiles, 3–4-stage cp.async pipelines, grouped raster, group chaining (chain =
 //   true: the activation before griddepcontrol.wait, the wait before the store), lanes-friendly (no collectives).
 // - Tests: per regime vs torch, rows alone == batched (dec), chunk invariance (prefill). [test scope: brief]
@@ -80,9 +81,13 @@ constexpr int kGemmMaxParts = 3;      // weights on one activation in one launch
 // One weight on this rank, packed for the kernels (both kinds read the same copy):
 //   w: [npad/16][k/32][512 B] — 16-row tile T, k32 block kb, lane (g = lane>>2, t = lane&3) 16 B:
 //      mxfp8: row 16T+g k 32kb+8t … +7 ‖ row 16T+g+8 same k (kernels/linear's MXFP8 layout)
+//      mxfp8_a8: the m16n8k32 A operand a0 … a3 = row 16T+g k 32kb+8t … +3 | row 16T+g+8 same | row 16T+g k
+//             32kb+8t+4 … +7 | row 16T+g+8 same (fmt_mxfp8_a8's slot permutation, in the MMA's register order)
 //      fp8b : row 16T+g k 4t … | row 16T+g+8 k 4t … | row 16T+g k 16+4t … | row 16T+g+8 k 16+4t … (the m16n8k32 A
 //             fragment a0 … a3)
 //   s: mxfp8 [npad/16][k/32][16 B] ue8m0 (byte 2g = row 16T+g, 2g+1 = row 16T+g+8);
+//      mxfp8_a8 [npad/16][k/128][16 rows][4 k32 blocks] ue8m0 (a lane's row, 4 blocks: one 32-bit word; still 16 B a
+//      tile a k32 block, a tile's scales contiguous from any 128-k boundary);
 //      fp8b  [npad/16][k/128] fp32 (the tile's 128-row block scale; a tile never straddles a block)
 //   glu: n = 2d rows [gate d ‖ up d] packed per 64-row block b as gate rows 32b … 32b+31 then up rows 32b … 32b+31
 //        (so a decode CTA's block, a prefill tile, holds both halves of its output features)

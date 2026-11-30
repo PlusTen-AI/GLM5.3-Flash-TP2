@@ -232,7 +232,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         const uint4 wa = wr[hh * 4 + i];
         if (kb + kD < nkb) wr[hh * 4 + i] = ldg_stream(wt + (size_t)(kb + kD) * 32);
         uint32_t sc = 0;
-        if constexpr (P::WSB > 0) sc = *reinterpret_cast<const uint16_t*>(wsc + kb * P::WSB + 2 * g);
+        if constexpr (P::WSB > 0) sc = P::wsc(wsc, kb);
         const typename P::AF A = P::a_frag(wa, sc);
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)

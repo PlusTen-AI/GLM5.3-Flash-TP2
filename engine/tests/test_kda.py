@@ -5,15 +5,15 @@
 
 check: (1) correctness — dec rows vs the torch recurrence (upstream fused_recurrent_kda order), verify + pending commit == plain dec
            (bitwise), prefill vs the torch chunk mirror (FlashKDA / b12x rounding points) and vs the fp32 recurrence;
-           P660 / P661 (warp-specialized prefill, V 1 / V 2) == the base prefill kernel bitwise (5 sequences incl.
-           partial / short tiles);
+           P660 / P661 / P662 (warp-specialized prefill, V 1 / V 2 / V 3) == the base prefill kernel bitwise (5
+           sequences incl. partial / short tiles);
        (2) batch invariance — verify of 16 sequences × 4 rows with 2 pending rows each == each sequence alone (bitwise);
        (3) prefill chunk split 1024 + 3072 == one call of 4096 (bitwise), and (4) snapshot after 1024 → restore → the
            same 3072 rows again == the first time (bitwise).
 perf:  µs per call (CUDA graph of ≤ 10 back-to-back calls, states cycled from DRAM) vs the floor (bytes / 273 GB/s,
        FLOPs / 90 TFLOPS as tools/floor.py): verify B 1 × 6, B 4 × 6 and B 16 × 4 rows (4 pending each), prefill T 4096
-       (base kernel, P660 V 1, P661 V 2).
-ws:    the P660 / P661 run: (1)'s P660 / P661 == base check, (3) and (4) on the default variant, perf.
+       (base kernel, P661 V 2, P662 V 3).
+ws:    the warp-specialized run: (1)'s P660 / P661 / P662 == base check, (3) and (4) on the default variant, perf.
 """
 import os
 import sys
@@ -238,7 +238,7 @@ def check_correct(gen, w):
 
 
 def check_ws(gen, w):
-    """P660 V 1 and P661 V 2 == the base prefill kernel: core, o (pre-norm), S, conv state bitwise"""
+    """P660 V 1, P661 V 2 and P662 V 3 == the base prefill kernel: core, o (pre-norm), S, conv state bitwise"""
     lens = [2, 300, 17, 33, 1]
     starts = [0]
     for n in lens:
@@ -249,9 +249,10 @@ def check_ws(gen, w):
         rand_state(bl, i, gen)
     bl0 = bl.clone()
     outs = []
-    for ws, ws2 in ((False, False), (True, False), (True, True)):
+    for ws, ws2, ws3 in ((False, False, False), (True, False, False), (True, True, False), (True, True, True)):
         mod().set_patch("kda_pf_ws", ws)
         mod().set_patch("kda_pf_ws2", ws2)
+        mod().set_patch("kda_pf_ws3", ws3)
         b2 = bl0.clone()
         qkv, beta, g, z = x
         core = torch.empty(qkv.shape[0], P, dtype=BF, device=dev)
@@ -260,7 +261,7 @@ def check_ws(gen, w):
         outs.append((core, o, b2))
     defaults()
     ok = True
-    for name, out in (("P660 V 1", outs[1]), ("P661 V 2", outs[2])):
+    for name, out in (("P660 V 1", outs[1]), ("P661 V 2", outs[2]), ("P662 V 3", outs[3])):
         ok &= report(f"{name} == base prefill", all(same(a, b) for a, b in zip(outs[0], out)),
                      f"sequences {lens}: core, o, S, conv state bitwise")
     return ok
@@ -269,6 +270,7 @@ def check_ws(gen, w):
 def defaults():
     mod().set_patch("kda_pf_ws", True)
     mod().set_patch("kda_pf_ws2", True)
+    mod().set_patch("kda_pf_ws3", True)
 
 
 def check_batch(gen, w):
@@ -330,12 +332,13 @@ def perf(gen, w):
     for name, args, fl, ws in (("verify B 1 × 6 rows (4 pending)", (0, 1, 6, 4, 34, 10), floor_dec(1, 6, 4), None),
                                ("verify B 4 × 6 rows (4 pending)", (0, 4, 6, 4, 9, 10), floor_dec(4, 6, 4), None),
                                ("verify B 16 × 4 rows (4 pending)", (0, 16, 4, 4, 4, 10), floor_dec(16, 4, 4), None),
-                               ("prefill T 4096 (1 seq), base", (1, 1, 4096, -1, 1, 10), floor_pre(4096), (0, 0)),
-                               ("prefill T 4096 (1 seq), P660 V 1", (1, 1, 4096, -1, 1, 10), floor_pre(4096), (1, 0)),
-                               ("prefill T 4096 (1 seq), P661 V 2", (1, 1, 4096, -1, 1, 10), floor_pre(4096), (1, 1))):
+                               ("prefill T 4096 (1 seq), base", (1, 1, 4096, -1, 1, 10), floor_pre(4096), (0, 0, 0)),
+                               ("prefill T 4096 (1 seq), P661 V 2", (1, 1, 4096, -1, 1, 10), floor_pre(4096), (1, 1, 0)),
+                               ("prefill T 4096 (1 seq), P662 V 3", (1, 1, 4096, -1, 1, 10), floor_pre(4096), (1, 1, 1))):
         if ws is not None:
             mod().set_patch("kda_pf_ws", bool(ws[0]))
             mod().set_patch("kda_pf_ws2", bool(ws[1]))
+            mod().set_patch("kda_pf_ws3", bool(ws[2]))
         us = mod().bench(*args)
         rows.append((name, us, fl))
         print(f"[kda] {name}: {us:8.1f} µs · floor {fl:7.1f} µs · ×{us / fl:.2f}", flush=True)
