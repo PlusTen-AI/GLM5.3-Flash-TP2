@@ -41,6 +41,9 @@ struct Part {
   int ldy;
   const bf16* e;
   int lde;
+  uint8_t* q;  // P623 (epi kEpiGluQ in the kernel): the group's last CTA quantizes y's rows into q / qs
+  void* qs;
+  int ldq;
 };
 struct Args {
   Part p[kGemmMaxParts];
@@ -54,6 +57,8 @@ struct Args {
   int ringb;  // bytes of the ring / whole-range area (≥ the partial tile)
   int pfn;    // k32 blocks a warp prefetched into L2 after the wait
   float lim;
+  int* cnt;   // P623: GluQ group tickets [H][cntld] (zero between calls)
+  int cntld;
 };
 
 // ring stages a launch (WHOLE: every group resident)
@@ -297,6 +302,52 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
     }
   }
   if (clu) cg::this_cluster().sync();  // every rank's partial tile stays until all have read it
+  if constexpr (P::kActQ) {
+    if (P_.epi == kEpiGluQ) {  // P623: the group's bf16 SwiGLU rows are in y; its last CTA (ticket) quantizes them
+      constexpr int G = P::kActMx ? 32 : 128, BPG = G / 32, CL = G / 8;  // features, blocks, lanes a group
+      int& last = *reinterpret_cast<int*>(sm);  // (the partial tile is dead: every rank has read it)
+      const int grp = blk / BPG;
+      int* cp = a.cnt + h * a.cntld + grp;
+      __threadfence();
+      __syncthreads();
+      if (tid == 0) {
+        last = atomicAdd(cp, 1) == BPG * S - 1;
+        if (last) *cp = 0;  // no other CTA of this launch takes this ticket again
+      }
+      __syncthreads();
+      if (!last) return;
+      __threadfence();
+      const bf16* yb = reinterpret_cast<const bf16*>(P_.y);
+      for (int i0 = 0; i0 < Mv * CL; i0 += 128) {  // a lane: 8 features of a row, CL lanes a row (whole warps)
+        const int i = i0 + tid, m = i / CL, c = i - m * CL, tok = t0 + m;
+        const bool ok = m < Mv;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (ok) v = __ldcg(reinterpret_cast<const uint4*>(yb + (size_t)tok * P_.ldy + grp * G + c * 8));
+        const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+        float f[8], mx = P::kActMx ? 0.f : kQEps;
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          f[2 * e] = __uint_as_float(w4[e] << 16), f[2 * e + 1] = __uint_as_float(w4[e] & 0xffff0000u);
+          mx = fmaxf(mx, fmaxf(fabsf(f[2 * e]), fabsf(f[2 * e + 1])));
+        }
+#pragma unroll
+        for (int o = CL / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        uint32_t q0 = 0, q1 = 0;
+        if constexpr (P::kActMx) {
+          const uint32_t sb = mx_scale(mx);
+#pragma unroll
+          for (int e = 0; e < 4; e++) q0 |= mx_q(f[e], sb) << (8 * e), q1 |= mx_q(f[4 + e], sb) << (8 * e);
+          if (ok && c == 0) reinterpret_cast<uint8_t*>(P_.qs)[(size_t)tok * (P_.ldq >> 5) + grp] = uint8_t(sb);
+        } else {
+          const float sc = act_scale(mx);
+#pragma unroll
+          for (int e = 0; e < 4; e++) q0 |= act_q(f[e], sc) << (8 * e), q1 |= act_q(f[4 + e], sc) << (8 * e);
+          if (ok && c == 0) reinterpret_cast<float*>(P_.qs)[(size_t)tok * (P_.ldq >> 7) + grp] = sc;
+        }
+        if (ok) *reinterpret_cast<uint2*>(P_.q + (size_t)tok * P_.ldq + grp * G + c * 8) = make_uint2(q0, q1);
+      }
+    }
+  }
 }
 
 }  // namespace gdec

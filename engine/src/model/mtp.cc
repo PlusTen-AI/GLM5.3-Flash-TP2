@@ -11,10 +11,17 @@
 //   chain  (B rows, k = 1 … ndraft − 1) embed(d_k) → AR → eh_in (g) → eh_proj → input norm → q_a → q_a norm → q_b →
 //          absorb → MLA on the shared list → v-up → o → AR → add + norm → MoE → AR → add + norm → head → AG → sample
 // feed() runs the front alone (prefill kind), in passes of MtpCfg::feed_rows rows.
+// Patches (patches.def, scheduling only — the same kernels on the same operands): P680 mtp_pdl (kernels/dhead launched
+// as programmatic dependents), P681 mtp_l2pf (window w of pfc: right before a collective the side stream pfs prefetches
+// into L2 what the chain reads next — W0 logits gather → eh_proj, W1 u gather → q_a, W2 q gather → W_UV + o, W3 o AR →
+// shared gate / up, W4 MoE AR → the head, W5 candidates gather → W_UK; joined at the forward's end), P682 mtp_qs_side
+// (each step's q rows into spec.qs on the side stream cps inside the graph instead of copies after it), P683
+// mtp_graph_parts (the draft graph as two: the front, then the rest — the second's launch under the first's work).
 #include "model/mtp.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -102,6 +109,8 @@ GemmLin view(const GemmLin& L, int r0, int n) {  // rows r0 … r0 + n − 1 of 
   return v;
 }
 
+constexpr int kPfWin = 6, kPfCfg = kPfWin + 2;  // P681: windows, then delay (µs) and rate (GB/s)
+
 // device inputs of a call (StepInputs block order)
 enum { I_IDS, I_POS, I_RSLOT, I_HP, I_SEQA, I_SEQL, I_LROW, I_LSLOT, I_TEMP, I_TOPK, I_TOPP, I_MINP, I_SEED, I_CTR, I_N };
 
@@ -164,6 +173,16 @@ struct Mtp::Impl {
   int* htok = nullptr;  // pinned [ND][S]
   GemmWs ws;
   moe::MoeScratch* msc = nullptr;
+  // P681 mtp_l2pf: paced L2 prefetches of the next weights on a side stream while the chain waits on a collective
+  cudaStream_t pfs = nullptr;
+  cudaEvent_t pf_fork = nullptr, pf_done = nullptr;
+  bool pf_on = false, pf_out = false;
+  // P682 mtp_qs_side: the q rows into core/spec's qs inside the graph, each step's on a side stream
+  cudaStream_t cps = nullptr;
+  cudaEvent_t qs_fork = nullptr, qs_done = nullptr;
+  float* qs_dst = nullptr;  // spec.qs this call (null: the rows are copied after the graph, as the base)
+  bool qs_out = false;
+  double pfc[kPfCfg] = {12, 3, 9, 3, 3, 4, 2, 230};  // window MiB (W0 … W5), delay µs, GB/s — G53_MTP_L2PF overrides
   StepInputs in;
   GraphCache graphs;
   cudaEvent_t ev0, ev1;
@@ -187,10 +206,58 @@ struct Mtp::Impl {
   void back(int B, bool sel, int bucket);
   void chain_step(int k, int B);
   void head_step(int k, int B);
-  void forward(int M, int B, bool sel, int bucket);
-  void eh_fwd(int M, bf16* u) {  // u [M][4096] = eh_proj(X8): whole, or this rank's columns + the row gather
+  void forward(int M, int B, bool sel, int bucket, int part = -1);
+  // P681: window w's prefetch of the ranges (in order, up to its budget) — forked from main here, joined at the end
+  void pf(int w, const std::vector<L2Range>& r) {
+    if (!pf_on || pfc[w] <= 0) return;
+    CUDA_CHECK(cudaEventRecord(pf_fork, st()));
+    CUDA_CHECK(cudaStreamWaitEvent(pfs, pf_fork, 0));
+    size_t budget = size_t(pfc[w] * 1048576.0);
+    for (size_t i = 0; i < r.size() && budget >= 16; i += kL2pfMax) {  // l2_prefetch takes ≤ kL2pfMax ranges a launch
+      const int n = int(std::min<size_t>(kL2pfMax, r.size() - i));
+      size_t b = 0;
+      for (int j = 0; j < n; j++) b += r[i + j].bytes;
+      l2_prefetch(r.data() + i, n, budget, i ? 0 : (long long)(pfc[kPfWin] * 1e3), pfc[kPfWin + 1], pfs);
+      budget -= std::min(budget, b);
+    }
+    pf_out = true;
+  }
+  // kv_b's W_UK (vup: W_UV) rows of the 32 heads: rows 512h (+ 256) … + 255 of the e4m3 copy and their scales
+  std::vector<L2Range> kvb_half(bool uv) const {
+    std::vector<L2Range> r;
+    for (int h = 0; h < kHeads; h++) {
+      const size_t row = size_t(512) * h + (uv ? 256 : 0);
+      if (kv8) r.push_back(L2Range{kvb8 + row * kMlaLat, size_t(256) * kMlaLat});
+      else r.push_back(L2Range{kvb + row * kMlaLat, size_t(256) * kMlaLat * 2});
+    }
+    if (kv8) r.push_back(L2Range{kvbs, size_t(kHeads) * 512 * (kMlaLat / 32)});
+    return r;
+  }
+  void pf_join() {
+    if (pf_out) {
+      CUDA_CHECK(cudaEventRecord(pf_done, pfs));
+      CUDA_CHECK(cudaStreamWaitEvent(st(), pf_done, 0));
+      pf_out = false;
+    }
+    if (qs_out) {
+      CUDA_CHECK(cudaEventRecord(qs_done, cps));
+      CUDA_CHECK(cudaStreamWaitEvent(st(), qs_done, 0));
+      qs_out = false;
+    }
+  }
+  static L2Range wr(const GemmLin& L) { return L2Range{L.w, size_t(L.npad) * L.k}; }
+  static L2Range sr(const GemmLin& L) { return L2Range{L.s, size_t(L.npad) * L.k / 32}; }  // MXFP8 scales
+  static L2Range lr(const Lin& L) {  // a bf16 Lin's decode weights: the P013 12-bit copy when it has one
+    return L.pk ? L2Range{L.pk, size_t(L.npad / 16) * (L.k / 32) * 768} : L2Range{L.w, size_t(L.npad) * L.k * 2};
+  }
+  L2Range head_w() const {
+    return head == kMtpHeadNvfp4 && lmq.w ? L2Range{lmq.w, size_t(lmq.npad) * lmq.k / 2} : wr(*sh.lm_head);
+  }
+  // u [M][4096] = eh_proj(X8): whole, or this rank's columns + the row gather (P681 window 1: next, the q_a weights)
+  void eh_fwd(int M, bf16* u, const GemmLin& next) {
     if (!ehs) return lin_forward(eh, X8, u, M, st());
     lin_forward(eh_h, X8, UH, M, st());
+    pf(1, {wr(next), sr(next)});  // the q_a (‖ kv_a) weights
     const AgPiece pc{UH, u, (long long)kH, (long long)kH * 2, 0, (long long)kH, kH};
     sh.comm->gather_rows(&pc, 1, M, st(), false);
   }
@@ -236,6 +303,13 @@ Mtp::Mtp(const MtpCfg& c, const MtpShared& sh) : p_(std::make_unique<Impl>()) {
              S * 4, S * 8, ND * S * 8});
   CUDA_CHECK(cudaEventCreate(&P.ev0));
   CUDA_CHECK(cudaEventCreate(&P.ev1));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&P.pfs, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&P.cps, cudaStreamNonBlocking));
+  CUDA_CHECK(cudaEventCreateWithFlags(&P.qs_fork, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&P.qs_done, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&P.pf_fork, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&P.pf_done, cudaEventDisableTiming));
+  if (const char* e = std::getenv("G53_MTP_L2PF"); e && *e) parse_list(e, P.pfc, kPfCfg);
   P.wkb = b;
 }
 
@@ -261,6 +335,9 @@ Mtp::~Mtp() {
   if (P.msc) moe::moe_scratch_free(P.msc);
   P.in.destroy();
   cudaEventDestroy(P.ev0), cudaEventDestroy(P.ev1);
+  cudaEventDestroy(P.pf_fork), cudaEventDestroy(P.pf_done), cudaEventDestroy(P.qs_fork), cudaEventDestroy(P.qs_done);
+  if (P.pfs) cudaStreamDestroy(P.pfs);
+  if (P.cps) cudaStreamDestroy(P.cps);
 }
 
 // ---- load ------------------------------------------------------------------------------------------------------------
@@ -464,10 +541,11 @@ void Mtp::Impl::front(int M, int B, bool full, int kind) {
   cudaStream_t s = st();
   dhead::embed(sh.embed, sh.vocab_off, sh.vocab_rows, at<int>(I_IDS), at<int>(I_POS), M, E, s);
   MTP_CHK(s, "mtp.embed");
+  pf(0, {lr(ehs ? eh_h : eh)});  // P681 window 0: the eh_proj weights
   ar(E, size_t(M) * kH);
   MTP_CHK(s, "mtp.embed_ar");
   dhead::eh_in(E, at<const bf16*>(I_HP), nullptr, 0, enorm, hnorm, M, X8, s);
-  eh_fwd(M, U);
+  eh_fwd(M, U, full ? qkva : kva_v);
   MTP_CHK(s, "mtp.eh");
   dhead::rmsnorm(U, kH, nullptr, in_norm, kH, M, XN, kH, s);
   if (full) {
@@ -491,12 +569,19 @@ void Mtp::Impl::head_step(int k, int B) {
   else gemm(kGemmDec, GemmOut{sh.lm_head, LH, VH, kEpiF32}, GemmAct{g, kH}, B, ws, s);
   MTP_CHK(s, "mtp.head");
   float* lf = LF + size_t(k) * S * V;
+  if (k + 1 < nd_run) pf(0, {lr(ehs ? eh_h : eh)});  // P681 window 0 (logits gather, sampling, embedding): the next eh_proj
   const AgPiece pc{LH, lf, (long long)VH * 4, (long long)V * 4, 0, (long long)VH * 4, VH * 4};
   sh.comm->gather_rows(&pc, 1, B, s, false);
   MTP_CHK(s, "mtp.logits_ag");
   sample_rows(lf, B, V, at<float>(I_TEMP), at<int>(I_TOPK), at<float>(I_TOPP), at<float>(I_MINP), at<uint64_t>(I_SEED),
               at<uint64_t>(I_CTR) + size_t(k) * S, TOK + size_t(k) * S, nullptr, s);
   MTP_CHK(s, "mtp.sample");
+  if (qs_dst) {  // P682: this step's q rows under the next step
+    CUDA_CHECK(cudaEventRecord(qs_fork, s));
+    CUDA_CHECK(cudaStreamWaitEvent(cps, qs_fork, 0));
+    dhead::qs_rows(lf, B, V, at<int>(I_LSLOT), at<float>(I_TEMP), qs_dst, long(ND) * V, k, cps);
+    qs_out = true;
+  }
 }
 
 // the layer after q (Q [B][8192]) and the step's u rows (ur: row index array into u, or null): attention on the shared
@@ -506,8 +591,13 @@ static void layer_rest(Mtp::Impl& P, int k, int B, const bf16* u, const int* ur)
 void Mtp::Impl::back(int B, bool sel, int bucket) {
   cudaStream_t s = st();
   const int* lrow = at<int>(I_LROW);
-  gather_rows(XN, long(kH) * 2, lrow, B, XL, long(kH) * 2, kH * 2, s);
-  dhead::rmsnorm(QKV, kQkv, lrow, qa_norm, kQa, B, QC, kQa, s);
+  const bool glue = patch::on(patch::mtp_pdl);  // P680: the row gathers folded into their readers
+  if (glue) {
+    dhead::rmsnorm_cp(QKV, kQkv, lrow, qa_norm, kQa, B, QC, kQa, XN, XL, s);
+  } else {
+    gather_rows(XN, long(kH) * 2, lrow, B, XL, long(kH) * 2, kH * 2, s);
+    dhead::rmsnorm(QKV, kQkv, lrow, qa_norm, kQa, B, QC, kQa, s);
+  }
   const GemmOut qo[2] = {GemmOut{&qb, Q, kQ}, GemmOut{&wqb, QI, kIq}};
   gemm(kGemmDec, qo, sel ? 2 : 1, GemmAct{QC, kQa}, B, ws, s);
   MTP_CHK(s, "mtp.q_b");
@@ -517,6 +607,7 @@ void Mtp::Impl::back(int B, bool sel, int bucket) {
     idx_query(QI, WTS, B, Q8, WQ, s);
     idx_select(Q8, WQ, sq, B, B, bucket, false, ic, CM, idx_ws, idx_wsb, s);
     if (c.tp > 1) {
+      pf(5, kvb_half(false));  // P681 window 5: absorb's W_UK
       const AgPiece pc{CM, C2, (long long)kIdxList * 8, (long long)kIdxList * 8, 0, (long long)B * kIdxList * 8,
                        kIdxList * 8};
       sh.comm->gather_rows(&pc, 1, B, s, false);
@@ -526,8 +617,12 @@ void Mtp::Impl::back(int B, bool sel, int bucket) {
   }
   idx_merge(C2, c.tp, sq, B, B, LIST, CNT, s);
   MTP_CHK(s, "mtp.select");
-  gather_rows(U, long(kH) * 2, lrow, B, UC, long(kH) * 2, kH * 2, s);  // step 0's u of the last rows
-  layer_rest(*this, 0, B, UC, nullptr);
+  if (glue) {
+    layer_rest(*this, 0, B, U, lrow);  // step 0's u of the last rows read in place
+  } else {
+    gather_rows(U, long(kH) * 2, lrow, B, UC, long(kH) * 2, kH * 2, s);  // step 0's u of the last rows
+    layer_rest(*this, 0, B, UC, nullptr);
+  }
 }
 
 static void layer_rest(Mtp::Impl& P, int k, int B, const bf16* u, const int* ur) {
@@ -538,6 +633,11 @@ static void layer_rest(Mtp::Impl& P, int k, int B, const bf16* u, const int* ur)
   if (P.c.tp == 2) {  // position split (as the target): all 64 heads over this rank's tokens, the exchange, the merge
     const long h = long(kHeads) * kMlaLat * 2;
     const AgPiece q{P.QLAT, P.QX, h, 2 * h, 0, h, int(h)};
+    {  // P681 window 2 (q gather, attention, partial exchange, merge): v-up's W_UV, then o
+      auto r = P.kvb_half(true);
+      r.push_back(Mtp::Impl::wr(P.o)), r.push_back(Mtp::Impl::sr(P.o));
+      P.pf(2, r);
+    }
     P.sh.comm->gather_rows(&q, 1, B, s, false);
     MTP_CHK(s, "mtp.q_ag");
     MlaOut out;
@@ -567,6 +667,7 @@ static void layer_rest(Mtp::Impl& P, int k, int B, const bf16* u, const int* ur)
   MTP_CHK(s, "mtp.vup");
   gemm(kGemmDec, GemmOut{&P.o, P.A, kH}, GemmAct{P.V8, kQ}, B, P.ws, s);
   MTP_CHK(s, "mtp.o");
+  P.pf(3, {Mtp::Impl::wr(P.sh_gu), Mtp::Impl::sr(P.sh_gu)});  // P681 window 3: the shared expert's gate / up
   P.ar(P.A, size_t(B) * kH);
   MTP_CHK(s, "mtp.o_ar");
   dhead::add_rmsnorm(P.A, u, ur, P.post_norm, B, P.R, P.HM, s);
@@ -579,6 +680,7 @@ static void layer_rest(Mtp::Impl& P, int k, int B, const bf16* u, const int* ur)
   MTP_CHK(s, "mtp.shared");
   moe::moe_forward(P.moe, P.msc, moe::kDec, P.HM, kH, B, P.MO, kH, P.SH, P.IDS, nullptr, s);
   MTP_CHK(s, "mtp.moe");
+  P.pf(4, {P.head_w()});  // P681 window 4: the head's first rows
   P.ar(P.MO, size_t(B) * kH);
   MTP_CHK(s, "mtp.moe_ar");
   dhead::add_rmsnorm(P.MO, P.R, nullptr, P.sh_norm, B, nullptr, P.G + size_t(k) * P.S * kH, s);
@@ -593,7 +695,7 @@ void Mtp::Impl::chain_step(int k, int B) {
   MTP_CHK(s, "mtp.c_embed_ar");
   bf16* u = UC + size_t(k) * S * kH;
   dhead::eh_in(E, nullptr, G + size_t(k - 1) * S * kH, kH, enorm, hnorm, B, X8, s);
-  eh_fwd(B, u);
+  eh_fwd(B, u, qa_v);
   MTP_CHK(s, "mtp.c_eh");
   dhead::rmsnorm(u, kH, nullptr, in_norm, kH, B, XL, kH, s);
   gemm(kGemmDec, GemmOut{&qa_v, QA, kQa}, GemmAct{XL, kH}, B, ws, s);
@@ -603,10 +705,14 @@ void Mtp::Impl::chain_step(int k, int B) {
   layer_rest(*this, k, B, u, nullptr);
 }
 
-void Mtp::Impl::forward(int M, int B, bool sel, int bucket) {
-  front(M, B, true, kGemmDec);
+// part 0 / 1 of the draft program (P683: two graphs; part −1: the whole). The side streams join at a part's end only
+// (a join followed by a programmatic launch inside one graph would give that kernel two programmatic in-edges).
+void Mtp::Impl::forward(int M, int B, bool sel, int bucket, int part) {
+  if (part <= 0) front(M, B, true, kGemmDec);
+  if (part == 0) return pf_join();
   back(B, sel, bucket);
   for (int k = 1; k < nd_run; k++) chain_step(k, B);
+  pf_join();
 }
 
 // ---- calls ---------------------------------------------------------------------------------------------------------
@@ -657,6 +763,7 @@ void Mtp::feed(const bf16* h, long ldh, const std::vector<MtpRows>& rows, bool p
     }
     if (int(P.h_seqa.size()) > P.S) qlog::fail("mtp", "feed: %zu sequences in a pass > %d slots", P.h_seqa.size(), P.S);
     P.send();
+    P.pf_on = false;
     P.front(M, int(P.h_seqa.size()), false, prefill ? kGemmPrefill : kGemmDec);
   }
 }
@@ -718,28 +825,33 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     while (bk < maxp + 1) bk <<= 1;
     bucket = int(std::min<long>(bk, std::max<long>(P.c.max_pos, maxp + 1)));
   }
+  bool anyq = false;  // prob drafts: their q rows (the logits each was drawn from, full vocabulary) for the accept test
+  for (int b = 0; b < B; b++) anyq |= on[b]->temp > 0.f;
+  if (anyq) spec.qs_alloc();
+  P.qs_dst = anyq && patch::on(patch::mtp_qs_side) && !sync_mode() ? spec.qs : nullptr;
   CUDA_CHECK(cudaEventRecord(P.ev0, s));
   P.send();
+  P.pf_on = patch::on(patch::mtp_l2pf) && !sync_mode();
   auto fwd = [&] { P.forward(M, B, sel, bucket); };
   if (P.c.graphs && !P.eager && !sync_mode()) {
-    const std::vector<long> key{B, M, P.nd_run, sel, bucket, P.head, P.kv8, P.ehs};
-    P.graphs.run(key, 1, P.c.graph_cap, s, P.sh.comm->comm(), fwd, [&](int) { fwd(); });
+    const int np = patch::on(patch::mtp_graph_parts) ? 2 : 1;  // P683: the front as its own graph
+    const std::vector<long> key{B, M, P.nd_run, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, patch::on(patch::mtp_pdl),
+                                long(reinterpret_cast<uintptr_t>(P.qs_dst)), np};
+    P.graphs.run(key, np, P.c.graph_cap, s, P.sh.comm->comm(), fwd,
+                 [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
   } else {
     fwd();
   }
   CUDA_CHECK(cudaMemcpyAsync(P.htok, P.TOK, size_t(P.ND) * P.S * 4, cudaMemcpyDeviceToHost, s));
-  // prob drafts: their q rows (the logits each was drawn from, full vocabulary) for the accept test
-  bool anyq = false;
-  for (int b = 0; b < B; b++) anyq |= on[b]->temp > 0.f;
-  if (anyq) spec.qs_alloc();
   for (int b = 0; b < B; b++) {
     SpecSeq& q = *on[b];
     Spec::QDraw& w = spec.qd[q.slot];
     w.prob = q.temp > 0.f;
     if (!w.prob) continue;
     w.t = q.temp, w.tp = q.top_p, w.mp = q.min_p, w.tk = q.top_k;
-    CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * P.ND * P.V, size_t(P.V) * 4, P.LF + size_t(b) * P.V,
-                                 size_t(P.S) * P.V * 4, size_t(P.V) * 4, P.ND, cudaMemcpyDeviceToDevice, s));
+    if (!P.qs_dst)  // (P682 copied them inside the forward)
+      CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * P.ND * P.V, size_t(P.V) * 4, P.LF + size_t(b) * P.V,
+                                   size_t(P.S) * P.V * 4, size_t(P.V) * 4, P.ND, cudaMemcpyDeviceToDevice, s));
   }
   CUDA_CHECK(cudaEventRecord(P.ev1, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
@@ -768,20 +880,12 @@ void Mtp::rewind(int slot, long q) {
 // ---- tests -----------------------------------------------------------------------------------------------------------
 const float* Mtp::t_logits(int k) const { return p_->LF + size_t(k) * p_->S * p_->V; }
 const bf16* Mtp::t_g(int k) const { return p_->G + size_t(k) * p_->S * kH; }
-const bf16* Mtp::t_u(int k) const { return p_->UC + size_t(k) * p_->S * kH; }
-const int* Mtp::t_list(int* ld, const int** cnt) const {
-  if (ld) *ld = kIdxLd;
-  if (cnt) *cnt = p_->CNT;
-  return p_->LIST;
-}
 void Mtp::t_eager(bool on) { p_->eager = on; }
 void Mtp::t_eh(bool split) {
   if (split ? !p_->eh_h.k : !p_->eh.k) qlog::fail("mtp", "t_eh: that eh_proj form was not uploaded (MtpCfg::t_all)");
   p_->ehs = split;
 }
 void Mtp::t_nd(int n) { p_->nd_run = std::max(1, std::min(n, p_->ND)); }
-const bf16* Mtp::t_buf(int which) const { return which == 0 ? p_->A : which == 1 ? p_->R : p_->MO; }
-const int* Mtp::t_ids() const { return p_->IDS; }
 void Mtp::t_kvb(bool fp8) {
   if (fp8 ? !p_->kvb8 : !p_->kvb) qlog::fail("mtp", "t_kvb: that kv_b form was not uploaded (MtpCfg::t_all)");
   p_->kv8 = fp8;

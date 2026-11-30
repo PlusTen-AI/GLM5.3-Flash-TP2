@@ -11,7 +11,8 @@ Per shape (one run each, brief's scope):
      SwiGLU epilogue vs torch on our own h; its fused next quantization bitwise the torch one of our SwiGLU output
   2. dec kind: M = 128 (mid) rows == the same rows alone (M = 1) and == an M = 16 call (decode) — bitwise
   3. prefill kind: M = 4096 == rows [0, 1000) + [1000, 4096) as two calls — bitwise
-  4. ms per call at decode M 1, mid M 64 (weights cold), prefill M 4096, vs floor = max(bytes / 273 GB/s,
+  4. ms per call at decode M 1, verify M 6 (1 sequence × 6 rows), M 24 (4 × 6), mid M 64 (weights cold), prefill
+     M 4096, vs floor = max(bytes / 273 GB/s,
      FLOPs / (90 TFLOPS bf16 MMA | 180 assumed for fp8 MMA))"""
 import argparse
 import os
@@ -27,10 +28,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only", default="")
-ap.add_argument("--iters", type=int, default=20)
+ap.add_argument("--iters", type=int, default=10)
 ap.add_argument("--fmt", default="a8,fp8b", help="formats to run: a8 (MXFP8 W8A8), fp8b, w8a16 (MXFP8 W8A16)")
 a = ap.parse_args()
-m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc"], log=os.environ.get("G53_EXT_CACHE", "/tmp") + "/gemm-build.log")
+m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc", "src/model/patches.cc"], log=os.environ.get("G53_EXT_CACHE", "/tmp") + "/gemm-build.log")
 if a.build:
     print("[gemm] build OK")
     sys.exit(0)
@@ -202,13 +203,26 @@ def bits_equal(a_, b_):
 
 
 only = set(a.only.split(",")) - {""}
-rows_out = []
-fails = 0
 FMTS = {"a8": A8, "fp8b": FB, "w8a16": MX}
 want = {FMTS[f] for f in a.fmt.split(",") if f}
+
+# this family's patches (patches.def 620–629): checks 1–3 run with all of them on; 4 compares on vs off bitwise; the
+# ms are taken both ways (before = all off = the base, after = all on)
+MINE = ["gemm_pf_mx", "gemm_pf_fb", "gemm_gluq_dec"]
+
+
+def set_mine(on):
+    for p_ in MINE:
+        m.set_patch(p_, on)
+
+
+POINTS = ((DEC, 1, True), (DEC, 6, True), (DEC, 24, True), (DEC, 64, True), (PF, 4096, False))
+rows_out = []
+fails = 0
 for name, fmt, rows, k, epi in SHAPES:
     if (only and name not in only) or fmt not in want:
         continue
+    set_mine(True)
     S = Shape(name, fmt, rows, k, epi)
     info = [m.info(h) for h in S.h]
     X = (torch.randn(4096, k, device="cuda")).bfloat16()
@@ -249,30 +263,44 @@ for name, fmt, rows, k, epi in SHAPES:
     ya = S.run(PF, X[:1000].contiguous(), 1000)
     yc = S.run(PF, X[1000:].contiguous(), 3096)
     ok3 = bits_equal([t[:1000] for t in yp], ya) and bits_equal([t[1000:] for t in yp], yc)
-    ok = ok1 and ok2 and ok3
+    # 4. the patches (all on) == the base (all off), bitwise, at every point
+    ok4 = True
+    for kind, M, _ in POINTS:
+        xx = X[:M].contiguous()
+        set_mine(False)
+        yb_ = S.run(kind, xx, M)
+        set_mine(True)
+        ok4 = ok4 and bits_equal(S.run(kind, xx, M), yb_)
+    ok = ok1 and ok2 and ok3 and ok4
     fails += not ok
     print(f"[gemm] {'OK ' if ok else 'FAIL'} {name:15s} {FMT_NAME[fmt]:11s} n {'+'.join(map(str, rows))} "
           f"k {k} split {'/'.join(str(i[4]) for i in info)} · ref err {e1:.2f} / {e64:.2f} / {e4k:.2f} (M 1 / 64 / 4096; ≤ 1)"
           f" · batched == alone {'yes' if ok2 else 'NO'} · chunks {'yes' if ok3 else 'NO'}"
+          f" · patches == base {'yes' if ok4 else 'NO'}"
           + (" · " + ", ".join(notes) if notes else ""))
     if not a.no_time:
         ob = {F32: 4 * sum(rows), GLU: sum(rows), GLUQ: sum(rows) // 2}.get(epi, 2 * sum(rows))  # bytes a row
         t = []
-        for kind, M, cold in ((DEC, 1, True), (DEC, 64, True), (PF, 4096, False)):
-            ms = m.bench(kind, S.h, S.epis, X[:M].contiguous(), M, a.iters, cold)
+        for kind, M, cold in POINTS:
+            xx = X[:M].contiguous()
+            set_mine(False)
+            ms0 = m.bench(kind, S.h, S.epis, xx, M, a.iters, cold)
+            set_mine(True)
+            ms = m.bench(kind, S.h, S.epis, xx, M, a.iters, cold)
             fl = floor_ms(fmt, rows, k, M, M * ob)
-            t.append((M, ms, fl, m.path(kind, S.h[0], M, epi)))
+            t.append((M, ms0, ms, fl, m.path(kind, S.h[0], M, epi)))
         rows_out.append((f"{name} ({FMT_NAME[fmt]})", t))
-        print("        " + " · ".join(f"M {M}: {ms:.4f} ms (floor {fl:.4f}, {ms / fl:.2f}×) [{p}]" for M, ms, fl, p in t))
+        print("        " + " · ".join(f"M {M}: {ms0:.4f} → {ms:.4f} ms (floor {fl:.4f}, {ms0 / fl:.2f} → {ms / fl:.2f}×) "
+                                      f"[{p}]" for M, ms0, ms, fl, p in t))
     for h in S.h + S.hp:
         m.release(h)
     del S
     torch.cuda.empty_cache()
 
 if rows_out:
-    print("[gemm] ms vs floor (per rank, per call)")
-    print(f"  {'shape':30s} {'M 1':>16s} {'M 64':>16s} {'M 4096':>16s}")
+    print("[gemm] ms per call before → after (× floor), per rank")
+    print(f"  {'shape':26s} " + " ".join(f"{h:>22s}" for h in ("M 1", "M 6", "M 24", "M 64", "M 4096")))
     for name, t in rows_out:
-        print(f"  {name:30s} " + " ".join(f"{ms:7.4f} {ms / fl:5.2f}× " for _, ms, fl, _ in t))
+        print(f"  {name:26s} " + " ".join(f"{ms0:7.4f}→{ms:7.4f} {ms / fl:4.2f}×" for _, ms0, ms, fl, _ in t))
 print(f"[gemm] {'all OK' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

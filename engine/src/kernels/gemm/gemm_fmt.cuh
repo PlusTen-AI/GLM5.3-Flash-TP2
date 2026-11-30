@@ -194,6 +194,22 @@ struct fmt_fp8b {
   __device__ static void promote(float& acc, float st, float s) { acc = __fmaf_rn(st, s, acc); }
 };
 
+// fp8b with the activation staged in rows of exactly KS bytes, 16-B chunks XOR-swizzled by the row instead of the
+// 16-B row pad (P621's 128-k stages: with the pad two stages of 128 × 64 exceed 49 KB, 2 CTAs an SM). 128-B rows:
+// chunk c ^ (r & 7) — the 4-byte fragment reads of rows g = 0 … 7, t = 0 … 3 hit 32 distinct banks; 64-B rows:
+// c ^ ((r >> 1) & 3). The same bytes as fmt_fp8b reach the same MMAs: same arithmetic, same bits.
+struct fmt_fp8b_sw : fmt_fp8b {
+  __host__ __device__ static constexpr int xrow(int KS) { return KS; }
+  __device__ static int xchunk(int r, int c, int rb) {
+    return rb >= 128 ? c ^ (r & 7) : rb == 64 ? c ^ ((r >> 1) & 3) : c;
+  }
+  __device__ static BF b_frag(const uint8_t* st, int r, int rb, int kb, int t, const uint8_t*, int) {
+    const uint8_t* row = st + r * rb + 4 * t;
+    return BF{*reinterpret_cast<const uint32_t*>(row + xchunk(r, 2 * kb, rb) * 16),
+              *reinterpret_cast<const uint32_t*>(row + xchunk(r, 2 * kb + 1, rb) * 16)};
+  }
+};
+
 // MXFP8 W8A8 (the checkpoint's MXFP8 as labelled): weights packed as fmt_mxfp8 (lane word: row g k 8t … 8t+7 ‖ row
 // g+8), the activation MXFP8 (mx_scale / mx_q), m16n8k32 with both ue8m0 scales in hardware, chained straight into
 // acc. Slot permutation of a k32 block on both operands: slots 4t … 4t+3 ↔ k 8t … 8t+3, slots 16+4t … ↔ k 8t+4 … 8t+7

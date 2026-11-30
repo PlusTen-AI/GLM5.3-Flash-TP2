@@ -3,8 +3,8 @@
 # <work>/dev/<name>/src on A, then → B over CX7; <cmd> runs on B in an glm53f-plus:dev container (cwd = that src,
 # test extensions cached in <work>/dev/<name>/ext). --gpu: wait for B's GPU lock first, so only one timed GPU run at a
 # time per node (compiles need no lock: build first without --gpu, then run the test with --gpu — the module is reused).
-# G53_NODE=A|B|any (default any): with --gpu, any runs on whichever node's GPU lock frees first (B is tried first);
-# without --gpu it runs on B. A is used for single-GPU tests only while the pair is locked for development.
+# G53_NODE=A|B|any (default: the agent's home node, see below): with --gpu, any runs on whichever node's GPU lock
+# frees first (B is tried first); without --gpu, any means the home node. A is used for single-GPU tests only while the pair is locked for development.
 # Output streams here. Sandboxes are removed with: tools/agent.sh <name> --clean (or all: tools/agent.sh all --clean).
 set -uo pipefail
 cd "$(dirname "$0")/.." && . tools/qlog.sh && . tools/dev.sh
@@ -24,7 +24,10 @@ on A "mkdir -p $D/src" && rsync -a --delete "${X[@]}" ./ "$HEAD:$D/src/" || bad 
 on A "ssh -n -o BatchMode=yes $WORKER 'mkdir -p $D/src $D/ext' && rsync -a --delete -e 'ssh -o BatchMode=yes' $D/src/ $WORKER:$D/src/" \
   || bad agent "copy A→B failed"
 cmd="$(printf '%q ' "$@")"
-node=${G53_NODE:-any}; [ -z "$lock" ] && [ "$node" = any ] && node=B
+# home node: G53_NODE, else A for the names in site.local.sh AGENT_HOME_A, else B — compile and timed runs of an agent
+# on the same node (the extension cache is per node), so the two GPUs serve two halves of the agents in parallel
+home=B; for x in ${AGENT_HOME_A:-}; do [ "$x" = "$n" ] && home=A; done
+node=${G53_NODE:-$home}; [ -z "$lock" ] && [ "$node" = any ] && node=$home
 # unlocked runs hold the node's gpu.share lock shared: a server window (integrator) takes it exclusive, and they wait
 [ -z "$lock" ] && lock="flock -s $WORK/cache/gpu.share"
 on A "mkdir -p $D/ext"

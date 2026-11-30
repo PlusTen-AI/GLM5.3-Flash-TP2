@@ -91,7 +91,12 @@ constexpr size_t kRouterBytes = size_t(kE) * kH * 2;  // 2,359,296
 struct MoeW;        // one layer's experts + router on this rank (opaque, moe.cu)
 struct MoeScratch;  // per-stream scratch (opaque): calls sharing one must be stream-ordered
 
-MoeW* moe_alloc(Fmt fmt);  // 2.04 GB experts + router, contents undefined until packed
+// 2.04 GB experts + router, contents undefined until packed. kW4A4 with P611 moe_scale4 on (read here): the experts in
+// the compressed-scale layout (fmt_nvfp4_a4.cuh cs: 1.94 GB + the escape pool; −4.7 % of the expert bytes) — every
+// kernel reads the same scale bytes from it, same bits.
+MoeW* moe_alloc(Fmt fmt);
+// device bytes of the experts (+ the P611 escape pool; escaped = its 256-B blocks), after moe_set_input_scales
+size_t moe_bytes(const MoeW* w, unsigned* escaped);
 void moe_free(MoeW* w);
 // One expert's matrices for this rank, device pointers in the checkpoint's layout (e2m1 pairs, lower k in the low
 // nibble; e4m3 scales one per 16 k, already decoded from csf by the loader), row strides in bytes:
@@ -106,7 +111,8 @@ struct ExpertSrc {
 void moe_pack_expert(MoeW* w, int e, const ExpertSrc& src, cudaStream_t s);
 // kW4A4: the checkpoint's activation input_scale (host fp32): gate_up_in [288][2] (gate, up), down_in [288]. Reduced
 // as upstream on GB10 (FlashInfer CUTLASS): gate/up G1 = 1 / max over experts and gate/up, down G2 = 1 / max over
-// experts — one scale each per layer. After the experts are packed (uses their weight_scale_2); load time (syncs s).
+// experts — one scale each per layer. After the experts are packed (uses their weight_scale_2; P611: cuts the escape
+// pool to its use, fails if it ran full); load time (syncs s).
 void moe_set_input_scales(MoeW* w, const float* gate_up_in, const float* down_in, cudaStream_t s);
 // router bf16 [288][4096] row-major, e_score_correction_bias fp32 [288] (device)
 void moe_set_router(MoeW* w, const bf16* router, const float* bias, cudaStream_t s);
@@ -124,9 +130,9 @@ void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ld
 // Tests: fp32 router logits [M][288] of the last call on sc (device, valid until the next call), distinct experts.
 const float* moe_last_logits(const MoeScratch* sc);
 int moe_last_distinct(const MoeScratch* sc, cudaStream_t s);
-// Tests: the last kDec call's phases, µs from its start: logits of rows 0…31, tail items done, plan ready, last
-// gate/up item done, last warp out.
-void moe_last_phases(const MoeScratch* sc, double us[5], cudaStream_t s);
+// Tests: the last kDec call's phases, µs from its start: logits of rows 0…31, tail item 0 started, tail item 0 routed,
+// tail items done, plan ready, last gate/up item done, last warp out.
+void moe_last_phases(const MoeScratch* sc, double us[7], cudaStream_t s);
 // Tests: one kPrefill call (M ≤ max_pf_rows) timed per stage with events: ms = routing (router … place), gate/up,
 // down + combine, and the router GEMM alone (part of ms[0]).
 void moe_prefill_prof(const MoeW* w, MoeScratch* sc, const bf16* x, int M, bf16* out, float ms[4], cudaStream_t s);

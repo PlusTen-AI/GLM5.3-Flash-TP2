@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kernels/gemm/gemm.h"
+#include "model/patches.h"
 
 namespace {
 using namespace glm53f;
@@ -159,4 +160,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("q") = py::none(), py::arg("qs") = py::none(), py::arg("e") = py::none(), py::arg("chain") = false);
   m.def("bench", &bench);
   m.def("test_pf_cfg", &gemm_test_pf_cfg);
+  m.def("set_patch", [](const std::string& name, bool on) { glm53f::patch::set(name, on); });
+  m.def("patch_on", [](const std::string& name) { return glm53f::patch::on(name); });
 }

@@ -106,8 +106,9 @@ void Engine::build_program() {
     o.run = [=](const PCtx& c) {
       Bufs& b = *b_;
       tap_out(c, c.layer, "attn.out");
-      mhc::post_pre(W(c).mix_ffn, b.O + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, c.n, b.PO + size_t(c.r0) * 4,
-                    b.CO + size_t(c.r0) * 16, b.X + size_t(c.r0) * H, mk(), c.s);
+      // (the row-range entry: every pointer at the step's row 0, rows [r0, r0 + n) — SP halves and lanes bitwise per
+      // row; the workspace rows absolute)
+      mhc::post_pre_rows(W(c).mix_ffn, mhc::Step{b.O, b.R, b.PO, b.CO, b.X}, c.r0, c.n, mk(), c.s);
       tap_in(c, "ffn");
     };
     o.weights = [this](int L, std::vector<L2Range>& v) { mw(L_[L]->mix_ffn, v); };
@@ -119,8 +120,7 @@ void Engine::build_program() {
     o.run = [=](const PCtx& c) {
       Bufs& b = *b_;
       tap_out(c, c.layer, "ffn.out");
-      mhc::post_pre(L_[c.layer + 1]->mix_attn, b.O + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, c.n,
-                    b.PO + size_t(c.r0) * 4, b.CO + size_t(c.r0) * 16, b.X + size_t(c.r0) * H, mk(), c.s);
+      mhc::post_pre_rows(L_[c.layer + 1]->mix_attn, mhc::Step{b.O, b.R, b.PO, b.CO, b.X}, c.r0, c.n, mk(), c.s);
     };
     o.weights = [this](int L, std::vector<L2Range>& v) { mw(L_[L + 1]->mix_attn, v); };
     o.pdl = pdl_on();
@@ -140,21 +140,30 @@ void Engine::build_program() {
       o.pdl = pdl_on(), o.own_first = true;
       v.push_back(o);
     }
-    auto lin_op = [&](const char* n, int rd, int wr, Rows rows, Lin LayerW::*m, bf16* in, int ldi, bf16* out,
-                      int ldo) {
-      POp o = op(n, {rd}, {wr}, rows);
+    // the gate projections: b ‖ f_a ‖ g_a on x, then f_b ‖ g_b on f_a / g_a — each group one launch where a variant
+    // covers it (lin_forward_parts: P671 decode, P670 prefill), else one call each (the base) — the same bits
+    auto lin_ops = [&](const char* n, std::vector<int> rd, std::vector<int> wr, std::vector<Lin LayerW::*> ms,
+                       std::vector<bf16*> in, std::vector<int> ldi, std::vector<bf16*> out, std::vector<int> ldo) {
+      POp o = op(n, rd, wr, Rows::kHeads);
       o.run = [=](const PCtx& c) {
-        lin_forward(W(c).*m, in + size_t(c.r0) * ldi, out + size_t(c.r0) * ldo, c.n, c.s);
+        const int k = int(ms.size());
+        const Lin* Ls[4];
+        const bf16* xs[4];
+        bf16* ys[4];
+        for (int i = 0; i < k; i++)
+          Ls[i] = &(W(c).*ms[i]), xs[i] = in[i] + size_t(c.r0) * ldi[i], ys[i] = out[i] + size_t(c.r0) * ldo[i];
+        lin_forward_parts(Ls, xs, ys, k, c.n, c.s);
       };
-      o.weights = [this, m](int L, std::vector<L2Range>& v) { lw(L_[L].get()->*m, v); };
+      o.weights = [this, ms](int L, std::vector<L2Range>& v) {
+        for (auto m : ms) lw(L_[L].get()->*m, v);
+      };
       o.pdl = pdl_lin(), o.side = true, o.gate = patch::dec_sides, o.sp = false, o.own_first = true;
       return o;
     };
-    v.push_back(lin_op("kda.b", b.bX, b.bBT, Rows::kHeads, &LayerW::b, b.X, H, b.BT, kKdaH));
-    v.push_back(lin_op("kda.fa", b.bX, b.bFA, Rows::kRep, &LayerW::fa, b.X, H, b.FA, 128));
-    v.push_back(lin_op("kda.fb", b.bFA, b.bGF, Rows::kHeads, &LayerW::fb, b.FA, 128, b.GF, kKdaP));
-    v.push_back(lin_op("kda.ga", b.bX, b.bGA, Rows::kRep, &LayerW::ga, b.X, H, b.GA, 128));
-    v.push_back(lin_op("kda.gb", b.bGA, b.bGZ, Rows::kHeads, &LayerW::gb, b.GA, 128, b.GZ, kKdaP));
+    v.push_back(lin_ops("kda.bfg", {b.bX}, {b.bBT, b.bFA, b.bGA}, {&LayerW::b, &LayerW::fa, &LayerW::ga},
+                        {b.X, b.X, b.X}, {H, H, H}, {b.BT, b.FA, b.GA}, {kKdaH, 128, 128}));
+    v.push_back(lin_ops("kda.fgb", {b.bFA, b.bGA}, {b.bGF, b.bGZ}, {&LayerW::fb, &LayerW::gb}, {b.FA, b.GA},
+                        {128, 128}, {b.GF, b.GZ}, {kKdaP, kKdaP}));
     {
       POp o = op("kda.core", {b.bQKV, b.bBT, b.bGF, b.bGZ, b.bKDA}, {b.bCORE, b.bKDA}, Rows::kHeads);
       o.causal = true;
@@ -252,29 +261,33 @@ void Engine::build_program() {
       o.side = true, o.gate = patch::dec_sides;
       return o;
     };
+    // the query side (wq_b, then the head weights from x) and the key side (wk ‖ gate) as two ops, each with one
+    // consumer side op (idx.q / idx.pool: P672 chains them on one side stream)
     {
-      POp o = op("idx.wq", {b.bQC}, {b.bQI}, Rows::kRep);
+      POp o = op("idx.wq", {b.bQC, b.bX}, {b.bQI, b.bIW}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         lin_forward(W(c).iwq, b.QC + size_t(c.r0) * 1536, b.QI + size_t(c.r0) * 4096, c.n, c.s);
+        idx_weights(b.X + size_t(c.r0) * H, c.n, W(c).idx, b.IW + size_t(c.r0) * 32, c.s);
       };
-      o.weights = [this](int L, std::vector<L2Range>& v) { lw(L_[L]->iwq, v); };
+      o.weights = [this](int L, std::vector<L2Range>& v) {
+        lw(L_[L]->iwq, v);
+        v.push_back(L2Range{L_[L]->idx.wp, size_t(32) * 4096 * 2});
+      };
       o.pdl = pdl_lin();
       v.push_back(side(o));
     }
     {
-      POp o = op("idx.wk", {b.bX}, {b.bKR, b.bIG, b.bIW}, Rows::kRep);
+      POp o = op("idx.wk", {b.bX}, {b.bKR, b.bIG}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const bf16* x = b.X + size_t(c.r0) * H;
-        lin_forward(W(c).iwk, x, b.KR + size_t(c.r0) * 128, c.n, c.s);
-        lin_forward(W(c).igate, x, b.IG + size_t(c.r0) * 128, c.n, c.s);
-        idx_weights(x, c.n, W(c).idx, b.IW + size_t(c.r0) * 32, c.s);
+        const Lin* Ls[2] = {&W(c).iwk, &W(c).igate};  // wk ‖ gate: one launch where a variant covers it (same bits)
+        const bf16* xs[2] = {x, x};
+        bf16* ys[2] = {b.KR + size_t(c.r0) * 128, b.IG + size_t(c.r0) * 128};
+        lin_forward_parts(Ls, xs, ys, 2, c.n, c.s);
       };
-      o.weights = [this](int L, std::vector<L2Range>& v) {
-        lw(L_[L]->iwk, v), lw(L_[L]->igate, v);
-        v.push_back(L2Range{L_[L]->idx.wp, size_t(32) * 4096 * 2});
-      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { lw(L_[L]->iwk, v), lw(L_[L]->igate, v); };
       o.pdl = pdl_lin();
       v.push_back(side(o));
     }
@@ -510,6 +523,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         embed_half(emb_, c.rank * kVocabHalf, kVocabHalf, H, d_ids_ + c.r0, c.n, b.E + size_t(c.r0) * H, c.s);
+        embed_given(c);  // vision hook: given rows (image / video embeddings) instead of the token's
       };
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bE, o.coll.window = 1;
       pre.push_back(o);
@@ -519,8 +533,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         if (tapping(c)) tap("embed", -1, b.E + size_t(c.r0) * H, H * 2, {H}, c.r0, c.n, c.s);
-        mhc::pre_embed(L_[0]->mix_attn, b.E + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, c.n,
-                       b.PO + size_t(c.r0) * 4, b.CO + size_t(c.r0) * 16, b.X + size_t(c.r0) * H, mk(), c.s);
+        mhc::pre_embed_rows(L_[0]->mix_attn, mhc::Step{b.E, b.R, b.PO, b.CO, b.X}, c.r0, c.n, mk(), c.s);
       };
       o.weights = [this](int, std::vector<L2Range>& v) {
         v.push_back(L2Range{L_[0]->mix_attn.fnb, size_t(mhc::kHidden) * mhc::kMix * 4});
@@ -538,8 +551,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         tap_out(c, kLayers - 1, "ffn.out");
-        mhc::head(b.O + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, b.PO + size_t(c.r0) * 4,
-                  b.CO + size_t(c.r0) * 16, c.n, nullptr, norm_w_, b.HN + size_t(c.r0) * H, c.s);
+        mhc::head_rows(mhc::Step{b.O, b.R, b.PO, b.CO, nullptr}, c.r0, c.n, nullptr, norm_w_, b.HN, c.s);
         if (tapping(c)) tap("final.norm", -1, b.HN + size_t(c.r0) * H, H * 2, {H}, c.r0, c.n, c.s);
       };
       o.pdl = pdl_on();

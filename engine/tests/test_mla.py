@@ -10,8 +10,9 @@ position split: partial + lse per rank) → merge → W_UV.
                                               cache of the dequantized rows (bitwise); two-rank split + merge vs full
                                               attention (bf16 and fp32 partials); kDec rows alone == batched (split,
                                               bitwise); prefill 4096 rows == 1000 + 3096 (split, bitwise)
-  python3 engine/tests/test_mla.py time       ms vs floor, rank 0 of the split: decode M 1, mid 64, prefill 4096 rows
-                                              at 128K, incl. the merge; attention FP8 Q/P and bf16 Q/P (engine default)
+                                              then check2(): P630 / P633 == base bitwise, FP8 Q / P prefill (P631) vs its
+                                              emulation, chunk splits
+  python3 engine/tests/test_mla.py time       the one ms table vs floor (time_all): M 1, 6, 24 (4 × 6 @8K), 64, prefill 4096
 
 Synthetic inputs (no checkpoint). Lists in the indexer's format (indexer.h idx_merge: rows of 2056 + a count): ≤ 512
 pools × 4 tokens of complete pools ascending, then the open pool's tail, −1 padding; rows of one sequence (and of a
@@ -41,7 +42,7 @@ E = torch.empty(0, device="cuda")
 def mod():
     global _m
     if _m is None:
-        _m = ext.load("mla", ["src/kernels/mla/mla.cu"], log=os.environ.get("G53_EXT_LOG", "/tmp/mla-build.log"))
+        _m = ext.load("mla", ["src/kernels/mla/mla.cu", "src/model/patches.cc"], log=os.environ.get("G53_EXT_LOG", "/tmp/mla-build.log"))
     return _m
 
 
@@ -367,58 +368,224 @@ def fill_fp8_cache(rows, g):
     return kv
 
 
+# ---- session 2 (stage 4): the new forms vs the base, ms vs floor ------------------------------------------------------
+def with_patch(name, on, fn):
+    m = mod()
+    was = m.patch_on(name)
+    m.patch(name, on)
+    try:
+        return fn()
+    finally:
+        m.patch(name, was)
+
+
+def bf16_qp(fn):
+    """run fn on the bf16 Q / P path (the engine default)"""
+    os.environ.pop("G53_MLA_QP_FP8", None)
+    try:
+        return fn()
+    finally:
+        os.environ["G53_MLA_QP_FP8"] = "1"
+
+
+def emu_q8pf(ql, c, rank, rows_idx=None):
+    """torch emulation of the FP8 Q / P prefill rule (p631_q8pf.cuh) on rank `rank` of the split: the row's valid
+    entries on that rank in list order, blocks of 64 from the first, one online softmax; upstream's Q / score / P math
+    (as emu_q8) → (o / l [M, 64, 512], lse [M, 64] base 2)"""
+    M = ql.shape[0]
+    q = ql.float().view(M, HA, 4, 128)
+    raw = torch.clamp(q.abs().amax(-1), min=1e-4) / 448.0
+    b = raw.view(torch.int32)
+    b = torch.where((b & 0x7FFFFF) != 0, (b + 0x800000) & 0x7F800000, b)
+    sq = b.view(torch.float32)
+    q8 = (q * (1.0 / sq)[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    C = torch.tensor(1.4426950408889634 * 0.0625, dtype=torch.float32, device="cuda")
+    rows = c.rows(2, rank)
+    kv = c.kr8[rank]
+    idx = range(M) if rows_idx is None else rows_idx
+    out = torch.zeros(M, HA, LAT, device="cuda")
+    lse = torch.full((M, HA), float("-inf"), device="cuda")
+    e8 = lambda x: x.clamp(-448, 448).to(torch.float8_e4m3fn).float()  # noqa: E731
+    for r in idx:
+        rr = rows[r][rows[r] >= 0]
+        if rr.numel() == 0:
+            continue
+        kb = kv[rr]
+        k8 = kb[:, :512].contiguous().view(torch.float8_e4m3fn).float().view(-1, 4, 128)
+        ks = kb[:, 512:].contiguous().view(torch.float32).view(-1, 4)
+        acc = torch.einsum("hbd,nbd->hnb", q8[r], k8)
+        t = acc * (sq[r][:, None, :] * ks[None])
+        s2 = (((t[..., 0] + t[..., 1]) + t[..., 2]) + t[..., 3]) * C
+        m = torch.full((HA,), float("-inf"), device="cuda")
+        l = torch.zeros(HA, device="cuda")
+        o = torch.zeros(HA, 4, 128, device="cuda")
+        for b0 in range(0, s2.shape[1], 64):
+            sb = s2[:, b0:b0 + 64]
+            mn = torch.maximum(m, sb.amax(1))
+            w = torch.exp2(sb - mn[:, None])
+            al = torch.exp2(m - mn)
+            l = l * al + w.sum(1)
+            for vc in range(4):
+                ws_ = w * ks[b0:b0 + 64, vc][None]
+                sc = torch.clamp(ws_.amax(1), min=1e-10) / 448.0
+                wn = (ws_ * (1.0 / sc)[:, None]).clamp(-448, 448)
+                hi = e8(wn)
+                lo = e8(wn - hi)
+                o[:, vc] = o[:, vc] * al[:, None] + ((hi + lo) @ k8[b0:b0 + 64, vc]) * sc[:, None]
+            m = mn
+        out[r] = (o / l[:, None, None]).view(HA, LAT)
+        lse[r] = m + torch.log2(l)
+    return out, lse
+
+
+def check2():
+    """the session-2 forms: P630 (prefill, bf16 Q / P) == base bitwise — split 2 both ranks, 4096 rows @128K (and its
+    rows as 1000 + 3096 calls), 4096 rows from position 0 (short rows, rank-1 rows without own keys); FP8 Q / P prefill
+    (P631) vs its torch emulation per rank + 1000 + 3096 bitwise; P633 (kDec) == base bitwise at M 1, 6, 24, 64"""
+    g = torch.Generator(device="cuda").manual_seed(3)
+    m = mod()
+    kvb64 = weights(g, HA)
+    ws = torch.empty(m.ws_bytes(), dtype=torch.uint8, device="cuda")
+    ok = True
+    for ctx in (131072, 4096):
+        c = Case(4096, ctx, 1, g, 64)
+        ql = absorb(c.q, kvb64, PF)
+        same = True
+        for r in range(2):
+            pb, lb = bf16_qp(lambda: with_patch("mla_pf_ws", False, lambda: attn(ql, c.list, c.slot, c.kr8[r], c.tr[r],
+                                                                                2, r, PF, ws, BF, True)))
+            pp, lp = bf16_qp(lambda: with_patch("mla_pf_ws", True, lambda: attn(ql, c.list, c.slot, c.kr8[r], c.tr[r],
+                                                                               2, r, PF, ws, BF, True)))
+            same &= bitwise(pb, pp) and bitwise(lb, lp)
+            if ctx == 131072 and r == 0:
+                for a, b in ((0, 1000), (1000, 4096)):
+                    q1, l1, s1 = sub(c, a, b)
+                    p1, x1 = bf16_qp(lambda: with_patch("mla_pf_ws", True, lambda: attn(
+                        ql[a:b].contiguous(), l1, s1, c.kr8[0], c.tr[0], 2, 0, PF, ws, BF, True)))
+                    same &= bitwise(p1, pb[a:b]) and bitwise(x1, lb[a:b])
+        ok &= same
+        print(f"[mla] P630 prefill 4096 rows @{ctx >> 10}K == base (both ranks{', and as 1000 + 3096' if ctx == 131072 else ''}; "
+              f"bitwise, poisoned): {'OK' if same else 'FAIL'}")
+        del c
+    # P631: FP8 Q / P prefill (G53_MLA_QP_FP8=1) vs its torch emulation per rank; merged vs fp32 exact (scale)
+    for M, ctx, picks in ((256, 32768, None), (4096, 4096, [0, 1, 2, 63, 255, 256, 257, 511, 1000, 2047, 2048, 4095])):
+        c = Case(M, ctx, 1, g, 64)
+        ql = absorb(c.q, kvb64, PF)
+        parts, lses, errs, ers = [], [], [], []
+        for r in range(2):
+            pr, lr_ = attn(ql, c.list, c.slot, c.kr8[r], c.tr[r], 2, r, PF, ws, torch.float32, True)
+            eo, el = emu_q8pf(ql, c, r, picks)
+            sel = torch.arange(M, device="cuda") if picks is None else torch.tensor(picks, device="cuda")
+            errs.append(rel(pr[sel], eo[sel]))
+            fin = torch.isfinite(el[sel])
+            ers.append(float((lr_[sel][fin] - el[sel][fin]).abs().max()) if bool(fin.any()) else 0.0)
+            ers.append(float((torch.isfinite(lr_[sel]) != fin).sum()))
+            parts.append(pr), lses.append(lr_)
+        mo = [merge(parts, lses, 32 * r) for r in range(2)]
+        m32 = torch.cat([mo[0][1], mo[1][1]], 1)
+        sel = torch.arange(M, device="cuda") if picks is None else torch.tensor(picks, device="cuda")
+        full_rows = c.rows()[sel]
+
+        class Sel:
+            def rows(self):
+                return full_rows
+        ex = ref_attn(ql[sel], Sel(), fp8_rows_deq(c.kv8))
+        good = max(errs) < 1e-3 and ers[0] < 1e-3 and ers[2] < 1e-3 and ers[1] == 0 and ers[3] == 0
+        ok &= good
+        print(f"[mla] P631 FP8 Q/P prefill M {M} @{ctx >> 10}K{' (rows ' + str(len(picks)) + ')' if picks else ''}: vs "
+              f"emulation part {errs[0]:.2e} / {errs[1]:.2e}, lse {ers[0]:.1e} / {ers[2]:.1e} (inf mismatches "
+              f"{int(ers[1])} / {int(ers[3])}) · merged vs fp32 exact {rel(m32[sel], ex):.2e} → {'OK' if good else 'FAIL'}")
+        del c
+    c = Case(4096, 131072, 1, g, 64)
+    ql = absorb(c.q, kvb64, PF)
+    pa, la = attn(ql, c.list, c.slot, c.kr8[0], c.tr[0], 2, 0, PF, ws, BF, True)
+    same = True
+    for a, b in ((0, 1000), (1000, 4096)):
+        q1, l1, s1 = sub(c, a, b)
+        p1, x1 = attn(ql[a:b].contiguous(), l1, s1, c.kr8[0], c.tr[0], 2, 0, PF, ws, BF, True)
+        same &= bitwise(p1, pa[a:b]) and bitwise(x1, la[a:b])
+    ok &= same
+    print(f"[mla] P631 prefill 4096 rows @128K == 1000 + 3096 (bitwise): {'OK' if same else 'FAIL'}")
+    del c
+    # P633 (kDec, bf16 Q / P) == base bitwise: M 1 (pieces), 6, 24 (4 × 6), 64 (16 × 4) @8K, both ranks, poisoned ws
+    same = True
+    for M, nseq in ((1, 1), (6, 1), (24, 4), (64, 16)):
+        c = Case(M, 8192, nseq, g)
+        ql = absorb(c.q, kvb64, DEC)
+        for r in range(2):
+            pb, lb = bf16_qp(lambda: with_patch("mla_dec_ws", False, lambda: attn(ql, c.list, c.slot, c.kr8[r], c.tr[r],
+                                                                                 2, r, DEC, ws, BF, True)))
+            pp_, lp = bf16_qp(lambda: with_patch("mla_dec_ws", True, lambda: attn(ql, c.list, c.slot, c.kr8[r], c.tr[r],
+                                                                                 2, r, DEC, ws, BF, True)))
+            same &= bitwise(pb, pp_) and bitwise(lb, lp)
+        del c
+    ok &= same
+    print(f"[mla] P633 kDec == base at M 1, 6, 24, 64 @8K (both ranks; bitwise, poisoned): {'OK' if same else 'FAIL'}")
+    print(f"[mla] check2 {'OK' if ok else 'FAIL'}")
+    return ok
+
+
 def time_all():
+    """the one ms table, rank 0 of the split, fp8 cache: decode / verify M 1, 6 (@128K), M 24 = 4 × 6 (@8K), M 64 =
+    16 × 4 (@128K): absorb32, attn base / P633 / FP8 Q/P, merge, vup32; prefill 4096 @128K: absorb64, attn base / P630
+    / FP8 Q/P (P631), merge, vup32. L2-cold, median of 9; floor = max(bytes / 273 GB/s, FLOPs / 90 TFLOPS)"""
     g = torch.Generator(device="cuda").manual_seed(2)
     m = mod()
     kvb64, kvb32 = weights(g, HA), weights(g, H)
     ws = torch.zeros(m.ws_bytes(), dtype=torch.uint8, device="cuda")
-    print("[mla] rank 0 of the split, fp8 cache, 64 heads over its own tokens, bf16 partials; ms (L2-cold, median of 9)"
-          " measured / floor")
-    hdr = ("absorb64", "attn FP8 Q/P", "attn bf16 Q/P", "merge bf16", "vup")
-    print(f"{'regime':<18}{'ctx':>6}  " + "  ".join(f"{h:>16}" for h in hdr))
-    for ctx in (131072,):
-        for name, M, nseq, kind, block in (("decode M 1", 1, 1, DEC, None), ("mid M 64 (16×4)", 64, 16, DEC, None),
-                                           ("prefill 4096", 4096, 1, PF, 64)):
-            c = Case(M, ctx, nseq, g, block, store=False)
-            # one physical page set (ctx / 2 rank-local tokens) shared by every slot through its own random page order
-            pages = (ctx // 2) >> PS
-            c.tr = [torch.stack([torch.randperm(pages, generator=g, device="cuda") for _ in range(nseq)]).int()
-                    .contiguous() for _ in range(2)]
-            c.kr8 = [fill_fp8_cache(pages << PS, g), None]
-            ql = absorb(c.q, kvb64, kind)
-            part = torch.empty(M, HA, LAT, dtype=BF, device="cuda")
-            p32 = torch.empty(M, HA, LAT, device="cuda")
-            lse = torch.empty(M, HA, device="cuda")
-            ol = torch.empty(M, H, LAT, dtype=BF, device="cuda")
-            o = torch.empty(M, H * V, dtype=BF, device="cuda")
-            ql64 = torch.empty(M, HA, LAT, dtype=BF, device="cuda")
-            ql32 = torch.empty(M, H, LAT, dtype=BF, device="cuda")
-            f_att = lambda: m.attn(ql, c.list[0], c.list[1], c.slot, c.kr8[0], c.tr[0], PS, 0, 2, 0, E, E, part, lse,  # noqa: E731
-                                   ws, kind)
-
-            def f_att16():
-                os.environ.pop("G53_MLA_QP_FP8", None)
-                f_att()
-                os.environ["G53_MLA_QP_FP8"] = "1"
-
-            fns = [lambda: m.absorb(c.q, kvb64, ql64, kind), f_att, f_att16,
-                   lambda: m.merge(part[:, :H], lse[:, :H], part[:, H:], lse[:, H:], ol, E),
-                   lambda: m.vup(ol, kvb32, o, kind)]
-            for f in fns:
-                f()
-            t = [cold_ms(f) for f in fns]
-            rows = c.rows(2, 0)
-            keys = int((rows >= 0).sum())
-            uniq = int(torch.unique(rows[rows >= 0]).numel())
-            wuk = HA * 256 * 512 * 2
-            fa = floor_ms(uniq * RB8 + M * HA * LAT * 4, 4 * keys * HA * LAT)  # at the bf16 MMA rate
-            fl = [floor_ms(wuk + M * HA * (NOPE + LAT) * 2, 2 * M * HA * NOPE * LAT),
-                  max(floor_ms(uniq * RB8 + M * HA * LAT * 4, 0), fa / 2 * 1.5),  # e4m3 MMA 2×, P in two limbs
-                  fa, floor_ms(M * H * LAT * (2 + 2 + 2), 0),
-                  floor_ms(wuk // 2 + M * H * (LAT + V) * 2, 2 * M * H * LAT * V)]
-            cells = "  ".join(f"{a:8.3f} / {b:5.3f}" for a, b in zip(t, fl))
-            print(f"{name:<18}{ctx >> 10:>5}K  {cells}   (rank-0 rows {uniq}, keys {keys})")
-            del c
+    wuk = HA * 256 * 512 * 2
+    print("[mla] rank 0 of the split, fp8 cache, bf16 partials; ms measured / floor (L2-cold, median of 9)")
+    for name, M, nseq, ctx, kind in (("dec M 1", 1, 1, 131072, DEC), ("verify M 6", 6, 1, 131072, DEC),
+                                     ("c=4 M 24 (4×6)", 24, 4, 8192, DEC), ("mid M 64 (16×4)", 64, 16, 131072, DEC),
+                                     ("prefill 4096", 4096, 1, 131072, PF)):
+        c = Case(M, ctx, nseq, g, 64 if kind == PF else None, store=False)
+        pages = (ctx // 2) >> PS
+        c.tr = [torch.stack([torch.randperm(pages, generator=g, device="cuda") for _ in range(nseq)]).int().contiguous()
+                for _ in range(2)]
+        c.kr8 = [fill_fp8_cache(pages << PS, g), None]
+        ql = absorb(c.q, kvb64, kind)
+        part = torch.empty(M, HA, LAT, dtype=BF, device="cuda")
+        lse = torch.empty(M, HA, device="cuda")
+        ol = torch.empty(M, H, LAT, dtype=BF, device="cuda")
+        o = torch.empty(M, H * V, dtype=BF, device="cuda")
+        q32 = torch.empty(M, H, LAT, dtype=BF, device="cuda")
+        q64 = torch.empty(M, HA, LAT, dtype=BF, device="cuda")
+        f_att = lambda: m.attn(ql, c.list[0], c.list[1], c.slot, c.kr8[0], c.tr[0], PS, 0, 2, 0, E, E, part, lse,  # noqa: E731
+                               ws, kind)
+        rows = c.rows(2, 0)
+        keys = int((rows >= 0).sum())
+        uniq = int(torch.unique(rows[rows >= 0]).numel())
+        f_attn = floor_ms(uniq * RB8 + M * HA * LAT * 4, 4 * keys * HA * LAT)
+        f_merge = floor_ms(M * H * LAT * 6, 0)
+        f_vup = floor_ms(wuk // 2 + M * H * (LAT + V) * 2, 2 * M * H * LAT * V)
+        cells = []
+        def timed(fn, patch=None, on=False, qp16=True):
+            def run():
+                fn()
+                return cold_ms(fn)
+            r = (lambda: with_patch(patch, on, run)) if patch else run
+            return bf16_qp(r) if qp16 else r()
+        if kind == DEC:
+            f_abs = floor_ms(wuk // 2 + M * H * (NOPE + LAT) * 2, 2 * M * H * NOPE * LAT)
+            cells.append(("absorb32", timed(lambda: m.absorb(c.q, kvb32, q32, kind)), f_abs))
+            cells.append(("attn", timed(f_att, "mla_dec_ws", False), f_attn))
+            cells.append(("attn P633", timed(f_att, "mla_dec_ws", True), f_attn))
+            cells.append(("attn FP8", timed(f_att, qp16=False), max(floor_ms(uniq * RB8, 0), f_attn / 2 * 1.5)))
+        else:
+            t_abs = cold_ms(lambda: m.absorb(c.q, kvb64, q64, kind))
+            cells.append(("absorb64", t_abs, floor_ms(wuk + M * HA * (NOPE + LAT) * 2, 2 * M * HA * NOPE * LAT)))
+            for nm, on in (("attn base", False), ("attn P630", True)):
+                def run():
+                    f_att()
+                    return cold_ms(f_att)
+                cells.append((nm, bf16_qp(lambda: with_patch("mla_pf_ws", on, run)), f_attn))
+            f_att()
+            cells.append(("attn FP8 P631", cold_ms(f_att), max(floor_ms(uniq * RB8, 0), f_attn / 2 * 1.5)))
+        cells.append(("merge", cold_ms(lambda: m.merge(part[:, :H], lse[:, :H], part[:, H:], lse[:, H:], ol, E)), f_merge))
+        cells.append(("vup32", timed(lambda: m.vup(ol, kvb32, o, kind)), f_vup))
+        print(f"[mla] {name:<16} @{ctx >> 10}K  " + " · ".join(f"{a} {t:.3f}/{f:.3f}" for a, t, f in cells) +
+              f"   (rank-0 rows {uniq}, keys {keys})")
+        del c
 
 
 if __name__ == "__main__":
@@ -427,7 +594,7 @@ if __name__ == "__main__":
         mod()
         print("[mla] build OK")
     elif what == "check":
-        sys.exit(0 if check() else 1)
+        sys.exit(0 if check() and check2() else 1)
     elif what == "time":
         time_all()
     else:

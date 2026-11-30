@@ -146,21 +146,15 @@ class Mtp {
   void rewind(int slot, long q);
 
   // ---- tests -----------------------------------------------------------------------------------------------------
-  // The last draft() call's device buffers: per step k < ndraft the full logit rows [B][vocab] fp32, g [B][4096]
-  // (step k's output hidden), u [B][4096] (its eh output), and step 0's list of sequence b ([kIdxLd] int32, cnt).
+  // The last draft() call's device buffers: per step k < ndraft the full logit rows [B][vocab] fp32 and g [B][4096]
+  // (step k's output hidden).
   const float* t_logits(int k) const;
   const bf16* t_g(int k) const;
-  const bf16* t_u(int k) const;
-  const int* t_list(int* ld, const int** cnt) const;
   void t_eager(bool on);  // force eager draft() (no graph) — the pair test drives two ranks on one GPU
   void t_head(int head);  // switch the draft head (kMtpHeadNvfp4 needs the copy: MtpCfg::head or t_all at upload)
   void t_kvb(bool fp8);   // switch the kv_b form (the other needs MtpCfg::t_all)
   void t_eh(bool split);  // switch the eh_proj form (the other needs MtpCfg::t_all)
   void t_nd(int n);       // run only the first n steps of the chain (n ≤ ndraft; the later drafts are stale)
-  // the last step's attention output (after its all-reduce), r, MoE output (after its all-reduce) [B][4096] (which
-  // 0 / 1 / 2) and its routed expert ids [B][8]
-  const bf16* t_buf(int which) const;
-  const int* t_ids() const;
   double t_last_ms() const;  // wall ms of the last draft() (events on the stream, includes the D2H of the drafts)
 
   struct Impl;

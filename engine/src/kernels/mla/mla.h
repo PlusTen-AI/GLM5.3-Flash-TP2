@@ -21,7 +21,8 @@
 // upstream's fp8_ds_mla rows (MlaCache, boss 11-30). On an fp8 cache the default (boss 11-30) is upstream's attention
 // math on GB10 — FlashInfer 0.7.4 sparse_mla_sm120 GLM53_NOPE: Q per (head, 128 dims) and P per (head, 128-dim V
 // chunk, 64-key block) quantized to e4m3 inside the kernel, Q·K and P·V on e4m3 MMAs (mla.cu "FP8 Q and P");
-// Default since 11-30: bf16 Q / P (the cache read back exactly, bf16 MMAs) — faster today; G53_MLA_QP_FP8=1 = upstream's FP8 Q / P. Position split (boss 11-30):
+// Default since 11-30: bf16 Q / P (the cache read back exactly, bf16 MMAs); G53_MLA_QP_FP8=1 = upstream's FP8 Q / P in
+// both kinds, =pf in prefill chunks only (FP8 kPrefill rule below). Position split (boss 11-30):
 // each rank attends all 64 heads over the selected tokens it owns → partial (o / l, lse) → the model exchanges
 // heads → mla_merge (exact, fp32) → W_UV.
 //
@@ -52,6 +53,12 @@
 //       l = l·2^(m − mn) + (Σ_tile p)·2^(ref − mn);  m = mn;  o = o·2^(ref' − ref) + bf16(p)·V  (ref' previous tile's)
 //     o_lat = bf16(o · (2^(ref − m) / l)). Deterministic and chunk-size invariant (a row's chain is its own); checked
 //     against the reference, not against kDec's bits.
+//   FP8 Q / P kPrefill (session 2, kernels/mla/p631_q8pf.cuh): the row's valid entries in blocks of 64 keys from the
+//     first, one online softmax over the row (no chunks, no fold), upstream's Q / score / P math per block (mla.cu
+//     "FP8 Q and P"; Σw a lane's 16 keys then xor 1, 2; xv's MMA chain keys 0…31 hi, lo, then 32…63 hi, lo, the second
+//     half skipped for blocks of ≤ 32 keys); deterministic, chunk-size invariant.
+// Prefill V-space merge (mla_vup_heads + mla_merge_v, the model's choice): each rank's bf16 partial of all 64 heads
+//   through W_UV (bf16 out), the peer's half exchanged, merged in fp32 as mla_merge → bf16 o_proj input.
 // W_UK / W_UV: one m16n8k16 chain over k (k16 steps ascending from +0) per output element in every regime: the same
 // bits for any M, tile or kind.
 //
@@ -151,6 +158,16 @@ void mla_merge(const void* p0, const float* l0, const void* p1, const float* l1,
 
 // o_lat [M][32][512] → o [M][ldo] bf16 (head h at cols 256h …; ldo ≥ 8192); kvb: this rank's 32 heads
 void mla_vup(const bf16* o_lat, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s);
+
+// Prefill under the position split, the merge in V space (half the exchanged bytes): W_UV of H heads (32 | 64; kvb:
+// those heads' kv_b rows, e.g. kv_b whole under P602) on x [M][H][512] (a rank's partial o / l, bf16) → o [M][ldo]
+// bf16, head h at cols 256h … (the same chain per element as mla_vup) …
+void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s);
+// … the peer's 32 heads of it exchanged (16 KiB a row instead of 32), then the exact merge of the two ranks' V
+// partials of this rank's heads: p_r rows [M] at stride ldp elements, 32 × 256 bf16 each, l_r as mla_merge; fp32,
+// rank order, mla_merge's formula → o [M][ldo] bf16 (head h at cols 256h …: o_proj's input)
+void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp, long ldl, int M, bf16* o,
+                 long ldo, cudaStream_t s);
 
 // The step's cache rows: kvn [M][ldk] bf16 (kv_a_layernorm output, cols 0…511) → token pos[m] of slot[m], the rows this
 // rank owns (fp8: upstream's quantization, above)

@@ -89,6 +89,22 @@ __device__ __forceinline__ float ex2(float x) {
   return y;
 }
 
+// a / b correctly rounded without __fdiv_rn's slow-path subroutine (a CALL makes ptxas ignore setmaxnreg): the FFMA
+// sequence of its fast path (rcp, one reciprocal refinement, two quotient corrections), whose result is IEEE RN for
+// the operands it is taken with — the callers' b is normal in [2^-100, 2^100] and a finite; |a| < 2^-100 (o of a
+// cancelling head, or 0) is scaled by 2^100 first (exact; the result scaled back exactly unless it is subnormal)
+__device__ __forceinline__ float div_rn(float a, float b) {
+  float r;
+  asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(b));
+  r = __fmaf_rn(__fmaf_rn(-b, r, 1.f), r, r);
+  const bool tiny = fabsf(a) < 0x1p-100f;
+  const float x = tiny ? __fmul_rn(a, 0x1p100f) : a;
+  float q = __fmaf_rn(x, r, 0.f);
+  q = __fmaf_rn(r, __fmaf_rn(-b, q, x), q);
+  q = __fmaf_rn(r, __fmaf_rn(-b, q, x), q);
+  return tiny ? __fmul_rn(q, 0x1p-100f) : q;
+}
+
 // fold of state A (mA, lA) with partial B (mB, lB), base 2: mode 0 o = oA·fa + oB·fb, 1 o = oB (A empty), 2 o = oA
 // (B empty). No contraction (explicit _rn): every kernel computes the same bits.
 struct Fold {

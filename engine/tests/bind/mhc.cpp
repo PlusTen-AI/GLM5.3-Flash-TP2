@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kernels/mhc/mhc.h"
+#include "model/patches.h"
 
 namespace mh = glm53f::mhc;
 
@@ -28,6 +29,7 @@ int upload(torch::Tensor fn, torch::Tensor base, torch::Tensor scale, torch::Ten
 }
 
 void reserve(int rows) { mh::reserve(rows); }
+void set_patch(const std::string& name, bool on) { glm53f::patch::set(name, on); }
 void force_base(bool on) { mh::force_base(on); }
 void poison() { cudaMemsetAsync(mh::workspace(), 0xff, mh::workspace_bytes(), cur()); }  // NaN partials
 
@@ -51,6 +53,22 @@ std::vector<torch::Tensor> run(int what, int kind, int h, torch::Tensor in, torc
   auto Ro = R.clone(), po = post.clone(), co = comb.clone();
   auto inp = torch::full({M, 4096}, -1.0, R.options());
   call(what, kind, h, in, Ro, po, co, inp, cur());
+  return {Ro, po, co, inp};
+}
+
+// the row-range entries on copies: each (r0, n) of `ranges` in turn on the same buffers (rows outside every range keep
+// the inputs / −1); what 1 post + pre, 2 layer-0 pre; returns R', post, comb, inp
+std::vector<torch::Tensor> run_rows(int what, int kind, int h, torch::Tensor in, torch::Tensor R, torch::Tensor post,
+                                    torch::Tensor comb, const std::vector<int>& ranges) {
+  const int M = int(R.size(0));
+  auto Ro = R.clone(), po = post.clone(), co = comb.clone();
+  auto inp = torch::full({M, 4096}, -1.0, R.options());
+  const auto k = kind ? mh::Kind::prefill : mh::Kind::dec;
+  const mh::Step st{bp(in), bp(Ro), po.data_ptr<float>(), co.data_ptr<float>(), bp(inp)};
+  for (size_t i = 0; i + 1 < ranges.size(); i += 2) {
+    if (what == 1) mh::post_pre_rows(g_m.at(h), st, ranges[i], ranges[i + 1], k, cur());
+    else mh::pre_embed_rows(g_m.at(h), st, ranges[i], ranges[i + 1], k, cur());
+  }
   return {Ro, po, co, inp};
 }
 
@@ -100,6 +118,8 @@ std::vector<int64_t> device() {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("upload", &upload);
   m.def("reserve", &reserve);
+  m.def("set_patch", &set_patch);
+  m.def("run_rows", &run_rows);
   m.def("force_base", &force_base);
   m.def("poison", &poison);
   m.def("run", &run);

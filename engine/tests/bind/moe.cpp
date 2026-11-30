@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "kernels/moe/moe.h"
+#include "model/patches.h"
 
 namespace mo = glm53f::moe;
 namespace {
@@ -121,9 +122,16 @@ std::vector<double> pf_prof(int h, int sh, torch::Tensor x) {
   return {ms[0], ms[1], ms[2], ms[3]};
 }
 std::vector<double> phases(int sh) {
-  double us[5];
+  double us[7];
   mo::moe_last_phases(Ss.at(sh), us, cur());
-  return {us[0], us[1], us[2], us[3], us[4]};
+  return std::vector<double>(us, us + 7);
+}
+void set_patch(const std::string& name, bool on) { glm53f::patch::set(name, on); }
+bool patch_on(const std::string& name) { return glm53f::patch::on(name); }
+std::vector<double> bytes(int h) {  // (device bytes of the experts, P611 escape-pool blocks)
+  unsigned esc = 0;
+  const size_t b = mo::moe_bytes(Ws.at(h), &esc);
+  return {double(b), double(esc)};
 }
 
 // median ms of `iters` calls, each timed alone with events, a 96 MB write between calls (L2 flushed)
@@ -173,5 +181,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("phases", &phases);
   m.def("pf_prof", &pf_prof);
   m.def("probe_a4", &probe_a4);
+  m.def("set_patch", &set_patch);
+  m.def("patch_on", &patch_on);
+  m.def("bytes", &bytes);
   m.def("time_ms", &time_ms);
 }

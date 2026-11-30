@@ -137,7 +137,7 @@ if a.rank == 1:
     calls = link.reader(link.hello(sock, 1, digest()))
     eng = load_engine(1)
     eng.init(a.model, a.table, 1, head, sv["slots"], sv["context"], max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS,
-             cl["nccl_port"], KV_POOL, bool(BLOCK))
+             cl["nccl_port"], KV_POOL, bool(BLOCK), max(1, BLOCK))
     n = link.replay(eng, calls)  # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
     close_engine(eng, "serve")
     qlog.ok("serve", f"rank 1 stopped · {n:,} engine calls")
@@ -202,7 +202,7 @@ from scheduler import Scheduler, VerifyCost  # noqa: E402
 
 eng = load_engine(0)
 eng.init(a.model, a.table, 0, head, sv["slots"], sv["context"], max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS,
-         cl["nccl_port"], KV_POOL, bool(BLOCK))
+         cl["nccl_port"], KV_POOL, bool(BLOCK), max(1, BLOCK))
 chat = Chat(a.model)
 m = link.Mirror(eng, sock)
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)

@@ -5,6 +5,7 @@
 #include <torch/extension.h>
 
 #include "kernels/mla/mla.h"
+#include "model/patches.h"
 
 namespace {
 using glm53f::bf16;
@@ -89,4 +90,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("attn", &attn);
   m.def("merge", &merge);
   m.def("kv_store", &kv_store);
+  m.def("patch", [](const std::string& n, bool on) { glm53f::patch::set(n, on); });
+  m.def("patch_on", [](const std::string& n) { return glm53f::patch::on(n); });
 }

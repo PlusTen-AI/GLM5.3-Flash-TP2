@@ -244,16 +244,39 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
     for (int i = ps[p]; i < ps[p + 1]; i++) part[i] = p;
   // side placement: fork after the last call it depends on, join before the first later call that conflicts
   const int ns = std::clamp(m.nside, 1, kMaxSides);
-  std::vector<int> sid(N, 0), fork(N, -1), join(N, -1);  // join −1: at the end of the fork's part
+  std::vector<int> sid(N, 0), fork(N, -1), join(N, -1);  // join −1: at the end of the fork's part, −3: covered (P672)
   std::vector<int> busy(ns + 1, -1);                     // per side stream: where its last op is joined
+  std::vector<int> last(ns + 1, -1);                     // per side stream: its last op (P672)
+  std::vector<char> chained(N, 0);                       // P672: right behind its dependency on the same stream, no fork
+  const bool chain_on = patch::on(patch::side_chain);
   for (int i = 0; i < N && m.sides; i++) {
     const POp& o = *insts_[i].op;
     if (!o.side || !o.run || o.coll.kind != PColl::kNone || (o.side_rows > 0 && M > o.side_rows) ||
         (o.gate && !patch::on(patch::Id(o.gate))))
       continue;
     int f = o.early ? 0 : std::max(layer_first_[insts_[i].layer + 1], ps[part[i]]);
-    for (int j = 0; j < i; j++)
-      if (conflict(i, j)) f = std::max(f, sid[j] ? (join[j] >= 0 ? join[j] : ps[part[fork[j]] + 1]) : j + 1);
+    // P672 side_chain: the one side op it depends on that would be joined right here (its first later conflict is
+    // this op) and is the last op of its stream — this op runs behind it on that stream (the stream's order is the
+    // dependency): no join of it on main, no fork; its join is this op's (when that comes no later than its own next
+    // conflict)
+    int ch = -1, fm = f;
+    bool chain_ok = chain_on;
+    for (int j = 0; j < i; j++) {
+      if (!conflict(i, j)) continue;
+      if (!sid[j]) {
+        fm = std::max(fm, j + 1);
+        continue;
+      }
+      const int jj = join[j] >= 0 ? join[j] : ps[part[fork[j]] + 1];
+      if (chain_on && jj == i && join[j] == i && last[sid[j]] == j && part[fork[j]] == part[i]) {
+        if (ch < 0) ch = j;
+        else chain_ok = false;
+      } else {
+        fm = std::max(fm, jj);
+      }
+    }
+    if (ch >= 0 && (!chain_ok || fm > i)) fm = std::max(fm, i), ch = -1;  // (not chainable: as the base — joined here)
+    f = std::max(fm, ch >= 0 ? fork[ch] : fm);
     if (f > i) continue;  // (a side op it depends on is joined only after it: stays on main)
     const int pe = ps[part[f] + 1];
     int g = -1;
@@ -263,11 +286,23 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
         break;
       }
     int t = o.stream > 0 && o.stream <= ns ? o.stream : 0;
+    if (ch >= 0) {
+      t = sid[ch];
+      chained[i] = fm <= fork[ch];  // its main inputs were ready at the dependency's fork: no fork of its own
+      int h = -1;                   // the dependency's next conflict after this op
+      for (int j = i + 1; j < pe; j++)
+        if (conflict(ch, j)) {
+          h = j;
+          break;
+        }
+      join[ch] = h >= 0 && (g < 0 || h < g) ? h : -3;  // (−3: this op's join waits for it too)
+    }
     if (!t)
       for (int q = 1; q <= ns && !t; q++)
         if (busy[q] <= f) t = q;
     if (!t) t = int(std::min_element(busy.begin() + 1, busy.end()) - busy.begin());
     busy[t] = std::max(busy[t], g >= 0 ? g : pe);
+    last[t] = i;
     sid[i] = t, fork[i] = f, join[i] = g;
   }
   std::vector<std::vector<int>> forks_at(N + 1), joins_at(N + 1), end_joins(np);
@@ -275,7 +310,7 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
     if (sid[i]) {
       forks_at[fork[i]].push_back(i);
       if (join[i] >= 0) joins_at[join[i]].push_back(i);
-      else end_joins[part[fork[i]]].push_back(i);
+      else if (join[i] == -1) end_joins[part[fork[i]]].push_back(i);
     }
   std::vector<int> nxt(N + 1, -1);  // the next main call at or after a position
   for (int i = N - 1; i >= 0; i--)
@@ -296,11 +331,14 @@ std::unique_ptr<Program::Plan> Program::build_dec(int M, const PMode& m) {
       for (int i : joins_at[pos]) wait(i);
       for (int i : forks_at[pos]) {
         const int t = sid[i];
-        if (kern[t] && pdl(i)) it.push_back(It{It::kCut, i, 0, 0, -1, t}), kern[t] = false;
-        it.push_back(It{It::kFork, i, 0, 0, -1, t});
+        if (!chained[i]) {
+          if (kern[t] && pdl(i)) it.push_back(It{It::kCut, i, 0, 0, -1, t}), kern[t] = false;
+          it.push_back(It{It::kFork, i, 0, 0, -1, t});
+        }
         it.push_back(It{It::kRun, i, 0, M, -1, t});
         kern[t] = true;
         if (join[i] >= 0 && pdl(nxt[join[i]])) it.push_back(It{It::kCut, i, 0, 0, -1, t}), kern[t] = false;
+        if (join[i] == -3) continue;  // (P672: a later op on this stream is joined for it — no event)
         const int e = int(std::find(evf.begin(), evf.end(), 1) - evf.begin());
         if (e >= kEvents) qlog::fail("program", "more than %d side ops outstanding", kEvents);
         evf[e] = 0, ev[i] = e;
@@ -348,6 +386,9 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   const int N = int(insts_.size()), nln = Ln.n(), rank = comm_ ? comm_->rank() : 0;
   const int world = comm_ ? comm_->world() : 1, K = nlayers() + 3;
   const bool sp = m.sp && world == 2 && Ln.even();
+  // P673 whole_lanes: a kWhole op's all-reduce (the MoE's) issued lane by lane — a reduce-scatter like the lanes' when
+  // only SP ops read it — so each lane's next calls wait for that lane's rows only
+  const bool whole_lanes = patch::on(patch::whole_lanes);
   // which ops run sequence parallel
   std::vector<char> spon(N, 0);
   for (int i = 0; i < N && sp; i++) {
@@ -375,7 +416,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
           half[k] = 0;
         }
     for (int k : in.wk) half[k] = spon[i], lastw[k] = i;
-    if (in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && in.op->rows != Rows::kWhole) {
+    if (in.op->coll.kind == PColl::kAllReduce && !in.op->coll.f32 && (in.op->rows != Rows::kWhole || whole_lanes)) {
       const int k = bkey(in.op->coll.buf, in.layer);
       bool ok = true, any = false;
       for (int j = i + 1; j < N && ok; j++) {  // (a later all-reduce of the same buffer: its run writes it first)
@@ -508,7 +549,11 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
     if (insts_[a].op->rows == Rows::kWhole) {
       const Range all{0, M};
       if (insts_[a].op->run) run(a, all, -1, true);
-      if (insts_[a].op->coll.kind != PColl::kNone) coll(a, all, -1, true);
+      if (whole_lanes && insts_[a].op->coll.kind == PColl::kAllReduce) {  // P673: lane by lane (each its own ticket)
+        for (int k = 0; k < nln; k++) coll(a, lane(k), k, false);
+      } else if (insts_[a].op->coll.kind != PColl::kNone) {
+        coll(a, all, -1, true);
+      }
       for (auto [i, k] : later) emit(i, k);
       later.clear();
     } else {

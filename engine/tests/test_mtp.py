@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""test_mtp.py — the MTP drafter (engine/src/model/mtp.{h,cc}, kernels/dhead) on the checkpoint's layer 45.
+"""test_mtp.py — the MTP drafter (engine/src/model/mtp.{h,cc}, kernels/dhead) on the checkpoint's layer 45, its own
+formats (shared MXFP8 head, kv_b MXFP8, experts W4A16).
 
   python3 engine/tests/test_mtp.py build   compile the binding only
-  python3 engine/tests/test_mtp.py check   the reference's chain (tools/ref/glm53f_ref.py dumps, <work>/dumps/ref):
-                                           step 0 over the 64 prompt rows (pass 0's final-norm hidden, next tokens =
-                                           the prompt shifted + the first generated token), 4 chained drafts — both TP2
-                                           rank halves on one GPU (tests/bind/mtp_test.cpp pair mode). Drafts == the
-                                           reference's, per step the logits / g / u vs its dumps; the same with the
-                                           NVFP4 draft head (tokens reported, not required)
-  python3 engine/tests/test_mtp.py time    one rank's half (rank 0, collectives free): a draft round (step 0 over 3
-                                           kept rows a sequence + 4 chained drafts, as graphs) at B 1 and B 4, context
-                                           8192, greedy — draft head MXFP8 (the target's) vs NVFP4 copy
+  python3 engine/tests/test_mtp.py check   drafts == base: the reference prompt's 64 final-norm rows fed, then one
+                                           draft round of 5 from the held row — both TP2 rank halves on one GPU
+                                           (tests/bind/mtp_test.cpp pair mode, eager), greedy and T 1: the patch set
+                                           G53_MTP_CHECK_SET (default: P680–P683 on) against them all off — drafts,
+                                           every step's logits, g and core/spec's q rows bitwise; the greedy drafts
+                                           against the reference's too
+  python3 engine/tests/test_mtp.py time    ms a draft round at B 1 and 4 for ndraft 5 and 2 (time() below)
 The tensor table: <work>/dev/mtp/table.tsv (written by tools/tensor_table.py if missing).
 """
 import json
@@ -53,114 +52,75 @@ def table():
     return TABLE
 
 
-def rel(a, b):
-    """‖a − b‖ / ‖b‖ and max |a − b| / max |b|"""
-    a, b = a.float(), b.float()
-    return float((a - b).norm() / b.norm().clamp(min=1e-30)), float((a - b).abs().max() / b.abs().max().clamp(min=1e-30))
+PATCHES = "mtp_pdl,mtp_l2pf,mtp_qs_side,mtp_graph_parts"
 
 
-def head_w():
-    """the whole lm_head as exact bf16 (MXFP8 dequant) — the torch form of the target's head"""
-    from safetensors import safe_open
-    sys.path.insert(0, os.path.join(ROOT, "tools/ref"))
-    from glm53f_load import mxfp8_bf16
-    idx = json.load(open(os.path.join(MODEL, "model.safetensors.index.json")))["weight_map"]
-    t = {}
-    for n in ("lm_head.weight", "lm_head.weight_scale"):
-        with safe_open(os.path.join(MODEL, idx[n]), "pt", device="cuda") as f:
-            t[n] = f.get_tensor(n)
-    return mxfp8_bf16(t["lm_head.weight"], t["lm_head.weight_scale"])
-
-
-def head_torch(W, g):
-    """W8A8 MXFP8 logits of one row g (the reference's Linear 'mx' form, fp32 product)"""
-    sys.path.insert(0, os.path.join(ROOT, "tools/ref"))
-    from glm53f_load import mxfp8_act
-    x = mxfp8_act(g.view(1, -1).to(torch.bfloat16)).float()
-    return (x @ W.float().t()).view(-1) if W.numel() < 2**31 else torch.cat(
-        [(x @ W[i:i + 32768].float().t()).view(-1) for i in range(0, W.shape[0], 32768)])
+def apply(M, ps):
+    for t in [x for x in ps.split(",") if x]:
+        M.patch(t[1:], t[0] == "+")
 
 
 def check():
     from safetensors.torch import load_file
     M = mod()
     meta = json.load(open(os.path.join(REF, "meta.json")))
-    p0 = load_file(os.path.join(REF, "pass00.safetensors"), device="cuda")
-    D = load_file(os.path.join(REF, "mtp.safetensors"), device="cuda")
+    h = load_file(os.path.join(REF, "pass00.safetensors"), device="cuda")["final.norm"].to(torch.bfloat16).contiguous()
     ids, gen, want = meta["prompt_ids"], meta["generated_ids"], meta["mtp_drafts"]
-    h = p0["final.norm"].to(torch.bfloat16).contiguous()
-    n = h.shape[0]
-    nxt = ids[1:] + [-1]                       # the last row's token (gen[0]) is q.last: held until the draft
-    M.setup(2, MODEL, table(), 2, 4096, HEAD_FP4, ND, 128, 1024)
-    Wh = head_w()
-    bad = 0
-    for head, name in ((HEAD_MX, "MXFP8 head (the target's)"), (HEAD_FP4, "NVFP4 draft head")):
-        # kv_b FP8 direct (default) — the bf16-copy path (kernels/mla) once with the MXFP8 head as a cross-check
-        if head == HEAD_MX:
-            # step 0 alone: its attention / MoE outputs and routed experts against the reference's
-            r0 = M.ref_run(h, nxt, gen[0], 0.0, head, True, True, 1, 0)
-            ri = D["step0.L45.moe.ids"][-1].long().tolist()
-            parts = " · ".join(f"{n} {rel(r0[n], D[f'step0.mtp.{n}'][-1])[0]:.1e}" for n in ("attn", "r", "moe"))
-            print(f"[mtp] step 0 parts, rel ‖Δ‖ vs reference: {parts} · g {rel(r0['g'][0], D['step0.mtp.g'][-1])[0]:.1e} · "
-                  f"routed experts {sorted(r0['ids'].tolist())} vs {sorted(ri)} "
-                  f"({'same' if sorted(r0['ids'].tolist()) == sorted(ri) else 'DIFFER'})", flush=True)
-            rb = M.ref_run(h, nxt, gen[0], 0.0, head, False, False, ND, 0)
-            print(f"[mtp] kv_b bf16 copy (kernels/mla), eh_proj replicated: drafts {rb['drafts'][0]} · "
-                  f"{'IDENTICAL' if rb['drafts'][0] == want else 'DIFFER'}", flush=True)
-            bad += rb["drafts"][0] != want
-        r = M.ref_run(h, nxt, gen[0], 0.0, head, True, True, ND, 0)
-        same_ranks = r["drafts"][0] == r["drafts"][1] and bool(r["logits"].equal(r["logits_r1"]))
-        ok = r["drafts"][0] == want and same_ranks
-        if head == HEAD_MX:
-            bad += not ok
-        print(f"[mtp] {name}: drafts {r['drafts'][0]} · reference {want} · greedy {gen[1:1 + ND]} · "
-              f"{'IDENTICAL' if r['drafts'][0] == want else 'DIFFER'} · ranks {'equal' if same_ranks else 'DIFFER'} · "
-              f"eager {r['ms'][0]:.1f} ms", flush=True)
-        cnt = int(r["cnt"][0])
-        sl = r["list"][:cnt].long()
-        ref_sl = D["share_tokens"].long()
-        if head == HEAD_MX:
-            print(f"[mtp]   shared list: {cnt} tokens · {'== reference' if sl.equal(ref_sl) else 'DIFFERS from reference'}")
-        for k in range(ND):
-            rl = D[f"step{k}.mtp.logits"][-1].float()
-            ml = r["logits"][k]
-            top = torch.topk(rl, 2).values
-            g_r, g_m = rel(r["g"][k], D[f"step{k}.mtp.g"][-1])
-            u_r, u_m = rel(r["u"][k], D[f"step{k}.mtp.u"][-1])
-            l_r, l_m = rel(ml, rl)
-            line = (f"[mtp]   step {k}: argmax {int(ml.argmax())} / ref {int(rl.argmax())} (ref top-2 margin "
-                    f"{float(top[0] - top[1]):.3f}) · rel ‖Δ‖ (max |Δ| / max): u {u_r:.1e} ({u_m:.1e}) · g {g_r:.1e} "
-                    f"({g_m:.1e}) · logits {l_r:.1e} ({l_m:.1e}, max |Δ| {float((ml - rl).abs().max()):.3f})")
-            if head == HEAD_MX:  # the head alone: torch W8A8 on this g vs the kernel, and on the reference's g
-                tl = head_torch(Wh, r["g"][k])
-                tr = head_torch(Wh, D[f"step{k}.mtp.g"][-1])
-                line += (f" · head(g) kernel vs torch {rel(ml, tl)[0]:.1e} · torch(ref g) vs ref "
-                         f"{rel(tr.to(torch.bfloat16).float(), rl)[0]:.1e}")
-            print(line, flush=True)
-    del Wh
+    nxt = ids[1:] + [-1]  # the last row's token (gen[0]) is q.last: held until the draft
+    M.setup(2, MODEL, table(), 2, 4096, HEAD_MX, ND, 128, 1024)
+    ps = os.environ.get("G53_MTP_CHECK_SET", ",".join("+" + x for x in PATCHES.split(",")))
+    base = ",".join("-" + x for x in PATCHES.split(","))
+    out = {}
+    for name, st in (("base", base), ("set", ps)):
+        apply(M, st)
+        out[name] = (M.ref_run(h, nxt, gen[0], 0.0, HEAD_MX, True, True, ND, 0),
+                     M.ref_run(h, nxt, gen[0], 1.0, HEAD_MX, True, True, ND, 7))
+    (g0, s0), (g1, s1) = out["base"], out["set"]
+    eq = (g1["drafts"] == g0["drafts"] and s1["drafts"] == s0["drafts"] and
+          all(bool(torch.equal(x[k], y[k])) for x, y in ((g1, g0), (s1, s0)) for k in ("logits", "g")) and
+          bool(torch.equal(s1["qs"], s0["qs"])) and bool(torch.equal(s0["qs"], s0["logits"])))
+    ranks = g0["drafts"][0] == g0["drafts"][1] and bool(g0["logits"].equal(g0["logits_r1"]))
+    print(f"[mtp] greedy drafts {g0['drafts'][0]} · reference {want} · "
+          f"{'IDENTICAL' if g0['drafts'][0] == want else 'DIFFER'} · ranks {'equal' if ranks else 'DIFFER'}", flush=True)
+    print(f"[mtp] [{ps}] vs base (pair, eager; greedy + T 1): drafts, logits, g, q rows "
+          f"{'BITWISE' if eq else 'DIFFER'}", flush=True)
     M.close()
+    bad = (g0["drafts"][0] != want) + (not ranks) + (not eq)
     print(f"[mtp] check {'OK' if not bad else 'FAILED'}")
     return bad
 
 
 def time():
+    """ms a draft round (draft() wall: inputs up, graph replay, drafts down) of rank 0's half — each collective held for
+    tools/floor.py's cost (8 µs + bytes / 20 GB/s) with no DRAM traffic, as the RDMA transport leaves the GPU — at B 1
+    and 4 (3 step-0 rows a sequence, context 8192), serving sampling (generation_config: T 1.0, top_p 0.95), ndraft 5
+    and 2. Patch sets G53_MTP_SETS ("+a,-b;…", each applied on top of the previous; default: base, then P680 … P683
+    added one at a time) side by side in the process: 2 warm-up rounds (eager, capture), 8 timed (replays); every set's
+    last round (drafts, draft logits) bitwise against the first set's."""
+    from safetensors.torch import load_file
     M = mod()
-    M.setup(1, MODEL, table(), 4, 16384, HEAD_FP4, ND, 128, 1024)
-    for B in (1, 4):
-        for head, kv8, ehs, tag in ((HEAD_MX, True, True, "head mxfp8 · kv_b fp8 · eh split"),
-                                    (HEAD_FP4, False, True, "head nvfp4 · kv_b bf16 · eh split"),
-                                    (HEAD_FP4, True, False, "head nvfp4 · kv_b fp8 · eh replicated"),
-                                    (HEAD_FP4, True, True, "head nvfp4 · kv_b fp8 · eh split (default)")):
-            ms = M.time_run(B, 3, 8192, 24, 0.0, head, kv8, ehs, False)["ms"]
-            v = sorted(ms[4:])
-            print(f"[mtp] draft round (5 drafts, step 0 over 3 rows a sequence, ctx 8192) B {B} · {tag}: "
-                  f"{v[len(v) // 2]:.3f} ms (median of {len(v)})", flush=True)
-    pr = M.time_run(1, 3, 8192, 6, 0.0, HEAD_FP4, True, True, True)["prof"]
-    print("[mtp] stages (sync mode 2, B 1, default; ms a round, synchronized eager — launch gaps included):")
-    for what, line, ms in pr:
-        print(f"[mtp]   {what:18s} {ms:7.3f}")
-    print(f"[mtp]   total {sum(x[2] for x in pr):.3f}")
-    M.close()
+    meta = json.load(open(os.path.join(REF, "meta.json")))
+    h = load_file(os.path.join(REF, "pass00.safetensors"), device="cuda")["final.norm"].to(torch.bfloat16).contiguous()
+    toks = meta["prompt_ids"]
+    dflt = [",".join("-" + x for x in PATCHES.split(","))] + ["+" + x for x in PATCHES.split(",")]
+    sets = os.environ["G53_MTP_SETS"].split(";") if os.environ.get("G53_MTP_SETS") else dflt
+    for nd in (5, 2):
+        M.setup(1, MODEL, table(), 4, 16384, HEAD_MX, nd, 128, 1024)
+        for B in (1, 4):
+            for ps in sets:
+                apply(M, ps)
+                M.time_run(h, toks, B, 3, 8192, 2, 1.0, 0.95, HEAD_MX, True, True, False)  # eager, capture
+                r = M.time_run(h, toks, B, 3, 8192, 8, 1.0, 0.95, HEAD_MX, True, True, False)
+                v = sorted(r["ms"])
+                same = ""
+                if ps == sets[0]:
+                    ref = r
+                else:
+                    eq = r["drafts"] == ref["drafts"] and bool(torch.equal(r["logits"], ref["logits"]))
+                    same = f" · last round vs [{sets[0]}] {'BITWISE' if eq else 'DIFFER'}"
+                print(f"[mtp] draft round ndraft {nd} · B {B} · [{ps}]: {v[len(v) // 2]:.3f} ms (median of {len(v)}, "
+                      f"min {v[0]:.3f}){same}", flush=True)
+        M.close()
 
 
 if __name__ == "__main__":

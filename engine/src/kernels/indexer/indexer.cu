@@ -8,6 +8,8 @@
 #include <climits>
 
 #include "core/log.h"
+#include "kernels/misc/p380_pdl.cuh"
+#include "model/patches.h"
 
 namespace glm53f {
 namespace {
@@ -69,18 +71,6 @@ __device__ __forceinline__ void mma_e4m3(float d[4], uint32_t a0, uint32_t a1, u
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-// b12x's instruction: block-scaled MXFP8 with unit scales (probe only)
-__device__ __forceinline__ void mma_mx_e4m3(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                            uint32_t b0, uint32_t b1) {
-  const uint32_t sf = 0x7F7F7F7Fu;
-  const uint16_t z = 0;
-  asm volatile(
-      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sf), "h"(z), "h"(z), "r"(sf), "h"(z), "h"(z));
-}
-
 // ---- RFQ on one warp: lane l holds dims 4l … 4l+3 --------------------------------------------------------------------
 // natural-order FWHT, strides 1, 2 in the lane, 4 … 64 over lanes (xor 1 … 16): lower a + b, upper a − b
 __device__ __forceinline__ void fwht128(float (&v)[4], int l) {
@@ -353,13 +343,19 @@ __host__ __device__ inline int sample_count(int ul, int st) {  // sampled pools 
   return 64 * ((fp + st - 1) / st) + (fp % st == 0 ? rem : 0);
 }
 __device__ __forceinline__ int sample_lg(int j, int st) { return ((j >> 6) * st) << 6 | (j & 63); }
+// P642: pools outside the sample (local pages ≢ 0 mod st, st ≥ 2) below local count ul, and the j-th of them
+__host__ __device__ inline int ns_count(int ul, int st) { return ul - sample_count(ul, st); }
+__device__ __forceinline__ int ns_lg(int j, int st) {
+  const int p = j >> 6, s1 = st - 1;
+  return (((p / s1) * st + 1 + p % s1) << 6) | (j & 63);
+}
 
 // kMode 0: fp32 scores at local index; 1: okeys at sample index (pools of local pages ≡ 0 mod st); 2: (okey, g) with
-// key64 ≥ T0[row] appended to the row's candidates. Block = 256 pools (warp w: tiles of 16 at 32w, 32w + 16, keys as
+// key64 ≥ T0[row] appended to the row's candidates (kSkip, P642: only the pools outside the sample, in order). Block = 256 pools (warp w: tiles of 16 at 32w, 32w + 16, keys as
 // the MMA A operand in registers) × ≤ 64 rows of one sequence; per row two 16-head halves (B = the query heads),
 // the next half's 16 MMAs issued before this half's epilogue. Per lane at the end: its own pool G (tile hi = t4 >> 1,
 // group g + 8·(t4 & 1)) — the transposed head sum (HY4 P421): 3 shuffles a half.
-template <int kMode, bool PDL = false>
+template <int kMode, bool kSkip = false, bool PDL = false>
 __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                   const IdxSeq* __restrict__ seqs, int B, int r0, int nrows,
                                                   IdxCache c, int st, float* __restrict__ L,
@@ -381,11 +377,15 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
   if (si < 0) return;
   const IdxSeq q = seqs[si];
   const int ulmax = row_local(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank);
-  const int imax = kMode == 1 ? sample_count(ulmax, st) : ulmax;
+  auto bound = [&](int ul) {
+    return kMode == 1 ? sample_count(ul, st) : (kMode == 2 && kSkip) ? ns_count(ul, st) : ul;
+  };
+  auto map = [&](int i) { return kMode == 1 ? sample_lg(i, st) : (kMode == 2 && kSkip) ? ns_lg(i, st) : i; };
+  const int imax = bound(ulmax);
   if (blockIdx.x * kCG >= imax) return;
   if (threadIdx.x < tn) {
     const int ul = row_local(q.pos0 + tr0 + int(threadIdx.x) - q.row0, c.rank, c.nrank);
-    sul[threadIdx.x] = kMode == 1 ? sample_count(ul, st) : ul;
+    sul[threadIdx.x] = bound(ul);
   }
   __syncthreads();
   const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
@@ -400,7 +400,7 @@ __global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8
 #pragma unroll
   for (int u = 0; u < 2; u++) {
     const int ia = i0 + 16 * u + g, ib = ia + 8;
-    const int la = kMode == 1 ? sample_lg(ia, st) : ia, lb = kMode == 1 ? sample_lg(ib, st) : ib;
+    const int la = map(ia), lb = map(ib);
     uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0, v2 = v0, v3 = v0;
     float sa = 0.f, sb = 0.f;
     if (ia < imax) {
@@ -764,26 +764,56 @@ __global__ void __launch_bounds__(512) k_merge(const IdxCand* __restrict__ in, l
 }
 
 // ---- sampled-bound path (HY4 P330): T0 and the candidates' top K -----------------------------------------------------
-// sample keys Lk [rows][ldl] → T0 = the 512th largest key64 of the row's sample (0 when it has ≤ 512); cnt = 0
+// sample keys Lk [rows][ldl] → T0 = the 512th largest key64 of the row's sample (0 when it has ≤ 512); cnt = 0.
+// P642 (app): the sample's keys ≥ T0 appended to the row's candidates (cnt = their number) — mode 2 then scores only
+// the pools outside the sample: the same candidate set without scoring the sample twice.
 __global__ void __launch_bounds__(256) k_t0(const uint32_t* __restrict__ Lk, int ldl, const IdxSeq* __restrict__ seqs,
                                             int B, int r0, IdxCache c, int st, uint64_t* __restrict__ T0,
-                                            int* __restrict__ cnt) {
+                                            int* __restrict__ cnt, uint32_t* __restrict__ ck, int* __restrict__ cg,
+                                            long cand_ld, int app) {
   __shared__ RadixSh sh;
+  __shared__ int nap;
   const int r = r0 + blockIdx.x, tid = threadIdx.x;
   const int si = find_seq(seqs, B, r);
   const int ul = si < 0 ? 0 : row_local(seqs[si].pos0 + r - seqs[si].row0, c.rank, c.nrank);
   const int n = sample_count(ul, st);
-  if (tid == 0) cnt[blockIdx.x] = 0;
-  if (n <= kIdxTop) {
-    if (tid == 0) T0[blockIdx.x] = 0;
-    return;
-  }
   const int rank = c.rank, nrank = c.nrank;
   const uint32_t* kr = Lk + (size_t)blockIdx.x * ldl;
   auto gof = [=](int i) { return idx_global(sample_lg(i, st), rank, nrank); };
+  if (!app) {
+    if (tid == 0) cnt[blockIdx.x] = 0;
+    if (n <= kIdxTop) {
+      if (tid == 0) T0[blockIdx.x] = 0;
+      return;
+    }
+    auto kof = [=](int i) { return kr[i]; };
+    const uint64_t T = radix_kth(kof, n, gof, kIdxTop, sh);
+    if (tid == 0) T0[blockIdx.x] = T;
+    return;
+  }
   auto kof = [=](int i) { return kr[i]; };
-  const uint64_t T = radix_kth(kof, n, gof, kIdxTop, sh);
-  if (tid == 0) T0[blockIdx.x] = T;
+  const uint64_t T = n > kIdxTop ? radix_kth(kof, n, gof, kIdxTop, sh) : 0;
+  if (tid == 0) T0[blockIdx.x] = T, nap = 0;
+  __syncthreads();
+  const int lane = tid & 31;
+  uint32_t* ko = ck + (size_t)blockIdx.x * cand_ld;
+  int* go = cg + (size_t)blockIdx.x * cand_ld;
+  for (int b0 = 0; b0 < n; b0 += 256) {
+    const int i = b0 + tid;
+    const uint32_t k = i < n ? kr[i] : 0u;
+    const int g = i < n ? gof(i) : 0;
+    const bool keep = i < n && key64(k, g) >= T;
+    const unsigned bal = __ballot_sync(kFull, keep);
+    int at = 0;
+    if (lane == 0 && bal) at = atomicAdd(&nap, __popc(bal));
+    at = __shfl_sync(kFull, at, 0);
+    if (keep) {
+      const int o = at + __popc(bal & ((1u << lane) - 1));
+      ko[o] = k, go[o] = g;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) cnt[blockIdx.x] = nap;
 }
 // candidates ck / cg [rows][ld] (cnt each) → the top K by key64, sorted by g (bitonic over 512, pads INT_MAX) → list
 __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, const int* __restrict__ cg, long ld,
@@ -837,36 +867,9 @@ __global__ void __launch_bounds__(256) k_csel(const uint32_t* __restrict__ ck, c
   list_tail(o, K);
 }
 
-// ---- MMA probe (tests): q8 [n][8][128], k8 [n][16][128] (MMA order) → d [n][3][16][8]: plain, block-scaled, roles
-// swapped (q as A: 8 heads + 8 zero rows; keys as B, two MMAs of 8), each the 4-step chain from 0 -----------------
-__global__ void k_mma_probe(const uint8_t* __restrict__ q8, const uint8_t* __restrict__ k8, float* __restrict__ d) {
-  const int n = blockIdx.x, lane = threadIdx.x, g = lane >> 2, t4 = lane & 3;
-  const uint4* pa = reinterpret_cast<const uint4*>(k8 + ((size_t)n * 16 + g) * 128 + 32 * t4);
-  const uint4* pb = reinterpret_cast<const uint4*>(k8 + ((size_t)n * 16 + g + 8) * 128 + 32 * t4);
-  const uint4* pq = reinterpret_cast<const uint4*>(q8 + ((size_t)n * 8 + g) * 128 + 32 * t4);
-  const uint4 a0 = pa[0], a1 = pa[1], b0 = pb[0], b1 = pb[1], q0 = pq[0], q1 = pq[1];
-  const uint32_t ka[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-  const uint32_t kb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
-  const uint32_t qq[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-  float dp[4] = {0.f, 0.f, 0.f, 0.f}, dm[4] = {0.f, 0.f, 0.f, 0.f}, ds0[4] = {0.f, 0.f, 0.f, 0.f},
-        ds1[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-  for (int kk = 0; kk < 4; kk++) {
-    mma_e4m3(dp, ka[2 * kk], kb[2 * kk], ka[2 * kk + 1], kb[2 * kk + 1], qq[2 * kk], qq[2 * kk + 1]);
-    mma_mx_e4m3(dm, ka[2 * kk], kb[2 * kk], ka[2 * kk + 1], kb[2 * kk + 1], qq[2 * kk], qq[2 * kk + 1]);
-    mma_e4m3(ds0, qq[2 * kk], 0u, qq[2 * kk + 1], 0u, ka[2 * kk], ka[2 * kk + 1]);
-    mma_e4m3(ds1, qq[2 * kk], 0u, qq[2 * kk + 1], 0u, kb[2 * kk], kb[2 * kk + 1]);
-  }
-  float* o = d + (size_t)n * 3 * 128;
-  // keys as A: rows = keys g / g + 8, cols = heads 2t4, 2t4 + 1
-  o[g * 8 + 2 * t4] = dp[0], o[g * 8 + 2 * t4 + 1] = dp[1], o[(g + 8) * 8 + 2 * t4] = dp[2], o[(g + 8) * 8 + 2 * t4 + 1] = dp[3];
-  o += 128;
-  o[g * 8 + 2 * t4] = dm[0], o[g * 8 + 2 * t4 + 1] = dm[1], o[(g + 8) * 8 + 2 * t4] = dm[2], o[(g + 8) * 8 + 2 * t4 + 1] = dm[3];
-  o += 128;
-  // q as A: row = head g, cols = keys 2t4, 2t4 + 1 (ds0) and 8 + 2t4, 9 + 2t4 (ds1) → stored [key][head]
-  o[(2 * t4) * 8 + g] = ds0[0], o[(2 * t4 + 1) * 8 + g] = ds0[1];
-  o[(8 + 2 * t4) * 8 + g] = ds1[0], o[(9 + 2 * t4) * 8 + g] = ds1[1];
-}
+#include "kernels/indexer/p640_score.cuh"
+#include "kernels/indexer/p641_dsel.cuh"
+#include "kernels/indexer/p643_merge2.cuh"
 
 // tests: the LayerNorm of k_pool / k_ring, warp per row
 __global__ void __launch_bounds__(128) k_knorm(const bf16* __restrict__ kraw, int M, IdxW w, bf16* __restrict__ kn) {
@@ -881,6 +884,7 @@ __global__ void __launch_bounds__(128) k_knorm(const bf16* __restrict__ kraw, in
 int round_up(int a, int b) { return (a + b - 1) / b * b; }
 
 int g_path = -1, g_stride = 0;  // tests (idx_force_path)
+int g_cap = 0;                  // tests (idx_dsel_cap)
 
 // sample page stride (HY4 P330, measured there at 128K … 512K, 4096 rows): the least pow2 ≥ 4 with a sample of
 // ≤ 132 pages, ≥ 16 above 34K local pools
@@ -917,33 +921,87 @@ Plan plan(int M, int max_pos, int rank, int nrank, bool prefill) {
   return p;
 }
 
-template <int kMode>
-void score(dim3 grid, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int r0, int rows,
-           IdxCache c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt, uint32_t* ck, int* cg,
-           long cand_ld) {
-  k_score<kMode><<<grid, 256, 0, s>>>(q8, wq, seqs, B, r0, rows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+// launches: the PDL instance (P380 dec_pdl, M ≤ 64) or the plain one — the same kernel body
+template <typename... P, typename... A>
+void go(bool pdl, void (*kb)(P...), void (*kp)(P...), dim3 g, dim3 b, size_t smem, cudaStream_t s, A... args) {
+  if (pdl) p380::launch(kp, g, b, smem, s, args...);
+  else kb<<<g, b, smem, s>>>(static_cast<P>(args)...);
 }
+
+int sm_count() {
+  static const int n = [] {
+    int d = 0, v = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d));
+    return std::max(1, v);
+  }();
+  return n;
+}
+bool al16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; }
+// P640's tiles stage up to 16 rows (66 KiB): the dynamic shared memory limit raised once
+void sq_init() {
+  static const bool done = [] {
+    const int b = int(p640::kSmem);
+    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<0, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    return true;
+  }();
+  (void)done;
+}
+
+// one score pass over local (or sample / outside-sample) indices [0, imax): the base k_score, or (sq: decode-kind
+// steps at long context) P640's k_sq — ≤ 16-row tiles staged once, rounds of 256 pools, about one wave of CTAs
+template <int kMode, bool kSkip = false>
+void score(int imax, bool sq, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B,
+           int r0, int rows, IdxCache c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
+           uint32_t* ck, int* cg, long cand_ld) {
+  if (imax <= 0 || rows <= 0) return;
+  if (!sq || kSkip) {
+    go(pdl, k_score<kMode, kSkip, false>, k_score<kMode, kSkip, true>, dim3(cdiv(imax, kCG), cdiv(rows, kCR) + B),
+       dim3(256), 0, s, q8, wq, seqs, B, r0, rows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+    return;
+  }
+  const size_t smem = size_t(std::min(rows, p640::kTR)) * p640::kStage;
+  const int per_sm = smem <= size_t(48) << 10 ? 2 : 1;  // CTAs an SM (shared memory; ≤ 128 registers a thread)
+  const int rounds = cdiv(imax, p640::kRound), tiles = cdiv(rows, p640::kTR);
+  const int R = std::max(1, cdiv(rounds * tiles, per_sm * sm_count()));
+  const int ppc = p640::kRound * std::min(R, rounds);
+  go(pdl, p640::k_sq<kMode, false>, p640::k_sq<kMode, true>, dim3(cdiv(imax, ppc), cdiv(rows, p640::kTR) + B),
+     dim3(p640::kNT), smem, s, q8, wq, seqs, B, r0, rows, c, st, ppc, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+}
+
+// P640 / P641 from this many local pools (decode kind; ~96K context): measured 11-30 better at 128K and 1M, slower
+// at 8K (latency-bound there: staging + the row selection's fixed steps); P643 above this many rows (prefill)
+int g_min_pools = -1, g_min_rows = -1;  // tests (idx_test_gates)
+int min_pools() { return g_min_pools >= 0 ? g_min_pools : kMinN; }
+int min_rows() { return g_min_rows >= 0 ? g_min_rows : 64; }
 
 }  // namespace
 
 // ---- host --------------------------------------------------------------------------------------------------------------
 void idx_weights(const bf16* x, int M, const IdxW& w, float* out, cudaStream_t s) {
   if (M <= 0) return;
-  if (M <= 64) k_hw_dec<<<dim3(kIdxHeads, cdiv(M, kHwRows)), 32, 0, s>>>(x, M, w.wp, out);
+  if (M <= 64)
+    go(p380::on(M), k_hw_dec<false>, k_hw_dec<true>, dim3(kIdxHeads, cdiv(M, kHwRows)), dim3(32), 0, s, x, M, w.wp,
+       out);
   else k_hw<4, 16><<<dim3(cdiv(M, 64), kIdxHeads / 16), 256, 0, s>>>(x, M, w.wp, out);
 }
 
 void idx_query(const bf16* q, const float* w, int M, uint8_t* q8, float* wq, cudaStream_t s) {
   if (M <= 0) return;
-  k_query<<<cdiv(M * kIdxHeads, 4), 128, 0, s>>>(q, w, M, q8, wq);
+  go(p380::on(M), k_query<false>, k_query<true>, dim3(cdiv(M * kIdxHeads, 4)), dim3(128), 0, s, q, w, M, q8, wq);
 }
 
 void idx_kpool(const bf16* kraw, const bf16* gate, const IdxSeq* seqs, int B, int M, const IdxW& w, IdxCache c,
                cudaStream_t s) {
   if (B <= 0 || M <= 0) return;
+  const bool pdl = p380::on(M);
   const int nslot = (M + 3 * B) / kIdxPool;
-  if (nslot > 0) k_pool<<<cdiv(nslot, 4), 128, 0, s>>>(kraw, gate, seqs, B, nslot, w, c);
-  k_ring<<<dim3(B, kIdxRing / 4), 128, 0, s>>>(kraw, gate, seqs, w, c);
+  if (nslot > 0)
+    go(pdl, k_pool<false>, k_pool<true>, dim3(cdiv(nslot, 4)), dim3(128), 0, s, kraw, gate, seqs, B, nslot, w, c);
+  go(pdl, k_ring<false>, k_ring<true>, dim3(B, kIdxRing / 4), dim3(128), 0, s, kraw, gate, seqs, w, c);
 }
 
 int idx_score_ld(int max_pos, int rank, int nrank) {
@@ -954,12 +1012,13 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
                IdxCache c, float* L, int ldl, cudaStream_t s) {
   const int ul = row_local(max_pos, c.rank, c.nrank);
   if (rows <= 0 || ul <= 0) return;
-  score<0>(dim3(cdiv(ul, kCG), cdiv(rows, kCR) + B), s, q8, wq, seqs, B, r0, rows, c, 1, L, nullptr, ldl, nullptr,
-           nullptr, nullptr, nullptr, 0);
+  const bool sq = patch::on(patch::idx_score_sq) && al16(q8) && al16(wq);  // tests: P640's kernel at any length
+  if (sq) sq_init();
+  score<0>(ul, sq, false, s, q8, wq, seqs, B, r0, rows, c, 1, L, nullptr, ldl, nullptr, nullptr, nullptr, nullptr, 0);
 }
 
 size_t idx_ws_bytes(int rows, int max_pos, int nrank, bool prefill) {
-  size_t m = 0;
+  size_t m = 0;  // the base's layouts (P641's decode keys, ≤ 4 B a local pool, fit the dense one)
   for (int r = 0; r < nrank; r++) m = std::max(m, plan(rows, max_pos, r, nrank, prefill).per_row);
   return m * size_t(std::max(rows, 1));
 }
@@ -967,11 +1026,31 @@ size_t idx_ws_bytes(int rows, int max_pos, int nrank, bool prefill) {
 void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, bool prefill,
                 IdxCache c, IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s) {
   if (M <= 0) return;
+  const bool pdl = p380::on(M);
+  const int nmax = std::max(1, row_local(max_pos, c.rank, c.nrank));
+  const bool sq = !prefill && nmax >= min_pools() && patch::on(patch::idx_score_sq) && al16(q8) && al16(wq);
+  if (sq) sq_init();
+  char* w = static_cast<char*>(ws);
+  if (sq && patch::on(patch::idx_dec_sel)) {  // P641: okeys at the local index, then a CTA a row
+    const int ldk = round_up(nmax, 4);
+    const size_t per_row = size_t(ldk) * 4;
+    const int P = int(std::min<size_t>(M, ws_bytes / per_row));
+    if (P < 1) qlog::fail("indexer", "workspace %zu B < one row (%zu B)", ws_bytes, per_row);
+    uint32_t* Lk = reinterpret_cast<uint32_t*>(w);
+    for (int r0 = 0; r0 < M; r0 += P) {
+      const int rows = std::min(P, M - r0);
+      score<1>(nmax, true, pdl, s, q8, wq, seqs, B, r0, rows, c, 1, nullptr, Lk, ldk, nullptr, nullptr, nullptr,
+               nullptr, 0);
+      go(pdl, p641::k_dsel<false>, p641::k_dsel<true>, dim3(rows), dim3(p641::kNT), 0, s, Lk, ldk, seqs, B, r0, c,
+         cand + (size_t)r0 * kIdxList, g_cap > 0 ? std::min(g_cap, p641::kCap) : p641::kCap);
+    }
+    return;
+  }
   const Plan p = plan(M, max_pos, c.rank, c.nrank, prefill);
   const int P = int(std::min<size_t>(M, ws_bytes / p.per_row));
   if (P < 1) qlog::fail("indexer", "workspace %zu B < one row (%zu B)", ws_bytes, p.per_row);
-  char* w = static_cast<char*>(ws);
   if (p.sampled) {
+    const bool app = patch::on(patch::idx_sample_once) && p.st > 1;  // P642
     uint64_t* T0 = reinterpret_cast<uint64_t*>(w);
     int* cnt = reinterpret_cast<int*>(w + size_t(P) * 8);
     uint32_t* ck = reinterpret_cast<uint32_t*>(w + size_t(P) * 16);
@@ -980,12 +1059,15 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
     const int ns = sample_count(p.nmax, p.st);
     for (int r0 = 0; r0 < M; r0 += P) {
       const int rows = std::min(P, M - r0);
-      const int ty = cdiv(rows, kCR) + B;
-      score<1>(dim3(cdiv(ns, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr,
-               nullptr, nullptr, 0);
-      k_t0<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt);
-      score<2>(dim3(cdiv(p.nmax, kCG), ty), s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck,
-               cg, p.ldc);
+      score<1>(ns, false, pdl, s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, Lk, p.ldk, nullptr, nullptr, nullptr,
+               nullptr, 0);
+      k_t0<<<rows, 256, 0, s>>>(Lk, p.ldk, seqs, B, r0, c, p.st, T0, cnt, ck, cg, p.ldc, app ? 1 : 0);
+      if (app)
+        score<2, true>(ns_count(p.nmax, p.st), false, pdl, s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0,
+                       T0, cnt, ck, cg, p.ldc);
+      else
+        score<2>(p.nmax, false, pdl, s, q8, wq, seqs, B, r0, rows, c, p.st, nullptr, nullptr, 0, T0, cnt, ck, cg,
+                 p.ldc);
       k_csel<<<rows, 256, 0, s>>>(ck, cg, p.ldc, cnt, seqs, B, r0, c, cand + (size_t)r0 * kIdxList);
     }
     return;
@@ -995,16 +1077,16 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
   IdxCand* lb = la + size_t(P) * p.nch * kIdxList;
   for (int r0 = 0; r0 < M; r0 += P) {
     const int rows = std::min(P, M - r0);
-    score<0>(dim3(cdiv(p.nmax, kCG), cdiv(rows, kCR) + B), s, q8, wq, seqs, B, r0, rows, c, 1, L, nullptr, p.ldl,
-             nullptr, nullptr, nullptr, nullptr, 0);
+    score<0>(p.nmax, sq, pdl, s, q8, wq, seqs, B, r0, rows, c, 1, L, nullptr, p.ldl, nullptr, nullptr, nullptr, nullptr,
+             0);
     IdxCand* o0 = p.nch == 1 ? cand + (size_t)r0 * kIdxList : la;
-    k_sel0<<<dim3(p.nch, rows), 512, 0, s>>>(L, p.ldl, seqs, B, r0, c, o0, p.nch);
+    go(pdl, k_sel0<false>, k_sel0<true>, dim3(p.nch, rows), dim3(512), 0, s, L, p.ldl, seqs, B, r0, c, o0, p.nch);
     IdxCand *in = la, *nx = lb;
     for (int n = p.nch; n > 1;) {
       const int no = cdiv(n, kFan);
       IdxCand* o = no == 1 ? cand + (size_t)r0 * kIdxList : nx;
-      k_merge<false><<<dim3(no, rows), 512, 0, s>>>(in, long(n) * kIdxList, kIdxList, n, o, no, seqs, B, nullptr,
-                                                    nullptr);
+      go(pdl, k_merge<false, false>, k_merge<false, true>, dim3(no, rows), dim3(512), 0, s, in, long(n) * kIdxList,
+         long(kIdxList), n, o, no, seqs, B, (int*)nullptr, (int*)nullptr);
       std::swap(in, nx);
       n = no;
     }
@@ -1013,14 +1095,17 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
 
 void idx_merge(const IdxCand* cand, int nrank, const IdxSeq* seqs, int B, int M, int* idx, int* cnt, cudaStream_t s) {
   if (M <= 0) return;
-  k_merge<true><<<dim3(1, M), 512, 0, s>>>(cand, kIdxList, long(M) * kIdxList, nrank, nullptr, 1, seqs, B, idx, cnt);
+  if (nrank <= 2 && M > min_rows() && patch::on(patch::idx_merge2)) {  // P643
+    p643::k_merge2<<<M, p643::kNT, 0, s>>>(cand, long(M) * kIdxList, nrank, seqs, B, idx, cnt);
+    return;
+  }
+  go(p380::on(M), k_merge<true, false>, k_merge<true, true>, dim3(1, M), dim3(512), 0, s, cand, long(kIdxList),
+     long(M) * kIdxList, nrank, (IdxCand*)nullptr, 1, seqs, B, idx, cnt);
 }
 
 void idx_force_path(int path, int stride) { g_path = path, g_stride = stride; }
-
-void idx_mma_probe(const uint8_t* q8, const uint8_t* k8, int n, float* d, cudaStream_t s) {
-  k_mma_probe<<<n, 32, 0, s>>>(q8, k8, d);
-}
+void idx_dsel_cap(int cap) { g_cap = cap; }
+void idx_test_gates(int min_pools, int min_rows) { g_min_pools = min_pools, g_min_rows = min_rows; }
 
 void idx_knorm(const bf16* kraw, int M, const IdxW& w, bf16* kn, cudaStream_t s) {
   if (M > 0) k_knorm<<<cdiv(M, 4), 128, 0, s>>>(kraw, M, w, kn);

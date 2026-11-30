@@ -143,8 +143,9 @@ if a.vcost_only:
         os.makedirs(a.out, exist_ok=True)
         torch.save(res, os.path.join(a.out, f"{a.label}.pt"))
     sys.exit(0)
-P = json.load(open(a.prompts))
-d, t = P["doc_long"], P["en_tools"]
+# MODEL: GLM's runs have no prompts.json — the reference dump's prompt ids for both texts (as step_prof / conc_prof)
+P = json.load(open(a.prompts)) if os.path.exists(a.prompts) else None
+d, t = (P["doc_long"], P["en_tools"]) if P else (json.load(open("/work/dumps/ref/meta.json"))["prompt_ids"],) * 2
 T0 = (d * (LONG // len(d) + 2))[:LONG + 6]
 T1 = (t * (8000 // len(t) + 2))[:8000]
 sel = [0, 1, 2046, 2047, 2048, 2049, 4095, 4096, 4097, 5000, 5998, 5999]
@@ -180,12 +181,15 @@ for _ in range(3):
     out += E.spec_round([1], True, [])[0]
 res["draft_tokens"] = torch.tensor(out)
 res["draft_logits"] = E.spec_logits().cpu()
-res["draft0"] = torch.tensor(E.draft_at(0, int(res["r16"][-1].argmax()), LONG + 6))
-say(f"[chk] draft tokens {out} · drafts at slot 0 {res['draft0'].tolist()}")
+# MODEL: draft_at (drafts from a plain slot's last row) is HY4's binding; GLM drafts only inside spec rounds (below)
+if hasattr(E, "draft_at"):
+    res["draft0"] = torch.tensor(E.draft_at(0, int(res["r16"][-1].argmax()), LONG + 6))
+say(f"[chk] draft tokens {out}" + (f" · drafts at slot 0 {res['draft0'].tolist()}" if "draft0" in res else ""))
 # a long copy round on slot 1 (20 copied tokens: > 13 rows, the rollback of rejected rows)
 cp = []
 if E.patch_on("copy_draft"):
-    cp = E.spec_copy(1, T1[100:120], 0, -1, True)
+    nc = min(20, getattr(M, "VERIFY_ROWS", 21) - 1)  # MODEL: a sequence verifies ≤ VERIFY_ROWS rows (GLM: 16 → 15 copied)
+    cp = E.spec_copy(1, T1[100:100 + nc], 0, -1, True)
     res["copy_tokens"] = torch.tensor(cp)
     res["copy_logits"] = E.spec_logits().cpu()
 out = []

@@ -22,9 +22,11 @@
 #include "core/spec.h"
 #include "core/stage.h"
 #include "core/weights.h"
+#include "kernels/dhead/dhead.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/misc/misc.h"
 #include "model/mtp.h"
+#include "model/patches.h"
 
 using namespace glm53f;
 
@@ -146,16 +148,29 @@ class PairComm final : public PComm {
   int r_;
 };
 
-class SoloComm final : public PComm {  // timing stand-in (rank 0 of 2)
+// timing stand-in (rank 0 of 2): each collective holds the stream for tools/floor.py's cost of a call — 8 µs + the
+// bytes this rank sends / 20 GB/s (--lat, --link) — with no DRAM traffic, as the RDMA transport leaves the GPU idle
+class SoloComm final : public PComm {
  public:
+  static long long cost(size_t bytes) { return 8000 + (long long)(double(bytes) / 20.0); }  // ns (20 GB/s = 20 B/ns)
   int rank() const override { return 0; }
   int world() const override { return 1; }
-  int all_reduce(void*, size_t, bool, cudaStream_t, bool) override { return -1; }
+  int all_reduce(void*, size_t n, bool f32, cudaStream_t s, bool) override {
+    dhead::t_spin(cost(n * (f32 ? 4 : 2)), s);
+    return -1;
+  }
   int reduce_scatter(bf16*, size_t, cudaStream_t, bool) override { qlog::fail("solo", "reduce_scatter"); }
+  // both ranks' places get this rank's part (a real-shaped row — e.g. logits rows of real values in both vocab halves,
+  // not a half of zeros that the sampler's truncation would see as one huge tie)
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool) override {
-    for (int i = 0; i < np; i++)
-      CUDA_CHECK(cudaMemcpy2DAsync(static_cast<uint8_t*>(p[i].dst) + p[i].off, p[i].dst_ld, p[i].src, p[i].src_ld,
-                                   p[i].width, M, cudaMemcpyDeviceToDevice, s));
+    size_t bytes = 0;
+    for (int i = 0; i < np; i++) {
+      for (int q = 0; q < 2; q++)
+        CUDA_CHECK(cudaMemcpy2DAsync(static_cast<uint8_t*>(p[i].dst) + p[i].off + q * p[i].stride, p[i].dst_ld,
+                                     p[i].src, p[i].src_ld, p[i].width, M, cudaMemcpyDeviceToDevice, s));
+      bytes += size_t(M) * p[i].width;
+    }
+    dhead::t_spin(cost(bytes), s);
     return -1;
   }
   void join(int, cudaStream_t) override {}
@@ -207,7 +222,7 @@ void setup(int nranks, const std::string& model, const std::string& table, int s
     else R->pc = std::make_unique<SoloComm>();
     MtpCfg c;
     c.rank = r, c.tp = 2, c.slots = slots, c.max_pos = max_pos, c.ndraft = nd, c.head = head;
-    c.max_rows = max_rows, c.feed_rows = feed_rows, c.graphs = nranks == 1, c.t_all = true;
+    c.max_rows = max_rows, c.feed_rows = feed_rows, c.graphs = nranks == 1;
     MtpShared m;
     m.embed = R->embed, m.vocab_off = r * kVH, m.vocab_rows = kVH, m.vocab = kV, m.lm_head = &R->lm;
     m.comm = R->pc.get(), m.s = R->s;
@@ -281,22 +296,14 @@ py::dict ref_run(torch::Tensor h, std::vector<int> next, int last, float temp, i
   for (auto& v : drafts) dl.append(v);
   d["drafts"] = dl;
   d["ms"] = ms;
-  std::vector<torch::Tensor> lg, g, u;
+  std::vector<torch::Tensor> lg, g;
   for (int k = 0; k < g_nd; k++) {
     lg.push_back(dev_copy(R.mtp->t_logits(k), size_t(kV) * 4, {kV}, torch::kFloat32, R.s));
     g.push_back(dev_copy(R.mtp->t_g(k), size_t(kH) * 2, {kH}, torch::kBFloat16, R.s));
-    u.push_back(dev_copy(R.mtp->t_u(k), size_t(kH) * 2, {kH}, torch::kBFloat16, R.s));
   }
-  d["logits"] = torch::stack(lg), d["g"] = torch::stack(g), d["u"] = torch::stack(u);
-  int ld = 0;
-  const int* cnt = nullptr;
-  const int* lst = R.mtp->t_list(&ld, &cnt);
-  d["list"] = dev_copy(lst, size_t(ld) * 4, {ld}, torch::kInt32, R.s);
-  d["cnt"] = dev_copy(cnt, 4, {1}, torch::kInt32, R.s);
-  d["attn"] = dev_copy(R.mtp->t_buf(0), size_t(kH) * 2, {kH}, torch::kBFloat16, R.s);
-  d["r"] = dev_copy(R.mtp->t_buf(1), size_t(kH) * 2, {kH}, torch::kBFloat16, R.s);
-  d["moe"] = dev_copy(R.mtp->t_buf(2), size_t(kH) * 2, {kH}, torch::kBFloat16, R.s);
-  d["ids"] = dev_copy(R.mtp->t_ids(), 32, {8}, torch::kInt32, R.s);
+  d["logits"] = torch::stack(lg), d["g"] = torch::stack(g);
+  if (R.spec->qs && temp > 0.f)  // slot 0's q rows in core/spec (what the accept test reads)
+    d["qs"] = dev_copy(R.spec->qs, size_t(g_nd) * kV * 4, {g_nd, kV}, torch::kFloat32, R.s);
   if (g_r.size() == 2) {  // rank 1's logits row too (must equal rank 0's after the gather)
     Rank& Q = *g_r[1];
     std::vector<torch::Tensor> l1;
@@ -306,28 +313,34 @@ py::dict ref_run(torch::Tensor h, std::vector<int> next, int last, float temp, i
   return d;
 }
 
-// Timing (solo, rank 0): B sequences with ctx tokens of synthetic context each (fed in prefill passes from random
-// hidden rows), then `reps` draft rounds of `rows` step-0 rows a sequence (positions advancing), drafts graphed.
-// Returns the per-round ms (draft() wall: inputs up, graph, drafts down).
-// prof: the rounds in core/stage.h sync mode 2 (every MTP_CHK stage synchronized, eager): "prof" = [(stage, ms a
-// round)] (the first round excluded).
-py::dict time_run(int B, int rows, int ctx, int reps, float temp, int head, bool kv8, bool ehs, bool prof) {
+// Timing (solo, rank 0): B sequences with ctx tokens of context each — the reference's n prompt rows cycled: position
+// p has hidden row hs[p mod n] and token toks[p mod n] (the drafter's (h_p, x_{p+1}) pairs as in the prompt, so its
+// logits have a real shape), sequence b's text shifted by 16·b — fed in prefill passes, then `reps` draft rounds of
+// `rows` step-0 rows a sequence (positions advancing), drafts graphed. Returns the per-round ms (draft() wall: inputs
+// up, graph, drafts down). prof: the rounds in core/stage.h sync mode 2 (every MTP_CHK stage synchronized, eager):
+// "prof" = [(stage, ms a round)] (the first round excluded).
+py::dict time_run(torch::Tensor hs, std::vector<int> toks, int B, int rows, int ctx, int reps, float temp, float top_p,
+                  int head, bool kv8, bool ehs, bool prof) {
   Rank& R = *g_r[0];
   R.mtp->t_head(head);
   R.mtp->t_kvb(kv8);
   R.mtp->t_eh(ehs);
   R.mtp->t_nd(g_nd);
-  const int nh = std::max(ctx, rows * B);
-  auto hb = torch::randn({nh, kH}, torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA));
+  const int n0 = int(hs.size(0)), nh = ctx + (reps + 1) * rows + 16 * B + n0;
+  if (hs.scalar_type() != torch::kBFloat16 || !hs.is_cuda() || hs.size(1) != kH || int(toks.size()) != n0)
+    qlog::fail("mtp-test", "time_run: hs [n][4096] bf16 cuda, n tokens");
+  auto hb = hs.repeat({(nh + n0 - 1) / n0, 1}).narrow(0, 0, nh).contiguous();  // row r = hs[r mod n]
   const bf16* hp = reinterpret_cast<const bf16*>(hb.data_ptr());
+  auto tok = [&](long p) { return toks[size_t(p % n0)]; };  // the token at position p of the cycled text
   CUDA_CHECK(cudaDeviceSynchronize());
   std::vector<SpecSeq> q(B);
-  for (int b = 0; b < B; b++) {
+  for (int b = 0; b < B; b++) {  // sequence b: the text from position 16·b of the cycle (hidden rows 16b …)
     R.mtp->reset(b);
     std::vector<int> nx(ctx);
-    for (int i = 0; i < ctx; i++) nx[i] = (i * 7919 + b * 104729) % kV;
-    R.mtp->feed(hp, kH, {MtpRows{b, 0, ctx, 0, nx}}, true);
-    q[b].slot = b, q[b].pos = ctx, q[b].last = 1000 + b, q[b].temp = temp, q[b].seed = 1234 + b;
+    for (int i = 0; i < ctx; i++) nx[i] = tok(16 * b + i + 1);
+    R.mtp->feed(hp + size_t(16 * b) * kH, kH, {MtpRows{b, 0, ctx, 0, nx}}, true);
+    q[b].slot = b, q[b].pos = ctx, q[b].last = tok(16 * b + ctx), q[b].temp = temp, q[b].top_p = top_p;
+    q[b].seed = 1234 + b;
   }
   std::vector<double> ms;
   if (prof) set_sync_mode(2);
@@ -338,16 +351,26 @@ py::dict time_run(int B, int rows, int ctx, int reps, float temp, int head, bool
     std::vector<MtpRows> rs;
     for (int b = 0; b < B; b++) {
       qs.push_back(&q[b]);
+      const int p0 = q[b].pos - rows;
       std::vector<int> nx(rows - 1);
-      for (int i = 0; i < rows - 1; i++) nx[i] = 2000 + i + b;
-      rs.push_back(MtpRows{b, q[b].pos - rows, rows, b * rows, nx});
+      for (int i = 0; i < rows - 1; i++) nx[i] = tok(16 * b + p0 + i + 1);
+      rs.push_back(MtpRows{b, p0, rows, 16 * b + p0, nx});
     }
     R.mtp->draft(qs, hp, kH, rs, *R.spec);
     ms.push_back(R.mtp->t_last_ms());
-    for (int b = 0; b < B; b++) q[b].pos += rows, q[b].last = q[b].drafts.empty() ? 7 : q[b].drafts[0];
+    for (int b = 0; b < B; b++) q[b].pos += rows, q[b].last = tok(16 * b + q[b].pos);
   }
   py::dict d;
   d["ms"] = ms;
+  {  // the last round's drafts and draft logits rows (bitwise comparisons between patch sets)
+    py::list dl;
+    for (int b = 0; b < B; b++) dl.append(q[b].drafts);
+    d["drafts"] = dl;
+    std::vector<torch::Tensor> lg;
+    for (int k = 0; k < g_nd; k++)
+      lg.push_back(dev_copy(R.mtp->t_logits(k), size_t(B) * kV * 4, {B, kV}, torch::kFloat32, R.s));
+    d["logits"] = torch::stack(lg);
+  }
   if (prof) {
     py::list pl;
     for (auto& l : prof_take()) pl.append(py::make_tuple(l.what, l.line, l.ms / std::max(1, reps - 1)));
@@ -365,4 +388,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("close", &close_all);
   m.def("ref_run", &ref_run);
   m.def("time_run", &time_run);
+  m.def("patch", [](const std::string& n, bool on) { patch::set(n, on); });
 }

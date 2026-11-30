@@ -72,6 +72,12 @@
 //            L2 (ticket), 4 rows a collapse pass (P072, P106). pre / layer-0 pre: k_chunk over blocks of 16 rows
 //            + k_rows (P051; once a forward).
 // head       one CTA a row (once a forward).
+// patches (patches.def 650–652; each bitwise the base above):
+// P650 (off) dec kind, M ≤ 128: k_dec1 — k_chunk's grid in one launch, the last min(M, 64) CTAs to arrive finish the
+//            rows (k_rows' row_finish) once all 64 arrived (an arrival counter a call, +64 a call, never reset)
+// P651       prefill post + pre and layer-0 pre: k_pf2 — k_pf's work with a 9th warp taking the tickets (named
+//            barriers; the block loop never waits on the fence / atomic) and 4 blocks a CTA (G53_MHC_PF_NB 2 / 4)
+// P652       with P651: a finished full aligned block's partial lines discarded from L2 once read (no write-back)
 //
 // ---- day-1 checklist (docs/ladder.md) ------------------------------------------------------------------------------------
 // Family: mHC (norm + hyper-connection mixer)  Format: fn bf16 (layer 0 broadcast fp32), R / out / inp bf16, fp32 math
@@ -128,8 +134,10 @@ MhcW upload_host(const uint16_t* fn, const float* base, const float* scale, cons
 MhcW upload(const Weights& W, const std::string& prefix, bool ffn, bool broadcast);
 void release(MhcW& m);
 
-// The chunk-partial workspace ([64][rows][25] fp32, 6.4 KB a row) and the prefill tickets: once at load, before any
-// graph capture, for the largest M of any call. Calls share it: main stream only (no two mHC calls concurrently).
+// The chunk-partial workspace (fp32, 6.5 KB a row: [row / 16][64 chunks][16 rows][25] in 128-B-aligned regions)
+// and the tickets (one a row): once at load, before any graph capture, for the largest absolute row of any call.
+// Calls on overlapping rows must not run concurrently (they would anyway conflict on R); the plain entries above use
+// rows 0 … M − 1 of it (main stream only), the _rows entries their absolute rows.
 void reserve(int max_rows = kMaxRowsDefault);
 
 // Layer 0's attention pre: e [M, 4096] (the embedding) → R = [e, e, e, e] written, post, comb, inp. m: fnb set.
@@ -145,9 +153,33 @@ void pre(const MhcW& m, const bf16* R, int M, float* post, float* comb, bf16* in
 void head(const bf16* out, const bf16* R, const float* post, const float* comb, int M, bf16* Rout, const bf16* norm_w,
           bf16* h, cudaStream_t s);
 
+// ---- row ranges (sequence-parallel boundary, lanes) ------------------------------------------------------------------
+// The same ops on rows [r0, r0 + n) of a step's buffers: every pointer at the step's row 0, only those rows read and
+// written. Each row's bits are those of a whole-step call (every kernel is row-wise: a row never depends on the call's
+// other rows, its row range or its block position) — SP halves, lanes and whole calls agree bitwise per row.
+// The workspace rows and tickets are the absolute rows r0 … r0 + n − 1 (reserve(max_rows) ≥ r0 + n), so calls on
+// disjoint ranges may also run concurrently on different streams (e.g. a rank's own half and the peer's).
+// How `model` calls it (SP boundary, rank r, lane k; Lanes::own / half):
+//   mhc::Step st{b.O, b.R, b.PO, b.CO, b.X};
+//   mhc::post_pre_rows(W.mix_ffn, st, Ln.own(k, r), Ln.half(k), mhc::Kind::prefill, s);   // or PCtx's (c.r0, c.n)
+// then all-gather X's rows (the next sublayer's input); R / post / comb stay on the own rows — the next boundary on
+// the same rows reads them there (and O's own rows: a reduce-scatter's half). pre_embed_rows: st.out = e.
+struct Step {
+  const bf16* out;  // [M][4096] the sublayer output (pre_embed: e)
+  bf16* R;          // [M][4][4096] residual streams, R ← R' in place (pre_embed: R = [e, e, e, e] written)
+  float* post;      // [M][4]
+  float* comb;      // [M][16]
+  bf16* inp;        // [M][4096] the next sublayer's normalized input
+};
+void post_pre_rows(const MhcW& m, const Step& st, int r0, int n, Kind k, cudaStream_t s);
+void pre_embed_rows(const MhcW& m, const Step& st, int r0, int n, Kind k, cudaStream_t s);
+// head on rows [r0, r0 + n): reads st.out / st.R / st.post / st.comb, writes h (and Rout when non-null) on those rows
+void head_rows(const Step& st, int r0, int n, bf16* Rout, const bf16* norm_w, bf16* h, cudaStream_t s);
+
 // tests
 void force_base(bool on);      // every call through the base (one CTA a row) — the reference schedule
 float* workspace();            // the partial workspace (poisoning)
 size_t workspace_bytes();
+void pf_blocks(int nb);  // P651's row blocks a CTA (2 or 4; default G53_MHC_PF_NB or 4)
 
 }  // namespace glm53f::mhc

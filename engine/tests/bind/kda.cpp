@@ -8,6 +8,7 @@
 
 #include "core/log.h"
 #include "kernels/kda/kda.h"
+#include "model/patches.h"
 
 namespace {
 using glm53f::bf16;
@@ -245,4 +246,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("commit", &commit);
   m.def("copy_states", &copy_states);
   m.def("bench", &bench);
+  m.def("set_patch", [](const std::string& n, bool on) { glm53f::patch::set(n, on); });
 }

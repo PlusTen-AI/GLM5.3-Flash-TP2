@@ -131,6 +131,8 @@ struct GemmWs {
   void* qs = nullptr;  // 4 bytes a token a 128-k group
   bf16* h = nullptr;
   int max_rows = 0, max_k = 0, max_d = 0;
+  int* cnt = nullptr;  // P623: dec-kind kEpiGluQ group tickets [16][cntld] (zero between calls)
+  int cntld = 0;
 };
 GemmWs gemm_ws_alloc(int max_rows, int max_k, int max_d);
 void gemm_ws_free(GemmWs& ws);

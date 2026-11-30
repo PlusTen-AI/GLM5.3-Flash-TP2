@@ -14,8 +14,10 @@
 //   exceptions [n] u16            (byte << 8) | (2·row + column) inside the block: the exact scale byte where
 //                                 base + code misses; sorted and unique inside a block
 // Checked bit for bit against the official decoder (vLLM tests/quantization/csf_fixtures.py decode_planes) on the
-// checkpoint's own planes (layer 10 expert 0 gate / up / down: whole planes, both ranks' halves, odd rectangles);
-// build the check with -DCSF_SELFTEST (main at the end of csf.cc).
+// checkpoint's own planes (layer 10 expert 0 gate / up / down: whole planes, both ranks' halves, odd rectangles;
+// session 1). With P611 the decoded scales are re-encoded at load into kernels/moe's compressed layout (fmt_nvfp4_a4.cuh
+// cs) — the kernels read them compressed; 72 checkpoint planes (layers 3 / 22 / 44): 0.29 % of the scales outside a
+// row's 16-code window, 0.31 % of the super-chunks escaped whole.
 #pragma once
 #include <cstddef>
 #include <cstdint>

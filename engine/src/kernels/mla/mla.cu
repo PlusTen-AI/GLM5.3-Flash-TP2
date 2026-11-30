@@ -9,6 +9,7 @@
 
 #include "core/log.h"
 #include "kernels/mla/mla_dev.cuh"
+#include "model/patches.h"
 
 namespace glm53f {
 namespace {
@@ -875,6 +876,9 @@ __global__ void __launch_bounds__(threads<FP8>(), 1) k_pf(AttnP P) {
 }
 }  // namespace pf
 
+#include "kernels/mla/p630_pf.cuh"
+#include "kernels/mla/p633_dec.cuh"
+
 // ================================================================================================================
 // Attention with FP8 Q and P (the default on an fp8 cache, both kinds) — upstream's math on GB10: FlashInfer 0.7.4
 // (the version upstream vLLM @1b9e16f pins) include/flashinfer/attention/sparse_mla_sm120, GLM53_NOPE (528-byte rows,
@@ -1323,6 +1327,8 @@ __global__ void __launch_bounds__(256, 1) k_q8(AttnP P) {
 }
 }  // namespace q8
 
+#include "kernels/mla/p631_q8pf.cuh"
+
 // the merge of one (row, head): grid M · 32, 128 threads × 4 dims (mla.h)
 template <bool BF>
 __global__ void __launch_bounds__(128) k_merge(const void* __restrict__ p0, const float* __restrict__ l0,
@@ -1357,6 +1363,33 @@ __global__ void __launch_bounds__(128) k_merge(const void* __restrict__ p0, cons
   const size_t j = ((size_t)r * kMlaHeads + h) * kMlaLat + 4 * tid;
   if (o_lat) *reinterpret_cast<uint2*>(o_lat + j) = make_uint2(pack2(x[0], x[1]), pack2(x[2], x[3]));
   if (o32) *reinterpret_cast<float4*>(o32 + j) = make_float4(x[0], x[1], x[2], x[3]);
+}
+
+// the merge in V space of one (row, head): grid M · 32, 64 threads × 4 dims (mla.h mla_merge_v) — k_merge's
+// arithmetic on 256-wide rows
+__global__ void __launch_bounds__(64) k_merge_v(const bf16* __restrict__ p0, const float* __restrict__ l0,
+                                                const bf16* __restrict__ p1, const float* __restrict__ l1, long ldp,
+                                                long ldl, bf16* __restrict__ o, long ldo) {
+  pdl_launch();
+  pdl_wait();
+  const int tid = threadIdx.x, h = blockIdx.x % 32, r = blockIdx.x / 32;
+  const float L0 = __ldg(l0 + (size_t)r * ldl + h), L1 = __ldg(l1 + (size_t)r * ldl + h);
+  const size_t i = (size_t)r * ldp + (size_t)h * kMlaV + 4 * tid;
+  const uint2 x = __ldg(reinterpret_cast<const uint2*>(p0 + i)), y = __ldg(reinterpret_cast<const uint2*>(p1 + i));
+  const float a[4] = {__uint_as_float(x.x << 16), __uint_as_float(x.x & 0xFFFF0000u), __uint_as_float(x.y << 16),
+                      __uint_as_float(x.y & 0xFFFF0000u)};
+  const float b[4] = {__uint_as_float(y.x << 16), __uint_as_float(y.x & 0xFFFF0000u), __uint_as_float(y.y << 16),
+                      __uint_as_float(y.y & 0xFFFF0000u)};
+  const float L = fmaxf(L0, L1);
+  float w0 = 0.f, w1 = 0.f;
+  if (L != -INFINITY) w0 = ex2(__fsub_rn(L0, L)), w1 = ex2(__fsub_rn(L1, L));
+  const float den = __fadd_rn(w0, w1);
+  float z[4];
+#pragma unroll
+  for (int k = 0; k < 4; k++)
+    z[k] = L == -INFINITY ? 0.f : __fdiv_rn(__fadd_rn(__fmul_rn(a[k], w0), __fmul_rn(b[k], w1)), den);
+  *reinterpret_cast<uint2*>(o + (size_t)r * ldo + (size_t)h * kMlaV + 4 * tid) =
+      make_uint2(pack2(z[0], z[1]), pack2(z[2], z[3]));
 }
 
 // the cache store: grid M, 64 threads. bf16: 16 B a thread. FP8: upstream's concat_and_cache_ds_mla NoPE part —
@@ -1400,9 +1433,14 @@ __global__ void __launch_bounds__(64) k_kv_store(const bf16* __restrict__ kvn, l
 // (prefill 4096 @128K 13.3 vs 23.7 ms) and closer to fp32 than upstream's FP8 Q / P. G53_MLA_QP_FP8=1 runs upstream's
 // FlashInfer SM120 FP8 Q / P form (q8::k_q8); a stage-4 item: make it faster than bf16 (floor 4.6 ms), then flip.
 // (read at every call)
-bool qp_bf16() {
+// Default since 11-30 session 2: prefill chunks use upstream's FP8 Q / P (P631: 9.99 vs 12.83 ms bf16 at 4096 @128K),
+// decode / verify keep bf16 Q / P (FP8 slower there: M 24 .158 vs .111 ms). G53_MLA_QP_FP8=1: FP8 in both kinds;
+// =0: bf16 Q / P in both kinds; =pf: the default.
+bool qp_bf16(MlaKind kind) {
   const char* e = std::getenv("G53_MLA_QP_FP8");
-  return !(e && *e == '1');
+  if (e && e[0] == '1') return false;
+  if (e && e[0] == '0') return true;
+  return kind != kMlaPrefill;
 }
 
 int sm_count() {
@@ -1470,6 +1508,25 @@ void mla_vup(const bf16* o_lat, const bf16* kvb, int M, bf16* o, long ldo, MlaKi
   else run_bmm_pf<false>(o_lat, xm, kvb, kMlaHeads, M, o, ldo, s);
 }
 
+void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s) {
+  (void)kind;
+  if (M <= 0) return;
+  if (H != kMlaHeads && H != kMlaAllHeads) qlog::fail("mla", "vup_heads: %d heads", H);
+  if (ldo % 8 || ldo < (long)H * kMlaV) qlog::fail("mla", "vup_heads: ldo %ld", ldo);
+  const long xm = (long)H * kMlaLat;
+  if (M <= 16) run_bmm_dec<kMlaLat, 16, false, 1>(x, xm, kvb, H, M, o, ldo, s);
+  else if (M <= kMlaMaxDecRows) run_bmm_dec<kMlaLat, 16, false, 2>(x, xm, kvb, H, M, o, ldo, s);
+  else run_bmm_pf<false>(x, xm, kvb, H, M, o, ldo, s);
+}
+
+void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp, long ldl, int M, bf16* o,
+                 long ldo, cudaStream_t s) {
+  if (M <= 0) return;
+  if (ldp % 8 || ldp < (long)kMlaHeads * kMlaV || ldl < kMlaHeads || ldo % 8 || ldo < (long)kMlaHeads * kMlaV)
+    qlog::fail("mla", "merge_v: strides %ld %ld %ld", ldp, ldl, ldo);
+  launch(k_merge_v, dim3(M * kMlaHeads), dim3(64), 0, s, p0, l0, p1, l1, ldp, ldl, o, ldo);
+}
+
 size_t mla_ws_bytes() { return (size_t)kPieceRows * (kMaxCh + 1) * kSlot * sizeof(float); }
 
 void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt, const int* slot, int M, MlaCache c,
@@ -1484,7 +1541,15 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
   P.q = q_lat, P.H = H, P.npr = H / 32, P.list = list, P.cnt = cnt, P.ld = ld, P.nch = cdiv(ld, kMlaChunk);
   P.slot = slot, P.c = c, P.o = out.o, P.o32 = out.o32, P.part = out.part, P.part_bf16 = out.part_bf16;
   P.lse = out.lse, P.M = M, P.ws = static_cast<float*>(ws);
-  if (c.fp8 && !qp_bf16()) {  // FP8 Q and P (upstream's math), both kinds; kPrefill: one CTA a (row, head pair)
+  if (c.fp8 && !qp_bf16(kind) && kind == kMlaPrefill) {  // FP8 Q and P, the prefill rule (p631_q8pf.cuh)
+    constexpr size_t smem = sizeof(p631::Smem);
+    static bool attr = false;
+    if (!attr) set_smem(p631::k_pf, smem), attr = true;
+    P.G = 1;
+    launch(p631::k_pf, dim3(std::min(M * P.npr, sm_count())), dim3(p631::kTh), smem, s, P);
+    return;
+  }
+  if (c.fp8 && !qp_bf16(kind)) {  // FP8 Q and P (upstream's math), kDec
     constexpr size_t smem = sizeof(q8::Smem);
     static bool attr = false;
     if (!attr) set_smem(q8::k_q8, smem), attr = true;
@@ -1494,6 +1559,14 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
     if (P.G > 1 && !ws) qlog::fail("mla", "attn: no workspace");
     launch(q8::k_q8, dim3(rs * P.G), dim3(256), smem, s, P);
     if (P.G > 1) launch(k_dec_fold, dim3(rs * 32), dim3(128), 0, s, P);
+    return;
+  }
+  if (kind == kMlaPrefill && c.fp8 && patch::on(patch::mla_pf_ws)) {  // P630: the same bits, P210's schedule
+    constexpr size_t smem = sizeof(p630::Smem);
+    static bool attr = false;
+    if (!attr) set_smem(p630::k_pf, smem), attr = true;
+    P.G = 1;
+    launch(p630::k_pf, dim3(std::min(M * P.npr, sm_count())), dim3(p630::kTh), smem, s, P);
     return;
   }
   if (kind == kMlaPrefill) {
@@ -1510,6 +1583,14 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
   const int rs = M * P.npr;
   P.G = rs > kPieceRows ? 1 : std::max(1, std::min(P.nch, sm_count() / rs));
   if (P.G > 1 && !ws) qlog::fail("mla", "attn: no workspace");
+  if (c.fp8 && patch::on(patch::mla_dec_ws)) {  // P633: the same bits, free-running groups + a producer warpgroup
+    constexpr size_t smem = sizeof(p633::Smem);
+    static bool attr = false;
+    if (!attr) set_smem(p633::k_dec, smem), attr = true;
+    launch(p633::k_dec, dim3(rs * P.G), dim3(p633::kTh), smem, s, P);
+    if (P.G > 1) launch(k_dec_fold, dim3(rs * 32), dim3(128), 0, s, P);
+    return;
+  }
   constexpr size_t smem = sizeof(DecSmem);
   static bool attr = false;
   if (!attr) set_smem(k_dec<false>, smem), set_smem(k_dec<true>, smem), attr = true;
