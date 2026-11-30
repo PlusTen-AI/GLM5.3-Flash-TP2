@@ -23,7 +23,7 @@ two-rail RDMA between them. No quality is traded for speed.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 0.1.0 │
+│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 0.1.1 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            47.1 tok/s │
 │   code · JSON · counting (8K context)                            │    45.0 · 50.3 · 67.8 │
@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 0.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 0.1.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -100,16 +100,23 @@ here it was slower than the checkpoint's MTP (more tokens a round, but every ext
 │ weights (NVIDIA, ModelOpt)            │  download │    experts · KDA · DSA │      as run │
 ├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
 │ GLM-5.3-Flash-FP4-Local · 76348dd     │   165 GiB │    NVFP4 · MXFP8 · FP8 │ W4A4 · W8A8 │
+│ ablit (Piecrust) · 5c15d09            │ + 8.2 GiB │                   same │        same │
 └───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
   routed experts NVFP4 W4A4 · KDA, dense MLP, lm_head MXFP8 W8A8 · DSA and shared experts FP8 128×128
-  blocks W8A8 · MTP experts NVFP4 W4A16 · the rest bf16 · the MTP drafter is in the checkpoint
+  blocks W8A8 · MTP experts NVFP4 W4A16 · the rest bf16 · the MTP drafter is in the checkpoint · ablit: 2 of its
+  42 files differ from the stock ones (the rest hardlinked from the stock folder)
 ```
 
 - [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local) at `76348dd`, NVIDIA's
   ModelOpt quantization of [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash). The engine computes
   it exactly as stored.
-- `./start.sh download` fetches it at its pinned commit into `paths.weights` and copies it to the worker. It is the
-  one weight set (no variants), and nothing else is needed beside it.
+- `./start.sh download` fetches it at its pinned commit into `paths.weights` and copies it to the worker.
+- **ablit** (optional): [`Piecrust/GLM-5.3-Flash-FP4-Abliterated`](https://huggingface.co/Piecrust/GLM-5.3-Flash-FP4-Abliterated)
+  at `5c15d09` — the same checkpoint with a refusal-direction edit of 44 matrices (`o_proj` and the shared experts'
+  `down_proj` in layers 15–36, kept in their own FP8-block / MXFP8 formats); its refusals are removed on purpose.
+  With the stock checkpoint in a sibling folder, `./start.sh download ablit --set paths.weights=<…>/GLM-5.3-Flash-FP4-Local-ablit`
+  fetches only the 2 edited files (8.2 GiB) and hardlinks the other 40 after checking their sha256, on both nodes;
+  serve it by setting `paths.weights` to that folder.
 
 ## Performance
 

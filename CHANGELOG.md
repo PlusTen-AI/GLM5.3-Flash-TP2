@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.1 — 2026-11-30
+- weights: `./start.sh download ablit` — Piecrust's abliterated FP4-Local (@5c15d09): the 2 edited files fetched, the 40 stock ones hardlinked after a sha256 check (variants may name their own repository)
+
 ## 0.1.0 — 2026-11-30
 - engine: GLM-5.3-Flash (NVIDIA FP4-Local: NVFP4 / MXFP8 / FP8 blocks, `zai-org/GLM-5.3-Flash`) on two GB10, TP2 — 34 KDA layers split by heads (fp32 state), 11 sparse-MLA (DSA) layers whose FP8 latent rows and pooled indexer keys are split by position (256-token pages) with an exact two-rank top-512 merge, mHC 4 streams, MoE 288 top-8 + shared split by intermediate, dense MLP 0–2, the vision tower on rank 0, MTP drafts (the checkpoint's layer 45); the step is one op table a layer kind (core/program), whose derived schedules (side streams, L2 prefetch, graph parts, prefill lanes + SP) are bitwise its eager order
 - formats as labelled, native MMA: routed experts NVFP4 W4A4 (`kind::mxf4nvf4`, one activation scale a layer and input as vLLM on GB10), MTP experts NVFP4 W4A16, KDA / dense / lm_head MXFP8 W8A8 (`kind::mxf8f6f4` block-scaled), DSA projections and shared experts FP8 128×128 blocks W8A8 (per-token 128-group activations); the attention cache FP8 in Z.ai's Blackwell serving format (`fp8_ds_mla`: 512 e4m3 + 4 fp32 scales a row), 3,366 B a token a rank with the position split (bf16 rows replicated would take 12,684); the routed experts' csf_32x2_v1 scales kept compressed for the kernels P611 (−3.7 GiB a rank)
