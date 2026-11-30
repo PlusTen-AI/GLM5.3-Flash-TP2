@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "core/log.h"
+#include "kernels/gemm/gemm_fmt.cuh"  // gk::act_q8_group (P628: the merge_v output quantized for o_proj)
 #include "kernels/mla/mla_dev.cuh"
 #include "model/patches.h"
 
@@ -1366,10 +1367,12 @@ __global__ void __launch_bounds__(128) k_merge(const void* __restrict__ p0, cons
 }
 
 // the merge in V space of one (row, head): grid M · 32, 64 threads × 4 dims (mla.h mla_merge_v) — k_merge's
-// arithmetic on 256-wide rows
+// arithmetic on 256-wide rows. q (P628): the bf16 results also (o null: only) as o_proj's FP8-block activation — a
+// 128-dim group = one warp (gk::act_q8_group, gemm_act_quant's bytes)
 __global__ void __launch_bounds__(64) k_merge_v(const bf16* __restrict__ p0, const float* __restrict__ l0,
                                                 const bf16* __restrict__ p1, const float* __restrict__ l1, long ldp0,
-                                                long ldp1, long ldl, bf16* __restrict__ o, long ldo) {
+                                                long ldp1, long ldl, bf16* __restrict__ o, long ldo,
+                                                uint8_t* __restrict__ q, float* __restrict__ qs, long ldq, long ldqs) {
   pdl_launch();
   pdl_wait();
   const int tid = threadIdx.x, h = blockIdx.x % 32, r = blockIdx.x / 32;
@@ -1389,8 +1392,13 @@ __global__ void __launch_bounds__(64) k_merge_v(const bf16* __restrict__ p0, con
 #pragma unroll
   for (int k = 0; k < 4; k++)
     z[k] = L == -INFINITY ? 0.f : __fdiv_rn(__fadd_rn(__fmul_rn(a[k], w0), __fmul_rn(b[k], w1)), den);
-  *reinterpret_cast<uint2*>(o + (size_t)r * ldo + (size_t)h * kMlaV + 4 * tid) =
-      make_uint2(pack2(z[0], z[1]), pack2(z[2], z[3]));
+  const uint32_t z01 = pack2(z[0], z[1]), z23 = pack2(z[2], z[3]);
+  if (o) *reinterpret_cast<uint2*>(o + (size_t)r * ldo + (size_t)h * kMlaV + 4 * tid) = make_uint2(z01, z23);
+  if (q) {
+    const float v[4] = {__uint_as_float(z01 << 16), __uint_as_float(z01 & 0xFFFF0000u), __uint_as_float(z23 << 16),
+                        __uint_as_float(z23 & 0xFFFF0000u)};
+    gk::act_q8_group<4>(v, q + (size_t)r * ldq + (size_t)h * kMlaV + 4 * tid, qs + (size_t)r * ldqs + 2 * h + (tid >> 5));
+  }
 }
 
 // the cache store: grid M, 64 threads. bf16: 16 B a thread. FP8: upstream's concat_and_cache_ds_mla NoPE part —
@@ -1521,12 +1529,14 @@ void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long l
 }
 
 void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp0, long ldp1, long ldl,
-                 int M, bf16* o, long ldo, cudaStream_t s) {
+                 int M, bf16* o, long ldo, cudaStream_t s, uint8_t* q, float* qs, long ldq, long ldqs) {
   if (M <= 0) return;
   const long w = (long)kMlaHeads * kMlaV;
-  if (ldp0 % 4 || ldp0 < w || ldp1 % 4 || ldp1 < w || ldl < kMlaHeads || ldo % 4 || ldo < w)
+  if (ldp0 % 4 || ldp0 < w || ldp1 % 4 || ldp1 < w || ldl < kMlaHeads || (o && (ldo % 4 || ldo < w)) || (!o && !q))
     qlog::fail("mla", "merge_v: strides %ld %ld %ld %ld", ldp0, ldp1, ldl, ldo);
-  launch(k_merge_v, dim3(M * kMlaHeads), dim3(64), 0, s, p0, l0, p1, l1, ldp0, ldp1, ldl, o, ldo);
+  if (q && (ldq % 16 || ldq < w || !qs || ldqs < w / 128))
+    qlog::fail("mla", "merge_v: quantized output ldq %ld, ldqs %ld", ldq, ldqs);
+  launch(k_merge_v, dim3(M * kMlaHeads), dim3(64), 0, s, p0, l0, p1, l1, ldp0, ldp1, ldl, o, ldo, q, qs, ldq, ldqs);
 }
 
 size_t mla_ws_bytes() { return (size_t)kPieceRows * (kMaxCh + 1) * kSlot * sizeof(float); }

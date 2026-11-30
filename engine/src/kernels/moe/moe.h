@@ -137,6 +137,8 @@ void moe_last_phases(const MoeScratch* sc, double us[7], cudaStream_t s);
 // down + combine, and the router GEMM alone (part of ms[0]).
 void moe_prefill_prof(const MoeW* w, MoeScratch* sc, const bf16* x, int M, bf16* out, float ms[4], cudaStream_t s);
 
+// Tests: fill the prefill h scratch (NVFP4 codes / scales) with 0xFF (e4m3 NaN scales): h a call does not write fails
+void moe_poison(const MoeScratch* sc, cudaStream_t s);
 // Tests: the NVFP4 activation rows of the last kW4A4 call (device: codes [M][2048], scales [M][256])
 void moe_last_xq(const MoeScratch* sc, const uint8_t** xq, const uint8_t** xs);
 // Tests: one warp's mma kind::mxf4nvf4 m16n8k64 on raw registers (device): regs [32 lanes][a0 a1 a2 a3 b0 b1 sfa sfb],
