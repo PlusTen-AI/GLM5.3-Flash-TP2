@@ -24,9 +24,10 @@ returns text. Then tell the person the URL, the model name (`zai-org/GLM-5.3-Fla
 
 1. Which machine is the head (rank 0, serves the API) and how it reaches the other one by ssh (`user@host` or a
    `~/.ssh/config` name).
-2. Whether the checkpoint (`nvidia/GLM-5.3-Flash-FP4-Local`, the one weight set this engine serves) is already on both
-   machines, and at which path (the same path on both). If not: a folder with 165 GiB free on both, and whether to
-   download now.
+2. Whether the checkpoint (`nvidia/GLM-5.3-Flash-FP4-Local`) is already on both machines, and at which path (the
+   same path on both). If not: a folder with 165 GiB free on both, and whether to download now. Whether they also
+   want the abliterated variant (`ablit`, refusals removed on purpose; +8.2 GiB beside the stock folder) — only if
+   they ask for it.
 3. Optional: a port other than 8888, an API key.
 
 ## 1. Prerequisites (on the head; the worker's are checked by step 4)
@@ -75,8 +76,10 @@ weights = "/path/to/GLM-5.3-Flash-FP4-Local"       # the same path on both machi
 Optional values (port, API key, slots, context) are listed, commented out, in the same file.
 
 Checkpoint missing: first look at what would happen, then download (`HF_TOKEN` is used if set). It fetches
-`nvidia/GLM-5.3-Flash-FP4-Local` at its pinned commit (`76348dd`; there are no variants to choose);
-`paths.weights` must be an empty or new folder for it.
+`nvidia/GLM-5.3-Flash-FP4-Local` at its pinned commit (`76348dd`); `paths.weights` must be an empty or new folder
+for it. The ablit variant, when asked for: with the stock checkpoint in a sibling folder,
+`./start.sh download ablit --set paths.weights=<parent>/GLM-5.3-Flash-FP4-Local-ablit` (2 files fetched, 40
+hardlinked after a sha256 check), then `weights` in `serve.local.toml` names the folder to serve.
 
 ```sh
 ./start.sh download --dry-run   # nothing fetched or changed: the checkpoint, each node's folder state

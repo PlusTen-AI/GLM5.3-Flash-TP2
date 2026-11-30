@@ -15,6 +15,7 @@ worker_addr = ["10.0.0.2"]
 [paths]
 # Required. The checkpoint folder, the same path on both nodes (./start.sh download fills it).
 weights = "/home/user/models/GLM-5.3-Flash-FP4-Local"
+# (the ablit weights: "/home/user/models/GLM-5.3-Flash-FP4-Local-ablit" — ./start.sh download ablit; README "Weights")
 
 # ---- Often changed: uncomment what you need (the values shown are the defaults) ----
 
