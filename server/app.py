@@ -76,7 +76,7 @@ UNSUPPORTED = {
     "n": (1, "n > 1 is unavailable on this server"),
     "best_of": (None, "best_of is unavailable on this server"),
     "guided_json": (None, "guided decoding is unavailable on this server"),
-    # Hermes drops response_format and retries when the text has "response_format" with "unavailable" / "json_schema"
+    # agent clients drop response_format and retry when the text has "response_format" with "unavailable" / "json_schema"
     "response_format": (None, "response_format json_object / json_schema is unavailable on this server (no guided "
                               "decoding)"),
 }
@@ -141,8 +141,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         return temp, (top_k if top_k > 0 else 0), top_p, seed, min_p, (rep, freq, pres)
 
     def limits(b, n_prompt):
-        """vLLM's rules: a prompt with no room left is an error (the window and the token count in the text — clients
-        such as Hermes read them to adapt); max_tokens beyond the room is cut to it; omitted = server.max_tokens (0: all the
+        """vLLM's rules: a prompt with no room left is an error (the window and the token count in the text — agent
+        clients read them to adapt); max_tokens beyond the room is cut to it; omitted = server.max_tokens (0: all the
         room), cut to the room."""
         room = ctx - n_prompt
         if room < 1:
