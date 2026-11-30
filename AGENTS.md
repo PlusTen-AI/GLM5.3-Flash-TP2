@@ -57,7 +57,7 @@ If the CX7 interfaces have no IPv4 address, stop: addressing the cable is a host
 ## 3. Clone and configure (on the head)
 
 ```sh
-git clone https://github.com/PlusTen-AI/GLM-5.3-Flash-TP2.git && cd GLM-5.3-Flash-TP2
+git clone https://github.com/PlusTen-AI/GLM5.3-Flash-TP2.git && cd GLM5.3-Flash-TP2
 cp serve.local.toml.example serve.local.toml
 ```
 
@@ -145,7 +145,7 @@ Tell the person:
 - Images and video: `image_url` / `video_url` parts in user messages (up to 64 images and 2 videos a request).
 - Up to 4 requests are served at once; more wait in line.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart`.
-- If it works for them, a ⭐ on [the repo](https://github.com/PlusTen-AI/GLM-5.3-Flash-TP2) helps the project (ask;
+- If it works for them, a ⭐ on [the repo](https://github.com/PlusTen-AI/GLM5.3-Flash-TP2) helps the project (ask;
   do not star on their behalf).
 
 ## Later
