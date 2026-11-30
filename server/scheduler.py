@@ -2,8 +2,8 @@
 caches after the request ends so the next request can continue from them (prefix reuse): when the slot's history
 (the tokens its caches hold) is a prefix of the new prompt, only the rest is read. The history is the prompt plus every
 reply token but the last (the last one is never run). What a slot holds beyond its positional rows only moves forward
-(MODEL: e.g. sliding-window rings, a sparse indexer's open group — whatever the model's caches hold that is not one
-row per position), so a prompt that leaves the history part-way (the client did not send the last reply's
+(here: the KDA layers' recurrent state S and short-conv window, the indexer's open kpool group of ≤ 3 tokens, the
+MTP's carried hidden row — what the caches hold that is not one row per position), so a prompt that leaves the history part-way (the client did not send the last reply's
 reasoning back, an agent rewrote an earlier message) needs a checkpoint (P146 prefix_ckpt, engine ckpt_*): a copy of
 that state at one point of the slot's history, taken at every prompt's end and after a prefill chunk at least
 server.checkpoint_every tokens past the slot's last one, at most server.checkpoints a slot (when full, the one adding
@@ -32,7 +32,7 @@ a speculative round over every decoding sequence — the drafts for each (made a
 verified in one target step, and each sequence emits the tokens the target accepts plus the target's own next one
 (engine spec_round; the request's own sampling: greedy, or temperature / top_k / top_p / min_p with speculative
 acceptance, penalties, its seed). The drafter reads the target's state at the row that produced the anchor (the
-round's last token; MODEL: what the drafter reads is the engine's), so drafts always follow a target step of the same
+round's last token; for the MTP drafter: that row's final hidden state and the anchor's embedding), so drafts always follow a target step of the same
 sequence: a prompt's last chunk runs as a plain step whose last row gives the first token and the
 first drafts (spec_begin; forced tool-call tokens likewise, _inject). A round verifies every draft (fixed depth), at most
 cap − 1 of them. Every rule above holds token for token because a round
@@ -45,7 +45,7 @@ the forced token — whose row the drafts resume from. Greedy requests get plain
 How many drafts a round verifies: every one (the base), or with P230 verify_cost (VerifyCost below) for all its
 sequences together the counts with the most expected emitted tokens per ms of the round — the expected tokens from each
 draft's acceptance estimate (a drafter's confidence head when it has one, calibrated online by the round outcomes;
-without it the running acceptance rate of each draft position), the ms from decode.verify_ms / draft_ms. Verifying a prefix of the
+without it — the MTP has none — the running acceptance rate of each draft position), the ms from decode.verify_ms / draft_ms. Verifying a prefix of the
 drafts is standard speculative verification too: greedy requests keep plain decoding's tokens, sampled ones the same
 distribution; only the rows a round costs and the tokens it yields change.
 Copy drafts (decode.copy, P168; copy_draft.py): a round with one decoding request whose reply repeats text its history
@@ -72,7 +72,7 @@ positional arguments only; `peek` = rank 0's engine itself for reads that change
   reset(slot) · fill(ids, pos, slot, seq_start) · step(ids, pos, slot, seq_start, all_logits) · run(ids, pos, slot,
   seq_start, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres) → tokens · pen_begin(slot, prompt) ·
   pen_add(slot, toks) · sync() — as the reference engine; step also keeps each sequence's last row's draft source
-  (MODEL: what the drafter reads) for spec_begin.
+  (the MTP's input: the row's final hidden state) for spec_begin.
   spec_begin(slot, temp, seed, lrow, top_k, top_p, min_p, rep, freq, pres, draft) → the first token, sampled from the
     last step's logits row lrow (counter = its position); draft: the drafts from that row's source at once.
   spec_round(slots, draft_next, caps) → per slot the emitted tokens: verifies min(len(drafts), cap − 1) drafts (0: the
@@ -83,7 +83,7 @@ positional arguments only; `peek` = rank 0's engine itself for reads that change
   spec_draft(slots) — drafts from the kept source (only for an anchor that source's row produced: after spec_copy).
   spec_last(slot, token) — the server put token in place of the last one: last = token, drafts dropped.
   peek.spec_drafts(slot) → the drafts the next round verifies (for the caps); peek.spec_conf(slot) → their confidence
-    logits (the drafter's confidence head; empty without it) for P230's lengths.
+    logits (a drafter's confidence head, for P230's lengths and draft_gate; optional — the MTP binding has none).
   ckpt_init(n) · ckpt_save(slot, k) → bool · ckpt_restore(slot, k) · ckpt_copy(dst, src, k) → bool · ckpt_drop(slot, k)
   · peek.ckpt_on() · peek.ckpt_need(pos) → pool chunks of one checkpoint at history pos (the layout is the engine's).
   kvguard: peek.kv_on / kv_total / kv_need / kv_held / kv_free, mem_free()."""
@@ -305,8 +305,9 @@ def _f32(x):
 
 def _gate_k(conf, k, gate):
     """draft_gate (a drafter patch, when the model has one): how many of the first k drafts the engine verifies — while
-    Π_{j≤s} σ(conf_j) ≥ gate in float32 (MODEL: the drafter's spec_round must use this chain: pr *= 1.f / (1.f +
-    std::exp(-conf)); compared in double, redone in float32 when close)"""
+    Π_{j≤s} σ(conf_j) ≥ gate in float32 (a drafter with a confidence head: its spec_round must use this chain:
+    pr *= 1.f / (1.f + std::exp(-conf)); compared in double, redone in float32 when close). The MTP has no such head
+    (the binding has no spec_conf), so draft_gate never applies here."""
     pr, g = 1.0, 0
     for c in conf[:k]:
         e = -c
@@ -361,16 +362,18 @@ class Scheduler:
         self.marks = prefill_marks  # server.prefill_marks: each prefill chunk waited for, its end time kept
         if self.ck_n:
             self.eng.ckpt_init(self.ck_n)
-        # what a draft round verifies (the engine's rule, for num_drafts) — optional drafter patches (MODEL: add them to
-        # patches.def when the drafter has them; a name not there is off): prob_draft — a sampling sequence's drawn
-        # drafts all, the cap cutting the emitted tokens only; draft_gate — up to where Π σ(conf) < the gate (the
-        # engine's G53_DRAFT_GATE, float32); the verified total is the engine's own count (spec_stats)
+        # what a draft round verifies (the engine's rule, for num_drafts) — optional drafter patches (in patches.def
+        # when the drafter has them; a name not there is off): prob_draft — a sampling sequence's drawn drafts all,
+        # the cap cutting the emitted tokens only; draft_gate — up to where Π σ(conf) < the gate (the engine's
+        # G53_DRAFT_GATE, float32), only with a confidence head (spec_conf; the MTP has none: its drafts are verified
+        # to the cap, P230's estimates by draft position); the verified total is the engine's own count (spec_stats)
         known = settings.patch_names()
         eng_po = getattr(self.peek, "patch_on", lambda n: False)
         po = lambda n: n in known and bool(eng_po(n))  # noqa: E731
         self.pdraw = bool(block and po("prob_draft"))
+        self.conf = getattr(self.peek, "spec_conf", None) if block else None  # a confidence head's logits (MTP: none)
         self.gate = None
-        if block and po("draft_gate"):
+        if block and self.conf is not None and po("draft_gate"):
             try:
                 self.gate = _f32(float(os.environ.get("G53_DRAFT_GATE") or 0.25))
             except ValueError:  # (the engine's atof: 0)
@@ -695,7 +698,7 @@ class Scheduler:
         ds = [list(peek.spec_drafts(r.slot.i)) for r in rs]
         caps = [self._cap(r, d) for r, d in zip(rs, ds)]
         vc = self.vc
-        cf = [list(peek.spec_conf(r.slot.i)) for r in rs] if vc or self.gate is not None else None
+        cf = ([list(self.conf(r.slot.i)) if self.conf else [] for r in rs] if vc or self.gate is not None else None)
         if vc:  # P230: the round's verify lengths (cap k + 1: k drafts, at most k + 1 tokens — what verifying k emits)
             ns = [min(len(d), c - 1) for d, c in zip(ds, caps)]
             ks = vc.lengths([(n, vc.est(f, n)) for n, f in zip(ns, cf)])

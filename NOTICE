@@ -1,12 +1,12 @@
 <repo> (the Plus engine for <Model>)
 Copyright <year> <owner>
 
-Licensed under the Apache License, Version 2.0 (LICENSE), except the files listed under "<checkpoint license>" below.
+Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "MIT License" below.
 
-<checkpoint license> (server/proto/<license file>, a copy of the checkpoint's LICENSE):
-  server/proto/<template file> — from the checkpoint zai-org/GLM-5.3-Flash @ <commit>, unchanged except one leading
-  comment line naming its license. Copyright <Org>. The license's terms apply to it.
-  <other files copied from the checkpoint (tokenizer / parser scripts), each with its source and commit>
+MIT License (server/proto/LICENSE.GLM, a copy of zai-org/GLM-5.3-Flash's LICENSE):
+  server/proto/chat_template.jinja — from the checkpoint nvidia/GLM-5.3-Flash-FP4-Local @ 76348dd (the same file as
+  zai-org/GLM-5.3-Flash @ 91b6921), unchanged except one leading comment line naming its license. Copyright (c) 2026
+  Z.AI Co., Ltd. The license's terms apply to it.
 
 This product includes code ported from or written after:
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host staging region of the RDMA all-reduce
@@ -15,12 +15,14 @@ This product includes code ported from or written after:
     measurement on GB10 (the finding, no code).
   vLLM (vllm-project/vllm @ 1b9e16f), Apache License 2.0, Copyright the vLLM authors — the indexer's kpool Triton
     kernels (vllm/models/glm5next/nvidia/ops/kpool_compress.py), copied unchanged into engine/tests/test_indexer.py as
-    the test's reference.
+    the test's reference; server/chat.py's reasoning split, tool-call grammar and argument typing are written after
+    its glm47 reasoning and tool parsers (vllm/parser/glm47_moe.py, vllm/parser/engine/, vllm/tool_parsers/utils.py).
   <project (url @ commit), license, copyright — what was taken, and the files (each file says so)>
 
 The model's math (docs/model.md) and the reference forward (tools/ref/<model>_ref.py) are written from <stack> @
 <commit> (<files>), cross-checked with <other implementations @ commit> (<licenses>).
 
 Not part of this repository (fetched by ./start.sh download, each under its own license):
-  the model weights — zai-org/GLM-5.3-Flash (<checkpoint license>)<, quantized as <repo> (variants @ commits)>;
+  the model weights — zai-org/GLM-5.3-Flash (MIT License), quantized as nvidia/GLM-5.3-Flash-FP4-Local @ 76348dd
+    (NVIDIA Open Model Agreement);
   <other downloaded files, each with its repository, commit and license>.

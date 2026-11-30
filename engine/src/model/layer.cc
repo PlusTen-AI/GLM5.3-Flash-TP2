@@ -1,0 +1,522 @@
+// layer.cc — the GLM-5.3-Flash op table on core/program: per layer kind the kernel calls in the reference's order
+// (docs/model.md; the eager plan is the forward), each with what it reads and writes, its row rule, the collective
+// after it and the weights it reads. The derived plans (side streams P600, prefetch P350, graph parts P383, prefill
+// lanes P260 + SP P261) move these calls only (core/program.h), so every one is bitwise the eager plan.
+//
+// Kinds: kda_dense (0–2) · kda_moe (4–42 but the DSA layers) · dsa_moe (3, 7, …, 43) · kda_moe_last (44: its FFN post is
+// the head's). pre: embed + layer 0's attention pre. post: the head (last post + mean + final norm, lm_head).
+// A lane (PCtx::lane ≥ 0) is a sub-step of one prefill sequence: its rows r0 … r0 + n − 1 at positions pos0 + r0 …;
+// causal calls get the lane's sequence views (d_liseq_, d_lss_), row-wise calls only the row offset.
+#include <cstring>
+
+#include "core/log.h"
+#include "kernels/glue/glue.h"
+#include "kernels/misc/misc.h"
+#include "model/layer.h"
+#include "model/patches.h"
+
+namespace glm53f {
+
+namespace {
+POp op(std::string n, std::vector<int> rd, std::vector<int> wr, Rows rows) {
+  POp o;
+  o.name = std::move(n), o.reads = std::move(rd), o.writes = std::move(wr), o.rows = rows;
+  return o;
+}
+void gw(const GemmLin& L, std::vector<L2Range>& v) {
+  if (!L.w) return;
+  v.push_back(L2Range{L.w, size_t(L.npad) * L.k});
+  const size_t sb = L.fmt == kGemmFp8b ? size_t(L.npad / 16) * (L.k / 128) * 4 : size_t(L.npad) * L.k / 32;
+  v.push_back(L2Range{L.s, sb});
+}
+void lw(const Lin& L, std::vector<L2Range>& v) {
+  if (L.w) v.push_back(L2Range{L.w, size_t(L.npad) * L.k * 2});
+}
+void mw(const mhc::MhcW& m, std::vector<L2Range>& v) {
+  v.push_back(L2Range{m.fnq, size_t(mhc::kHidden) * mhc::kMix * 4 * 2});
+}
+std::function<bool(int)> pdl_on() { return [](int) { return true; }; }  // launched as programmatic dependents
+std::function<bool(int)> pdl_lin() { return [](int M) { return M <= 32 && patch::on(patch::lin_pdl); }; }
+}  // namespace
+
+void Engine::build_program() {
+  Bufs& b = *b_;
+  Program& p = prog_;
+  const int H = kHidden;
+  const long MR = c_.max_rows, LR = c_.logit_rows;
+  // ---- buffers
+  b.bE = p.buf("E", b.E, H * 2), b.bR = p.buf("R", b.R, 4L * H * 2), b.bX = p.buf("X", b.X, H * 2);
+  b.bO = p.buf("O", b.O, H * 2), b.bPO = p.buf("PO", b.PO, 16), b.bCO = p.buf("CO", b.CO, 64);
+  b.bQKV = p.buf("QKV", b.QKV, kKdaQKV * 2), b.bBT = p.buf("BT", b.BT, kKdaH * 2), b.bFA = p.buf("FA", b.FA, 256);
+  b.bGA = p.buf("GA", b.GA, 256), b.bGF = p.buf("GF", b.GF, kKdaP * 2), b.bGZ = p.buf("GZ", b.GZ, kKdaP * 2);
+  b.bCORE = p.buf("CORE", b.CORE, kKdaP * 2);
+  b.bAQ = p.buf("AQ", b.AQ, 6144 + 192), b.bSQ = p.buf("SQ", b.SQ, 1024 + 32), b.bSH = p.buf("SH", b.SH, H * 2);
+  b.bQKA = p.buf("QKA", b.QKA, 2048 * 2), b.bQC = p.buf("QC", b.QC, 1536 * 2), b.bKVN = p.buf("KVN", b.KVN, 512 * 2);
+  b.bQB = p.buf("QB", b.QB, 8192 * 2), b.bQI = p.buf("QI", b.QI, 4096 * 2), b.bKR = p.buf("KR", b.KR, 256);
+  b.bIG = p.buf("IG", b.IG, 256), b.bIW = p.buf("IW", b.IW, 128), b.bWQ = p.buf("WQ", b.WQ, 128);
+  b.bQ8 = p.buf("Q8", b.Q8, 4096), b.bCAND = p.buf("CAND", b.CAND, kIdxList * 8);
+  b.bCAND2 = p.buf("CAND2", b.CAND2, 2 * kIdxList * 8), b.bIDX = p.buf("IDX", b.IDX, kIdxLd * 4 + 16);
+  b.bQLAT = p.buf("QLAT", b.QLAT, 32 * 512 * 2), b.bOLAT = p.buf("OLAT", b.OLAT, 32 * 512 * 2);
+  b.bV = p.buf("V", b.V, 8192 * 2), b.bHN = p.buf("HN", b.HN, H * 2), b.bHEAD = p.buf("HEAD", b.HR, 0);
+  b.bMLA = p.buf("mla", nullptr, 0, true, true), b.bIDXC = p.buf("idxc", nullptr, 0, true, true);
+  b.bKDA = p.buf("kda", nullptr, 0, true, true);
+  (void)MR, (void)LR;
+
+  // ---- step-time views
+  auto gk = [this] { return prefill_ ? kGemmPrefill : kGemmDec; };
+  auto mk = [this] { return prefill_ ? mhc::Kind::prefill : mhc::Kind::dec; };
+  struct SV {
+    const IdxSeq* iseq;
+    const int* ss;
+    int B, maxpos;
+  };
+  auto sv = [this](const PCtx& c) {
+    if (c.lane >= 0) return SV{d_liseq_ + c.lane, d_lss_ + 2 * c.lane, 1, lane_maxpos_.at(c.lane)};
+    return SV{d_iseq_, d_ss_, B_, maxpos_};
+  };
+  auto W = [this](const PCtx& c) -> LayerW& { return *L_[c.layer]; };
+  auto ws = [this](const PCtx& c) -> GemmWs& { return gws_[c.sid]; };
+  auto gemm1 = [](int kind, const GemmLin& L, void* y, int ldy, const bf16* x, int ldx, int n, GemmWs& w,
+                  cudaStream_t s) {
+    const GemmOut o{&L, y, ldy, kEpiBf16};
+    gemm(kind, o, GemmAct{x, ldx}, n, w, s);
+  };
+
+  // ---- the attention-side taps at a layer's start, the FFN side's after its mixer
+  auto tap_in = [this](const PCtx& c, const char* side) {
+    if (!tapping(c)) return;
+    Bufs& b = *b_;
+    const std::string s(side);
+    tap((s + ".res").c_str(), c.layer, b.R + size_t(c.r0) * 4 * kHidden, 4 * kHidden * 2, {4, kHidden}, c.r0, c.n, c.s);
+    tap((s + ".in").c_str(), c.layer, b.X + size_t(c.r0) * kHidden, kHidden * 2, {kHidden}, c.r0, c.n, c.s);
+    tap((s + ".post").c_str(), c.layer, b.PO + size_t(c.r0) * 4, 16, {4}, c.r0, c.n, c.s);
+    tap((s + ".comb").c_str(), c.layer, b.CO + size_t(c.r0) * 16, 64, {4, 4}, c.r0, c.n, c.s);
+  };
+  auto tap_out = [this](const PCtx& c, int layer, const char* name) {
+    if (tapping(c)) tap(name, layer, b_->O + size_t(c.r0) * kHidden, kHidden * 2, {kHidden}, c.r0, c.n, c.s);
+  };
+
+  // ---- mHC boundaries
+  auto mix_ffn = [&] {  // the attention's post + the FFN's pre (same layer)
+    POp o = op("mhc.ffn", {b.bO, b.bR, b.bPO, b.bCO}, {b.bR, b.bPO, b.bCO, b.bX}, Rows::kRep);
+    o.run = [=](const PCtx& c) {
+      Bufs& b = *b_;
+      tap_out(c, c.layer, "attn.out");
+      mhc::post_pre(W(c).mix_ffn, b.O + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, c.n, b.PO + size_t(c.r0) * 4,
+                    b.CO + size_t(c.r0) * 16, b.X + size_t(c.r0) * H, mk(), c.s);
+      tap_in(c, "ffn");
+    };
+    o.weights = [this](int L, std::vector<L2Range>& v) { mw(L_[L]->mix_ffn, v); };
+    o.pdl = pdl_on();
+    return o;
+  };
+  auto mix_attn = [&] {  // the FFN's post + the next layer's attention pre
+    POp o = op("mhc.attn", {b.bO, b.bR, b.bPO, b.bCO}, {b.bR, b.bPO, b.bCO, b.bX}, Rows::kRep);
+    o.run = [=](const PCtx& c) {
+      Bufs& b = *b_;
+      tap_out(c, c.layer, "ffn.out");
+      mhc::post_pre(L_[c.layer + 1]->mix_attn, b.O + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, c.n,
+                    b.PO + size_t(c.r0) * 4, b.CO + size_t(c.r0) * 16, b.X + size_t(c.r0) * H, mk(), c.s);
+    };
+    o.weights = [this](int L, std::vector<L2Range>& v) { mw(L_[L + 1]->mix_attn, v); };
+    o.pdl = pdl_on();
+    return o;
+  };
+
+  // ---- KDA attention (34 layers)
+  auto kda_ops = [&](std::vector<POp>& v) {
+    {
+      POp o = op("kda.qkv", {b.bX}, {b.bQKV}, Rows::kHeads);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        tap_in(c, "attn");
+        gemm1(gk(), W(c).qkv, b.QKV + size_t(c.r0) * kKdaQKV, kKdaQKV, b.X + size_t(c.r0) * H, H, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->qkv, v); };
+      o.pdl = pdl_on(), o.own_first = true;
+      v.push_back(o);
+    }
+    auto lin_op = [&](const char* n, int rd, int wr, Rows rows, Lin LayerW::*m, bf16* in, int ldi, bf16* out,
+                      int ldo) {
+      POp o = op(n, {rd}, {wr}, rows);
+      o.run = [=](const PCtx& c) {
+        lin_forward(W(c).*m, in + size_t(c.r0) * ldi, out + size_t(c.r0) * ldo, c.n, c.s);
+      };
+      o.weights = [this, m](int L, std::vector<L2Range>& v) { lw(L_[L].get()->*m, v); };
+      o.pdl = pdl_lin(), o.side = true, o.gate = patch::dec_sides, o.sp = false, o.own_first = true;
+      return o;
+    };
+    v.push_back(lin_op("kda.b", b.bX, b.bBT, Rows::kHeads, &LayerW::b, b.X, H, b.BT, kKdaH));
+    v.push_back(lin_op("kda.fa", b.bX, b.bFA, Rows::kRep, &LayerW::fa, b.X, H, b.FA, 128));
+    v.push_back(lin_op("kda.fb", b.bFA, b.bGF, Rows::kHeads, &LayerW::fb, b.FA, 128, b.GF, kKdaP));
+    v.push_back(lin_op("kda.ga", b.bX, b.bGA, Rows::kRep, &LayerW::ga, b.X, H, b.GA, 128));
+    v.push_back(lin_op("kda.gb", b.bGA, b.bGZ, Rows::kHeads, &LayerW::gb, b.GA, 128, b.GZ, kKdaP));
+    {
+      POp o = op("kda.core", {b.bQKV, b.bBT, b.bGF, b.bGZ, b.bKDA}, {b.bCORE, b.bKDA}, Rows::kHeads);
+      o.causal = true;
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const SV q = sv(c);
+        const int li = kda_index(c.layer), S = c_.slots;
+        const KdaIn in{b.QKV + size_t(c.r0) * kKdaQKV, kKdaQKV, b.BT + size_t(c.r0) * kKdaH, kKdaH,
+                       b.GF + size_t(c.r0) * kKdaP,   kKdaP,   b.GZ + size_t(c.r0) * kKdaP, kKdaP};
+        bf16* core = b.CORE + size_t(c.r0) * kKdaP;
+        KdaState* const* st = d_kst_ + size_t(li) * S;
+        if (verify_) {
+          KdaRec* const* rc = d_krec_ + size_t(li) * S;
+          kda_verify(W(c).kda, in, core, st, rc, rc, d_npend_, q.ss, q.B, c.n, c.s);
+        } else {
+          kda_forward(prefill_ ? KdaKind::prefill : KdaKind::dec, W(c).kda, in, core, st, q.ss, q.B, c.n, c.s);
+        }
+      };
+      o.pdl = pdl_on();
+      v.push_back(o);
+    }
+    {
+      POp o = op("kda.o", {b.bCORE}, {b.bO}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        gemm1(gk(), W(c).o, b.O + size_t(c.r0) * H, H, b.CORE + size_t(c.r0) * kKdaP, kKdaP, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->o, v); };
+      o.pdl = pdl_on();
+      o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bO, o.coll.window = 0;
+      v.push_back(o);
+    }
+  };
+
+  // ---- DSA attention (11 layers)
+  auto dsa_ops = [&](std::vector<POp>& v) {
+    {
+      POp o = op("dsa.qkva", {b.bX}, {b.bQKA}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        tap_in(c, "attn");
+        gemm1(gk(), W(c).qkva, b.QKA + size_t(c.r0) * 2048, 2048, b.X + size_t(c.r0) * H, H, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->qkva, v); };
+      o.pdl = pdl_on();
+      v.push_back(o);
+    }
+    {
+      POp o = op("dsa.norm", {b.bQKA}, {b.bQC, b.bKVN}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        rms_pair(b.QKA + size_t(c.r0) * 2048, 2048, c.n, 1536, W(c).qa_norm, b.QC + size_t(c.r0) * 1536, 1536, 512,
+                 W(c).kva_norm, b.KVN + size_t(c.r0) * 512, 512, kNormEps, c.s);
+      };
+      v.push_back(o);
+    }
+    {
+      POp o = op("dsa.qb", {b.bQC}, {b.bQB}, Rows::kHeads);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        gemm1(gk(), W(c).qb, b.QB + size_t(c.r0) * 8192, 8192, b.QC + size_t(c.r0) * 1536, 1536, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->qb, v); };
+      o.pdl = pdl_on(), o.own_first = true;
+      v.push_back(o);
+    }
+    {
+      POp o = op("mla.absorb", {b.bQB}, {b.bQLAT}, Rows::kHeads);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        mla_absorb(b.QB + size_t(c.r0) * 8192, 8192, W(c).kvb, c.n, b.QLAT + size_t(c.r0) * 32 * 512,
+                   prefill_ ? kMlaPrefill : kMlaDec, c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { v.push_back(L2Range{L_[L]->kvb, size_t(16384) * 512 * 2}); };
+      o.pdl = pdl_on();
+      v.push_back(o);
+    }
+    auto side = [](POp o) {
+      o.side = true, o.gate = patch::dec_sides;
+      return o;
+    };
+    {
+      POp o = op("idx.wq", {b.bQC}, {b.bQI}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        lin_forward(W(c).iwq, b.QC + size_t(c.r0) * 1536, b.QI + size_t(c.r0) * 4096, c.n, c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { lw(L_[L]->iwq, v); };
+      o.pdl = pdl_lin();
+      v.push_back(side(o));
+    }
+    {
+      POp o = op("idx.wk", {b.bX}, {b.bKR, b.bIG, b.bIW}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const bf16* x = b.X + size_t(c.r0) * H;
+        lin_forward(W(c).iwk, x, b.KR + size_t(c.r0) * 128, c.n, c.s);
+        lin_forward(W(c).igate, x, b.IG + size_t(c.r0) * 128, c.n, c.s);
+        idx_weights(x, c.n, W(c).idx, b.IW + size_t(c.r0) * 32, c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) {
+        lw(L_[L]->iwk, v), lw(L_[L]->igate, v);
+        v.push_back(L2Range{L_[L]->idx.wp, size_t(32) * 4096 * 2});
+      };
+      o.pdl = pdl_lin();
+      v.push_back(side(o));
+    }
+    {
+      POp o = op("idx.q", {b.bQI, b.bIW}, {b.bQ8, b.bWQ}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        idx_query(b.QI + size_t(c.r0) * 4096, b.IW + size_t(c.r0) * 32, c.n, b.Q8 + size_t(c.r0) * 4096,
+                  b.WQ + size_t(c.r0) * 32, c.s);
+      };
+      v.push_back(side(o));
+    }
+    {
+      POp o = op("idx.pool", {b.bKR, b.bIG, b.bIDXC}, {b.bIDXC}, Rows::kRep);
+      o.causal = true, o.sp = false;
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const SV q = sv(c);
+        idx_kpool(b.KR + size_t(c.r0) * 128, b.IG + size_t(c.r0) * 128, q.iseq, q.B, c.n, W(c).idx,
+                  idx_cache(dsa_index(c.layer)), c.s);
+      };
+      v.push_back(side(o));
+    }
+    {
+      POp o = op("mla.store", {b.bKVN}, {b.bMLA}, Rows::kRep);
+      o.sp = false;
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        mla_kv_store(b.KVN + size_t(c.r0) * 512, 512, d_rslot_ + c.r0, d_pos_ + c.r0, c.n,
+                     mla_cache(dsa_index(c.layer)), c.s);
+      };
+      v.push_back(side(o));
+    }
+    {
+      POp o = op("idx.sel", {b.bQ8, b.bWQ, b.bIDXC}, {b.bCAND}, Rows::kHeads);
+      o.causal = true;
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const SV q = sv(c);
+        idx_select(b.Q8 + size_t(c.r0) * 4096, b.WQ + size_t(c.r0) * 32, q.iseq, q.B, c.n, q.maxpos, prefill_,
+                   idx_cache(dsa_index(c.layer)), b.CAND + size_t(c.r0) * kIdxList, idx_ws_, idx_ws_bytes_, c.s);
+      };
+      o.coll.kind = PColl::kGather, o.coll.reads = {b.bCAND}, o.coll.writes = {b.bCAND2}, o.coll.window = 2;
+      o.coll.pieces = [this](const PCtx& c, AgPiece* pc) {  // [2][n][512] at the lane's rows 2·r0
+        Bufs& b = *b_;
+        const long row = kIdxList * sizeof(IdxCand);
+        pc[0] = AgPiece{b.CAND + size_t(c.r0) * kIdxList, b.CAND2 + size_t(2) * c.r0 * kIdxList, row, row, 0,
+                        (long long)c.n * row, int(row)};
+        return 1;
+      };
+      v.push_back(o);
+    }
+    {
+      POp o = op("idx.merge", {b.bCAND2}, {b.bIDX}, Rows::kRep);
+      o.sp = false;
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const SV q = sv(c);
+        idx_merge(b.CAND2 + size_t(2) * c.r0 * kIdxList, 2, q.iseq, q.B, c.n, b.IDX + size_t(c.r0) * kIdxLd,
+                  b.CNT + c.r0, c.s);
+        if (tapping(c)) tap("idx.cnt", c.layer, b.CNT + c.r0, 4, {1}, c.r0, c.n, c.s);
+      };
+      v.push_back(o);
+    }
+    {
+      POp o = op("mla.attn", {b.bQLAT, b.bIDX, b.bMLA}, {b.bOLAT}, Rows::kHeads);
+      o.causal = true;
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        mla_attn(b.QLAT + size_t(c.r0) * 32 * 512, b.IDX + size_t(c.r0) * kIdxLd, kIdxLd, b.CNT + c.r0, d_rslot_ + c.r0,
+                 c.n, mla_cache(dsa_index(c.layer)), b.OLAT + size_t(c.r0) * 32 * 512, nullptr, mla_ws_,
+                 prefill_ ? kMlaPrefill : kMlaDec, c.s);
+      };
+      o.pdl = pdl_on();
+      v.push_back(o);
+    }
+    {
+      POp o = op("mla.vup", {b.bOLAT}, {b.bV}, Rows::kHeads);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        mla_vup(b.OLAT + size_t(c.r0) * 32 * 512, W(c).kvb, c.n, b.V + size_t(c.r0) * 8192, 8192,
+                prefill_ ? kMlaPrefill : kMlaDec, c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) {
+        v.push_back(L2Range{L_[L]->kvb, size_t(16384) * 512 * 2});
+      };
+      o.pdl = pdl_on();
+      v.push_back(o);
+    }
+    {
+      POp o = op("dsa.o", {b.bV}, {b.bO}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        gemm1(gk(), W(c).dso, b.O + size_t(c.r0) * H, H, b.V + size_t(c.r0) * 8192, 8192, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->dso, v); };
+      o.pdl = pdl_on();
+      o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bO, o.coll.window = 0;
+      v.push_back(o);
+    }
+  };
+
+  // ---- FFN
+  auto dense_ops = [&](std::vector<POp>& v) {
+    {
+      POp o = op("dense.gu", {b.bX}, {b.bAQ}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        GemmOut out{&W(c).gu, nullptr, 0, kEpiGluQ};
+        out.q = b.AQ + size_t(c.r0) * 6144, out.qs = b.AQS + size_t(c.r0) * 192, out.ldq = 6144;
+        gemm(gk(), out, GemmAct{b.X + size_t(c.r0) * H, H}, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->gu, v); };
+      o.pdl = pdl_on(), o.own_first = true;
+      v.push_back(o);
+    }
+    {
+      POp o = op("dense.down", {b.bAQ}, {b.bO}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        GemmAct a{};
+        a.q = b.AQ + size_t(c.r0) * 6144, a.qs = b.AQS + size_t(c.r0) * 192, a.ldq = 6144;
+        gemm(gk(), GemmOut{&W(c).down, b.O + size_t(c.r0) * H, H, kEpiBf16}, a, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->down, v); };
+      o.pdl = pdl_on();
+      o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bO, o.coll.window = 1;
+      v.push_back(o);
+    }
+  };
+  auto moe_ops = [&](std::vector<POp>& v) {
+    {
+      POp o = op("sh.gu", {b.bX}, {b.bSQ}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        GemmOut out{&W(c).gu, nullptr, 0, kEpiGluQ};
+        out.q = b.SQ + size_t(c.r0) * 1024, out.qs = b.SQS + size_t(c.r0) * 32, out.ldq = 1024;
+        gemm(gk(), out, GemmAct{b.X + size_t(c.r0) * H, H}, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->gu, v); };
+      o.pdl = pdl_on(), o.own_first = true;
+      v.push_back(o);
+    }
+    {
+      POp o = op("sh.down", {b.bSQ}, {b.bSH}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        GemmAct a{};
+        a.q = b.SQ + size_t(c.r0) * 1024, a.qs = b.SQS + size_t(c.r0) * 32, a.ldq = 1024;
+        gemm(gk(), GemmOut{&W(c).down, b.SH + size_t(c.r0) * H, H, kEpiBf16}, a, c.n, ws(c), c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->down, v); };
+      o.pdl = pdl_on();
+      v.push_back(o);
+    }
+    {
+      POp o = op("moe", {b.bX, b.bSH}, {b.bO}, Rows::kWhole);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const bool t = tapping(c);
+        moe::moe_forward(W(c).experts, msc_, prefill_ ? moe::kPrefill : moe::kDec, b.X + size_t(c.r0) * H, H, c.n,
+                         b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, t ? b.IDS_T : nullptr,
+                         t ? b.WTS_T : nullptr, c.s);
+        if (t) {
+          tap("moe.ids", c.layer, b.IDS_T, 32, {8}, c.r0, c.n, c.s);
+          tap("moe.w", c.layer, b.WTS_T, 32, {8}, c.r0, c.n, c.s);
+        }
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) {
+        v.push_back(L2Range{L_[L]->router, moe::kRouterBytes});
+      };
+      o.pdl = pdl_on();
+      o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bO, o.coll.window = 1;
+      v.push_back(o);
+    }
+  };
+
+  auto make = [&](bool dsa, bool dense, bool last) {
+    std::vector<POp> v;
+    if (dsa) dsa_ops(v);
+    else kda_ops(v);
+    v.push_back(mix_ffn());
+    if (dense) dense_ops(v);
+    else moe_ops(v);
+    if (!last) v.push_back(mix_attn());
+    return v;
+  };
+  const int k_kd = p.kind("kda_dense", make(false, true, false));
+  const int k_km = p.kind("kda_moe", make(false, false, false));
+  const int k_dm = p.kind("dsa_moe", make(true, false, false));
+  const int k_kl = p.kind("kda_moe_last", make(false, false, true));
+  std::vector<int> kinds(kLayers);
+  for (int L = 0; L < kLayers; L++)
+    kinds[L] = L == kLayers - 1 ? k_kl : is_dsa(L) ? k_dm : is_dense(L) ? k_kd : k_km;
+  if (is_dsa(kLayers - 1) || is_dense(kLayers - 1)) qlog::fail("model", "the last layer's kind");
+  p.layers(kinds);
+
+  // ---- pre: embed (vocab half + all-reduce) → layer 0's attention pre
+  {
+    std::vector<POp> pre;
+    {
+      POp o = op("embed", {}, {b.bE}, Rows::kCols);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        embed_half(emb_, c.rank * kVocabHalf, kVocabHalf, H, d_ids_ + c.r0, c.n, b.E + size_t(c.r0) * H, c.s);
+      };
+      o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bE, o.coll.window = 1;
+      pre.push_back(o);
+    }
+    {
+      POp o = op("mhc.embed", {b.bE}, {b.bR, b.bPO, b.bCO, b.bX}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        if (tapping(c)) tap("embed", -1, b.E + size_t(c.r0) * H, H * 2, {H}, c.r0, c.n, c.s);
+        mhc::pre_embed(L_[0]->mix_attn, b.E + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, c.n,
+                       b.PO + size_t(c.r0) * 4, b.CO + size_t(c.r0) * 16, b.X + size_t(c.r0) * H, mk(), c.s);
+      };
+      o.weights = [this](int, std::vector<L2Range>& v) {
+        v.push_back(L2Range{L_[0]->mix_attn.fnb, size_t(mhc::kHidden) * mhc::kMix * 4});
+      };
+      o.pdl = pdl_on();
+      pre.push_back(o);
+    }
+    p.pre(std::move(pre));
+  }
+  // ---- post: the head
+  {
+    std::vector<POp> post;
+    {
+      POp o = op("head.mhc", {b.bO, b.bR, b.bPO, b.bCO}, {b.bHN}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        tap_out(c, kLayers - 1, "ffn.out");
+        mhc::head(b.O + size_t(c.r0) * H, b.R + size_t(c.r0) * 4 * H, b.PO + size_t(c.r0) * 4,
+                  b.CO + size_t(c.r0) * 16, c.n, nullptr, norm_w_, b.HN + size_t(c.r0) * H, c.s);
+        if (tapping(c)) tap("final.norm", -1, b.HN + size_t(c.r0) * H, H * 2, {H}, c.r0, c.n, c.s);
+      };
+      o.pdl = pdl_on();
+      post.push_back(o);
+    }
+    {
+      POp o = op("head.lm", {b.bHN}, {b.bHEAD}, Rows::kWhole);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        if (R_ <= 0) return;
+        gather_rows(b.HN, H * 2, d_lr_, R_, b.HR, H * 2, H * 2, c.s);
+        gemm(kGemmDec, GemmOut{&lm_, b.LOGH, kVocabHalf, kEpiF32}, GemmAct{b.HR, H}, R_, gws_[0], c.s);
+      };
+      o.weights = [this](int, std::vector<L2Range>& v) { gw(lm_, v); };
+      o.pdl = pdl_on();
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.bHEAD}, o.coll.writes = {b.bHEAD}, o.coll.window = 2;
+      o.coll.custom = [this](const PCtx& c, PComm& pc, bool async) {
+        Bufs& b = *b_;
+        if (R_ <= 0) return -1;
+        const long hw = long(kVocabHalf) * 4;
+        const AgPiece pp{b.LOGH, b.LOG, hw, 2 * hw, 0, hw, int(hw)};
+        return pc.gather_rows(&pp, 1, R_, c.s, async);
+      };
+      post.push_back(o);
+    }
+    p.post(std::move(post));
+  }
+}
+
+}  // namespace glm53f

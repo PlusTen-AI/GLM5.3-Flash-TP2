@@ -1,0 +1,359 @@
+// engine.cpp — binding of the whole engine (engine/src): init, step (logits copied out), fill, verify / commit, reset,
+// taps — and the server's calls: run (a step whose last row of each sequence is sampled on the GPU: penalties,
+// temperature, min_p, top-k, top-p; kernels/sample), penalty state per slot, the speculative round loop (core/spec with
+// the model's target; the drafter model/mtp when the build has it). Built by tests/ext.py (family "engine": every
+// source under src/). Every rank makes the same calls (tools/tp2.sh runs both; the server mirrors rank 0's).
+#include <c10/cuda/CUDAStream.h>
+#include <torch/extension.h>
+
+#include <algorithm>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "core/log.h"
+#include "core/spec.h"
+#include "core/stage.h"
+#include "kernels/sample/sample.h"
+#include "model/model.h"
+#include "model/patches.h"
+
+using namespace glm53f;
+
+namespace {
+std::unique_ptr<Engine> g_e;
+std::unique_ptr<Spec> g_spec;
+SpecTarget g_tg;
+std::map<int, SpecSeq> g_sq;     // per slot
+std::vector<PenSeen> g_pen;      // per slot; cnt == nullptr until pen_begin
+const float* g_last_verify = nullptr;
+int g_last_verify_rows = 0;
+
+template <typename T>
+T* dalloc(size_t n) {
+  T* p = nullptr;
+  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  return p;
+}
+struct Samp {
+  int cap = 0;
+  float *temp = nullptr, *top_p = nullptr, *min_p = nullptr, *prob = nullptr;
+  int *top_k = nullptr, *tok = nullptr, *start = nullptr, *ids = nullptr;
+  uint64_t *seed = nullptr, *ctr = nullptr;
+  PenSeq* seqs = nullptr;
+  int ids_cap = 0;
+} g_s;
+
+void samp_init(int cap) {
+  g_s.cap = cap;
+  g_s.temp = dalloc<float>(cap), g_s.top_p = dalloc<float>(cap), g_s.min_p = dalloc<float>(cap);
+  g_s.prob = dalloc<float>(cap), g_s.top_k = dalloc<int>(cap), g_s.tok = dalloc<int>(cap);
+  g_s.start = dalloc<int>(cap + 1), g_s.seed = dalloc<uint64_t>(cap), g_s.ctr = dalloc<uint64_t>(cap);
+  g_s.seqs = dalloc<PenSeq>(cap);
+  std::vector<int> st(cap + 1);
+  for (int i = 0; i <= cap; i++) st[i] = i;
+  CUDA_CHECK(cudaMemcpy(g_s.start, st.data(), st.size() * 4, cudaMemcpyHostToDevice));
+}
+void samp_free() {
+  for (void* p : {(void*)g_s.temp, (void*)g_s.top_p, (void*)g_s.min_p, (void*)g_s.prob, (void*)g_s.top_k,
+                  (void*)g_s.tok, (void*)g_s.start, (void*)g_s.ids, (void*)g_s.seed, (void*)g_s.ctr, (void*)g_s.seqs})
+    if (p) cudaFree(p);
+  for (auto& p : g_pen) cudaFree(p.cnt), cudaFree(p.ids), cudaFree(p.n);
+  g_pen.clear();
+  g_s = Samp{};
+}
+const int* dev_ids(const std::vector<int>& v, cudaStream_t s) {
+  if (int(v.size()) > g_s.ids_cap) {
+    if (g_s.ids) cudaFree(g_s.ids);
+    g_s.ids_cap = std::max<int>(int(v.size()), 4096);
+    g_s.ids = dalloc<int>(g_s.ids_cap);
+  }
+  CUDA_CHECK(cudaMemcpyAsync(g_s.ids, v.data(), v.size() * 4, cudaMemcpyHostToDevice, s));
+  return g_s.ids;
+}
+torch::Tensor rows_out(const float* lg, int R) {
+  auto out = torch::empty({R, kVocab}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
+  CUDA_CHECK(cudaMemcpyAsync(out.data_ptr<float>(), lg, size_t(R) * kVocab * 4, cudaMemcpyDeviceToDevice, g_e->stream()));
+  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+  return out;
+}
+
+void init(const std::string& model, const std::string& table, int rank, const std::string& head_ip, int slots,
+          long ctx, int max_rows, int logit_rows, int port, bool pool_warm, bool mtp) {
+  (void)pool_warm;  // (the pool is sized by kv_pool_init after the warm-up)
+  EngineCfg c;
+  c.model_dir = model, c.table = table, c.rank = rank, c.head_ip = head_ip, c.slots = slots, c.ctx = ctx;
+  c.max_rows = max_rows, c.logit_rows = std::max(logit_rows, slots), c.port = port, c.mtp = mtp;
+  g_e = std::make_unique<Engine>(c);
+  samp_init(g_e->cfg().logit_rows);
+  g_pen.assign(slots, PenSeen{nullptr, nullptr, nullptr});
+}
+void engine_close() {
+  if (g_e) cudaStreamSynchronize(g_e->stream());
+  g_sq.clear();
+  g_spec.reset();
+  samp_free();
+  g_e.reset();
+}
+
+// prefill: the step's kind (−1: a prompt chunk when it is one sequence of more than 16 rows); verify: decode kind
+torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                   const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, int prefill, bool verify,
+                   const std::vector<int>& next) {
+  const bool pf = prefill < 0 ? (slot.size() == 1 && ids.size() > 16 && !verify) : prefill != 0;
+  g_e->next_after = next;
+  const float* lg = g_e->step(ids, pos, slot, ss, all_logits, rows, pf, verify);
+  return rows_out(lg, g_e->logit_rows_last());
+}
+void fill(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+          const std::vector<int>& ss, const std::vector<int>& next) {
+  g_e->next_after = next;
+  g_e->step(ids, pos, slot, ss, false, {}, true, false);
+  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+}
+
+std::vector<int> run(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                     const std::vector<int>& ss, const std::vector<double>& temp, const std::vector<int>& top_k,
+                     const std::vector<double>& top_p, const std::vector<double>& min_p,
+                     const std::vector<int64_t>& seed, const std::vector<int64_t>& ctr, const std::vector<double>& rep,
+                     const std::vector<double>& freq, const std::vector<double>& pres, bool prefill) {
+  const int B = int(slot.size());
+  if (B > g_s.cap) qlog::fail("run", "%d sequences > %d", B, g_s.cap);
+  cudaStream_t s = g_e->stream();
+  float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, prefill, false));
+  std::vector<float> t(B), tp(B), mp(B);
+  std::vector<uint64_t> sd(B), ct(B);
+  std::vector<PenSeq> pq(B);
+  bool pen = false;
+  for (int b = 0; b < B; b++) {
+    t[b] = float(temp[b]), tp[b] = float(top_p[b]), mp[b] = float(min_p[b]);
+    sd[b] = uint64_t(seed[b]), ct[b] = uint64_t(ctr[b]);
+    const bool on = rep[b] != 1.0 || freq[b] != 0.0 || pres[b] != 0.0;
+    if (on && !g_pen.at(slot[b]).cnt) qlog::fail("run", "slot %d: penalties without pen_begin", slot[b]);
+    pq[b] = PenSeq{on ? g_pen[slot[b]] : PenSeen{nullptr, nullptr, nullptr}, float(rep[b]), float(freq[b]),
+                   float(pres[b])};
+    pen |= on;
+  }
+  CUDA_CHECK(cudaMemcpyAsync(g_s.temp, t.data(), B * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(g_s.top_p, tp.data(), B * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(g_s.min_p, mp.data(), B * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(g_s.top_k, top_k.data(), B * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(g_s.seed, sd.data(), B * 8, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(g_s.ctr, ct.data(), B * 8, cudaMemcpyHostToDevice, s));
+  if (pen) {
+    CUDA_CHECK(cudaMemcpyAsync(g_s.seqs, pq.data(), B * sizeof(PenSeq), cudaMemcpyHostToDevice, s));
+    penalize_rows(lg, kVocab, 0, kVocab, kVocab, B, g_s.start, nullptr, nullptr, B, g_s.seqs, s);
+  }
+  sample_rows(lg, B, kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p, g_s.seed, g_s.ctr, g_s.tok, g_s.prob, s);
+  if (pen) penalty_add(g_s.seqs, B, g_s.tok, g_s.start, nullptr, nullptr, kVocab, s);
+  std::vector<int> out(B);
+  CUDA_CHECK(cudaMemcpyAsync(out.data(), g_s.tok, B * 4, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  return out;
+}
+void pen_begin(int slot, const std::vector<int>& prompt) {
+  auto& p = g_pen.at(slot);
+  if (!p.cnt) p = PenSeen{dalloc<uint32_t>(kVocab), dalloc<int>(kVocab), dalloc<int>(1)};
+  cudaStream_t s = g_e->stream();
+  penalty_reset(p, kVocab, s);
+  if (!prompt.empty()) penalty_prompt(p, dev_ids(prompt, s), int(prompt.size()), kVocab, s);
+  CUDA_CHECK(cudaStreamSynchronize(s));
+}
+void pen_add(int slot, const std::vector<int>& toks) {
+  auto& p = g_pen.at(slot);
+  if (!p.cnt || toks.empty()) return;
+  cudaStream_t s = g_e->stream();
+  PenSeq q{p, 1.f, 0.f, 0.f};
+  PenSeq* dq = dalloc<PenSeq>(1);
+  int* st = dalloc<int>(2);
+  const int h[2] = {0, int(toks.size())};
+  CUDA_CHECK(cudaMemcpyAsync(dq, &q, sizeof q, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(st, h, 8, cudaMemcpyHostToDevice, s));
+  penalty_add(dq, 1, dev_ids(toks, s), st, nullptr, nullptr, kVocab, s);
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  cudaFree(dq), cudaFree(st);
+}
+
+// ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
+void draft_init() {
+  const EngineCfg& c = g_e->cfg();
+  g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, c.ndraft), kVocab, g_e->stream());
+  g_e->spec = g_spec.get();
+  g_tg = g_e->target();
+  auto verify = g_tg.verify;
+  g_tg.verify = [verify](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
+                         const std::vector<int>& ss, bool copy) {
+    const float* lg = verify(ids, pos, sl, ss, copy);
+    g_last_verify = lg, g_last_verify_rows = int(ids.size());
+    return lg;
+  };
+}
+std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) {
+  std::vector<SpecSeq*> v;
+  for (int s : slots) {
+    auto it = g_sq.find(s);
+    if (it == g_sq.end()) qlog::fail("spec", "slot %d has no speculative sequence (spec_begin)", s);
+    v.push_back(&it->second);
+  }
+  return v;
+}
+// the first token from logit row lrow of the last step (the slot's prompt end), then the drafts
+int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p, double rep,
+               double freq, double pres, bool draft) {
+  if (!g_spec) draft_init();
+  SpecSeq q;
+  q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k, q.top_p = float(top_p);
+  q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
+  q.pos = int(g_e->history(slot));
+  if (rep != 1.0 || freq != 0.0 || pres != 0.0) {
+    if (!g_pen.at(slot).cnt) qlog::fail("spec", "slot %d: penalties without pen_begin", slot);
+    q.pen = g_pen[slot];
+  }
+  g_sq[slot] = q;
+  SpecSeq& r = g_sq[slot];
+  if (lrow < 0 || lrow >= g_e->logit_rows_last()) qlog::fail("spec", "logit row %d of %d", lrow, g_e->logit_rows_last());
+  // (the last step's logits buffer: row lrow; Spec::first may penalise it in place)
+  float* row = const_cast<float*>(g_e->step_logits()) + size_t(lrow) * kVocab;
+  const int tok = g_spec->first(r, row);
+  r.src_ok = true;
+  if (draft) g_e->draft_held({&r});
+  return tok;
+}
+std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
+  if (!g_spec) draft_init();
+  auto v = seqs_of(slots);
+  for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps.empty() ? 0 : caps.at(i);
+  return g_spec->round(g_tg, v, draft_next, false, 0.f);
+}
+std::map<std::string, double> spec_stats(bool reset) {
+  if (!g_spec) return {};
+  const SpecStats s = g_spec->stats;
+  if (reset) g_spec->stats = SpecStats{};
+  return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
+          {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
+          {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+}
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+py::dict taps() {
+  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+  py::dict d;
+  for (const auto& [n, v] : g_e->taps()) {
+    const std::string& name = n;
+    auto dt = torch::kBFloat16;
+    if (name.find(".post") != std::string::npos || name.find(".comb") != std::string::npos ||
+        name.find("moe.w") != std::string::npos)
+      dt = torch::kFloat32;
+    if (name.find("moe.ids") != std::string::npos || name.find("idx.cnt") != std::string::npos) dt = torch::kInt32;
+    auto t = torch::empty(v.second, torch::dtype(dt).device(torch::kCUDA));
+    CUDA_CHECK(cudaMemcpy(t.data_ptr(), v.first, t.numel() * t.element_size(), cudaMemcpyDeviceToDevice));
+    d[py::str(name)] = t;
+  }
+  return d;
+}
+std::vector<double> mem_free() {  // [rank 0, rank 1] MemAvailable GiB (both ranks call it)
+  std::ifstream f("/proc/meminfo");
+  std::string k, u;
+  long v = 0;
+  float a = 0.f;
+  while (f >> k >> v >> u)
+    if (k == "MemAvailable:") a = float(double(v) / (1 << 20));
+  float* d = dalloc<float>(3);
+  CUDA_CHECK(cudaMemcpy(d + 2, &a, 4, cudaMemcpyHostToDevice));
+  g_e->comm().all_gather_f32(d + 2, d, 1, g_e->stream());
+  float h[2];
+  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+  CUDA_CHECK(cudaMemcpy(h, d, 8, cudaMemcpyDeviceToHost));
+  cudaFree(d);
+  return {h[0], h[1]};
+}
+std::vector<std::tuple<std::string, int, double, long>> prof() {
+  std::vector<std::tuple<std::string, int, double, long>> out;
+  for (auto& p : prof_take()) out.emplace_back(p.what, p.line, p.ms, p.n);
+  return out;
+}
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  using nogil = py::call_guard<py::gil_scoped_release>;
+  m.def("init", &init, py::arg("model"), py::arg("table"), py::arg("rank"), py::arg("head_ip"), py::arg("slots"),
+        py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false,
+        py::arg("mtp") = true, nogil());
+  m.def("close", &engine_close, nogil());
+  m.def("step", &step, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("all_logits"),
+        py::arg("rows") = std::vector<int>{}, py::arg("prefill") = -1, py::arg("verify") = false,
+        py::arg("next") = std::vector<int>{}, nogil());
+  m.def("fill", &fill, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
+        py::arg("next") = std::vector<int>{}, nogil());
+  m.def("verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                     const std::vector<int>& ss) {
+    return rows_out(g_e->step(ids, pos, slot, ss, true, {}, false, true), g_e->logit_rows_last());
+  }, nogil());
+  m.def("commit", [](const std::vector<int>& slots, const std::vector<int>& keep) { g_e->commit(slots, keep); }, nogil());
+  m.def("run", &run, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("temp"),
+        py::arg("top_k"), py::arg("top_p"), py::arg("min_p"), py::arg("seed"), py::arg("ctr"), py::arg("rep"),
+        py::arg("freq"), py::arg("pres"), py::arg("prefill") = false, nogil());
+  m.def("pen_begin", &pen_begin, nogil());
+  m.def("pen_add", &pen_add, nogil());
+  m.def("reset", [](int s) { g_sq.erase(s), g_e->reset(s); }, nogil());
+  m.def("history", [](int s) { return g_e->history(s); });
+  m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
+  m.def("draft_init", &draft_init, nogil());
+  m.def("spec_begin", &spec_begin, py::arg("slot"), py::arg("temp"), py::arg("seed"), py::arg("lrow") = 0,
+        py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,
+        py::arg("freq") = 0.0, py::arg("pres") = 0.0, py::arg("draft") = true, nogil());
+  m.def("spec_round", &spec_round, py::arg("slots"), py::arg("draft_next") = true, py::arg("caps") = std::vector<int>{},
+        nogil());
+  m.def("spec_logits", []() { return rows_out(g_last_verify, g_last_verify_rows); }, nogil());
+  m.def("spec_stats", &spec_stats, py::arg("reset") = true);
+  m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
+  m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // (the MTP has no confidence head: empty)
+  m.def("spec_last", [](int s, int tok) {
+    auto& q = g_sq.at(s);
+    q.last = tok, q.drafts.clear(), q.conf.clear(), q.src_ok = false;
+  }, py::arg("slot"), py::arg("token"));
+  m.def("spec_draft", [](const std::vector<int>& slots) {
+    if (!g_spec) draft_init();
+    g_tg.draft(seqs_of(slots));
+  }, nogil());
+  m.def("spec_copy", [](int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
+    if (!g_spec) draft_init();
+    auto v = seqs_of({slot});
+    v[0]->cap = cap;
+    return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);
+  }, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1, py::arg("draft_next") = true, nogil());
+  m.def("ckpt_on", []() { return g_e->ckpt_on(); });
+  m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
+  m.def("ckpt_save", [](int s, int k) { return g_e->ckpt_save(s, k); }, nogil());
+  m.def("ckpt_restore", [](int s, int k) { g_sq.erase(s); return g_e->ckpt_restore(s, k); }, nogil());
+  m.def("ckpt_copy", [](int d, int s, int k) { g_sq.erase(d); return g_e->ckpt_copy(d, s, k); }, nogil());
+  m.def("ckpt_drop", [](int s, int k) { g_e->ckpt_drop(s, k); }, nogil());
+  m.def("ckpt_pos", [](int s, int k) { return g_e->ckpt_pos(s, k); });
+  m.def("ckpt_need", [](long q) { return g_e->ckpt_need(q); });
+  m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
+  m.def("set_taps", [](bool on) { g_e->set_taps(on); });
+  m.def("taps", &taps);
+  m.def("info", [](bool full) { return g_e->plan_info(full); }, py::arg("full") = false);
+  m.def("table", []() { return g_e->table(); });
+  m.def("patch", [](const std::string& n, bool on) { patch::set(n, on); });
+  m.def("patch_on", [](const std::string& n) { return patch::on(n); });
+  m.def("sync_mode", [](int x) { set_sync_mode(x); });
+  m.def("sync", []() {
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) qlog::fail("engine", "sync: %s", cudaGetErrorString(e));
+  }, nogil());
+  m.def("prof", &prof);
+  m.def("mem_free", &mem_free, nogil());
+  m.def("kv_pool_init", [](double reserve, double rank0, double max_gib) {
+    (void)rank0;
+    return g_e->kv_pool_init(reserve, max_gib);
+  }, py::arg("reserve_gib"), py::arg("rank0_gib") = 0.0, py::arg("max_gib") = 0.0, nogil());
+  m.def("kv_on", []() { return g_e->caches().pooled(); });
+  m.def("kv_need", [](long t) { return g_e->kv_need(t); });
+  m.def("kv_held", [](int s) { return g_e->kv_held(s); });
+  m.def("kv_free", []() { return g_e->kv_free(); });
+  m.def("kv_total", []() { return g_e->kv_total(); });
+}

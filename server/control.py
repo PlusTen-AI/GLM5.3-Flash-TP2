@@ -6,11 +6,10 @@ Stdlib only (Python >= 3.11 on the host). ./start.sh and ./stop.sh call it.
                                         /health answers
   restart                               stop, then start
   check                                 everything start needs, one line each (nothing is changed)
-  download [<variant>] [--dry-run]      the checkpoint from Hugging Face into paths.weights on the head (none =
-                                        paths.weights_repo @ weights_revision; a variant: one of VARIANTS, MODEL:),
-                                        copied to the worker (HF_TOKEN used if set); SHARED files (MODEL:) are
-                                        hardlinked from a sibling checkpoint folder that has them; --dry-run: what it
-                                        would do, nothing fetched or changed
+  download [<variant>] [--dry-run]      the checkpoint from Hugging Face into paths.weights on the head
+                                        (paths.weights_repo @ weights_revision: nvidia/GLM-5.3-Flash-FP4-Local @
+                                        76348dd, 165 GiB; no variants), copied to the worker (HF_TOKEN used if set);
+                                        --dry-run: what it would do, nothing fetched or changed
   stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days
   status                                containers and /health
   logs [N]                              rank 0's last N screen lines
@@ -41,15 +40,15 @@ PASS_ENV = ("G53_RDMA_INIT", "G53_RDMA_TIMEOUT_S", "G53_SYNC", "CUDA_LAUNCH_BLOC
 SYNC_EXCLUDE = (".git", ".claude", ".venv", "__pycache__", ".DS_Store", "results/raw", "build")
 SCREEN = r"^(.\[36m)?\[[^]]+\]"  # the `[tag] line` screen lines in a container log
 KEEP_DAYS = 7  # a run's saved logs (rank<R>-<time>.log, timing-<time>.log) are removed after this many days
-# MODEL: ./start.sh download <variant>: other weight sets in paths.weights_repo — name → (branch, pinned commit, GiB),
-# e.g. quantization branches. Empty = only paths.weights_repo @ weights_revision.
+# ./start.sh download <variant>: other weight sets in paths.weights_repo — name → (branch, pinned commit, GiB). None:
+# nvidia/GLM-5.3-Flash-FP4-Local has one (main @ 76348dd, serve.toml's pin).
 VARIANTS = {}
-# MODEL: files that are the same (LFS oid) in every variant — name → (bytes, sha256); hardlinked from a sibling
-# checkpoint folder that has them instead of downloaded again.
+# files that are the same (LFS oid) in every variant — name → (bytes, sha256); hardlinked from a sibling checkpoint
+# folder that has them instead of downloaded again. None (no variants).
 SHARED = {}
-# MODEL: MemAvailable (GiB) a node needs before a start (./start.sh check): the rank's weights + a working KV pool.
-# 0 = not checked.
-NEED_MEM_GIB = 0
+# MemAvailable (GiB) a node needs before a start (./start.sh check): the rank's weights 86.8 + runtime ≈ 5 + a 1M
+# request's caches 6.2 (engine/src/model/load_plan.md) ≈ 100. 0 = not checked.
+NEED_MEM_GIB = 100
 PARTIAL = ".glm53f-download"  # in a checkpoint folder while ./start.sh download fills it (a rerun resumes there)
 
 
@@ -251,11 +250,12 @@ class Ctl:
     # ---- first start: image and tensor table ----------------------------------------------------------------------
     def weights_id(self, rank):
         """index + config checksums, shard count and bytes of the checkpoint on that node ('' if missing). The shards
-        (*.safetensors) sit in the checkpoint folder itself."""
+        (*.safetensors) sit in the checkpoint folder and its tensors/ (native-QB.safetensors)."""
         w = q(self.S["paths"]["weights"])
+        sh = "$(ls *.safetensors tensors/*.safetensors 2>/dev/null)"
         r = self.sh(rank, f"cd {w} 2>/dev/null && echo $(md5sum < model.safetensors.index.json | cut -c1-8) "
-                          f"$(md5sum < config.json | cut -c1-8) $(ls *.safetensors 2>/dev/null | wc -l) "
-                          f"$(stat -c %s *.safetensors 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')")
+                          f"$(md5sum < config.json | cut -c1-8) $(ls *.safetensors tensors/*.safetensors 2>/dev/null | "
+                          f"wc -l) $(stat -c %s {sh} 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')")
         return r.stdout.strip() if r.returncode == 0 else ""
 
     def prepare(self):
@@ -445,7 +445,7 @@ class Ctl:
             rev = VARIANTS[variant][1]
         known = next((k for k, v in VARIANTS.items() if rev and v[1].startswith(rev)), None)
         if not repo or not rev:
-            qlog.fail("download", "MODEL: set paths.weights_repo and weights_revision in serve.toml")
+            qlog.fail("download", "set paths.weights_repo and weights_revision (serve.toml)")
         what = f"{repo} @ {rev[:7]}" + (f" ({VARIANTS[known][0]}, ~{VARIANTS[known][2]} GiB)" if known else "")
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on both nodes)")

@@ -80,7 +80,14 @@ void Caches::ready(cudaStream_t s) {
   if (ready_) return;
   for (auto& k : k_) {
     if (!k.state) {
-      const size_t most = bytes(k, max_pos_);
+      size_t most = bytes(k, max_pos_);
+      if (pool_ && k.page_rows) {  // the slot stride a whole number of pages (kernels index slot · pages · page bytes;
+                                   // address range only — chunks are still mapped as the slot grows)
+        const size_t pb = size_t(k.page_rows) * k.row;
+        size_t c = KvPool::chunks_for(most);
+        while ((c * KvPool::kChunk) % pb) c++;
+        most = c * KvPool::kChunk;
+      }
       if (pool_) {
         for (int L = 0; L < k.layers; L++) k.arr.push_back(pool_->add(most, S_));
         k.stride = (long long)(KvPool::chunks_for(most) * KvPool::kChunk);
