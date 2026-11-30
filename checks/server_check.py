@@ -11,9 +11,9 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
   tools     OpenAI tools: tool_choice required / named (thinking on and off) / auto with typed arguments / none · a
             named tool that is not offered → 400 · streamed tool-call deltas · parallel_tool_calls false → one call
   thinking  the effort controls: thinking off by chat_template_kwargs {"enable_thinking": false}, reasoning_effort
-            none and THINK_OFF (MODEL: the template's own off forms) ·
-            on by reasoning_effort low / medium / max and none named (reasoning tokens shown: low / medium carry the
-            server's budgets) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
+            none and THINK_OFF (the template's own variable, reasoning_effort, sent as none in its kwargs) ·
+            on by reasoning_effort low / medium (→ the template's high) / max and none named (reasoning tokens
+            shown) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
   exact     (only when named in --only) four prompts with seeds: alone, all four at once, alone again → the same text
             every time (the engine is deterministic for a seed and batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
@@ -46,10 +46,11 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "description":
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}},
          {"type": "function", "function": {"name": "add", "description": "Add two integers", "parameters": {
              "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}}}]
-# MODEL: the chat template's own ways to turn thinking off, as (case name, request fields), checked beside the common
-# ones (enable_thinking false, reasoning_effort none) — e.g. ("kwargs reasoning_effort <off>", {"chat_template_kwargs":
-# {"reasoning_effort": "<off>"}}).
-THINK_OFF = ()
+# The chat template's own ways to turn thinking off, as (case name, request fields), checked beside the common ones
+# (enable_thinking false, reasoning_effort none). GLM-5.3's template has no off switch (its reasoning_effort is low /
+# high / max, anything else renders as max): the server's off is the closed think block, so the template's own variable
+# carrying none is the one more form.
+THINK_OFF = (("kwargs reasoning_effort none", {"chat_template_kwargs": {"reasoning_effort": "none"}}),)
 
 
 def say(ok, tag, msg):
@@ -167,9 +168,9 @@ def smoke():
         f"{usage and usage['completion_tokens']} tokens · "
         f"{(usage['completion_tokens'] if usage else 0) / max(dt - (first or 0), 1e-6):.1f} tok/s")
 
-    # the next turn sends the reply back with its reasoning: without tools the template renders the earlier reply with
-    # an empty think block, so the history is left at the first prompt's end — reused: at least that prompt (P146's
-    # prompt-end checkpoint)
+    # the next turn sends the reply back with its reasoning: the template keeps it (clear_thinking false, its default)
+    # but strips the answer and the reply's reasoning comes back without its trailing whitespace, so the history may be
+    # left near the reply's end — reused: at least the first prompt (P146's prompt-end checkpoint)
     turn2 = b["messages"] + [{"role": "assistant", "content": content, "reasoning_content": reasoning},
                              {"role": "user", "content": "And 97?"}]
     t0 = time.time()
@@ -336,7 +337,7 @@ def tools():
         f"{c} {j.get('error', {}).get('message')}")
 
     # streaming: reasoning field, tool deltas, usage
-    # (the template's default effort: at low the model may leave the thinking empty)
+    # (effort high: at low the model may leave the thinking empty)
     b = body([{"role": "user", "content": "Add 5 and 6 with the tool."}], tools=TOOLS, reasoning_effort="high",
              stream_options={"include_usage": True}, max_tokens=1500)
     keys, fin, usage, tdel = set(), None, None, []
@@ -371,7 +372,7 @@ def tools():
 # ---- thinking -----------------------------------------------------------------------------------------------------
 def thinking():
     def think(content, **kw):
-        """A request with only what the case names (no effort named: the template's default, high)."""
+        """A request with only what the case names (no effort named: the template's default, max)."""
         b = {"model": MODEL, "messages": [{"role": "user", "content": content}], "max_tokens": 2000, "seed": 7}
         b.update(kw)
         c, j = call("/chat/completions", b)

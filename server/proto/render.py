@@ -5,10 +5,14 @@ client string marked so the tokenizer can tell the template's own text from the 
 Marking: before rendering, each non-empty string the template can print that came from the client (message content,
 reasoning, roles the template does not know, tool-call names / argument keys and values, tool names / descriptions /
 parameter schemas, keys included) is wrapped as O + text + C, where O / C are two Unicode noncharacters that occur in
-no client string of the request (chosen per request, so any text is allowed). The template only compares, tests for
-emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes), so the rendered text is the
-plain one with each client string marked in place. Splitting at the marks gives the spans: template text, where the
-added tokens are the template's markers, and client text, which is never matched against the added tokens."""
+no client string of the request (chosen per request, so any text is allowed). The template compares, tests for
+emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes) — and does two things more to
+an assistant message's content, which _prepare does first, on the plain string, exactly as the template does them
+(so the template's own steps then find nothing left to do): without a reasoning_content string, a content holding
+</think> gives its reasoning (content.split('</think>')[0].split('<think>')[-1]) and its rest (split('</think>')[-1]);
+the content is stripped (content.strip()). So the rendered text is the plain one with each client string marked in
+place. Splitting at the marks gives the spans: template text, where the added tokens are the template's markers, and
+client text, which is never matched against the added tokens."""
 from __future__ import annotations
 
 import json
@@ -22,17 +26,19 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_template.jinja")
 
-# MODEL: the template's marker texts (its added tokens) the server uses — the thinking block and the tool-call block
-# (chat.py's streaming parser and tool_choice forcing). Empty = not filled in yet (chat.Chat refuses to start).
-THINK = ""
-THINK_END = ""
-CALLS = ""        # opens a block of tool calls (empty if the template has no block marker: then CALL only)
+# The template's marker texts (its added tokens, none of them special) the server uses — the thinking block and the
+# tool-call block (chat.py's streaming parser and tool_choice forcing). GLM writes each call as
+# <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>, with no block marker around the calls.
+THINK = "<think>"
+THINK_END = "</think>"
+CALLS = ""        # opens a block of tool calls (none here: CALL only)
 CALLS_END = ""
-CALL = ""         # opens one call
-CALL_END = ""     # closes one call (the one-call stop token)
-GRAMMAR = ()      # MODEL: the other markers of a call's body (argument keys / values …), structure for chat.Parser._parse
-KNOWN_ROLES = ("system", "user", "assistant", "tool")  # MODEL: roles the template compares against (others print their name)
-KWARGS = ()       # MODEL: client chat_template_kwargs passed through to the template
+CALL = "<tool_call>"     # opens one call
+CALL_END = "</tool_call>"  # closes one call (the one-call stop token)
+GRAMMAR = ("<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")  # a call's body (chat.Parser._parse reads its text)
+KNOWN_ROLES = ("system", "user", "assistant", "tool")  # roles the template compares against (it prints no other role)
+KWARGS = ("clear_thinking",)  # client chat_template_kwargs passed through (the template's default: false — every
+                              # turn keeps its reasoning, so a next turn continues the slot's history)
 
 # noncharacters: never assigned, so text that has them is rare — the pair is still checked per request
 _MARKS = [chr(c) for c in range(0xFDD0, 0xFDF0)] + [chr((p << 16) | 0xFFFE) for p in range(1, 17)] + \
@@ -101,6 +107,21 @@ def _pick_marks(*trees):
     raise TemplateError("the request uses every reserved marker character")
 
 
+def _prepare(m):
+    """The template's own steps on an assistant message's content (its {% if m.reasoning_content is string %} /
+    {% elif '</think>' in content %} split and content.strip()), done before marking: a marked string would hide its
+    whitespace from strip() and its </think> split would cut through the marks."""
+    c = m.get("content")
+    if m["role"] != "assistant" or not isinstance(c, str):
+        return m
+    m = dict(m)
+    if not isinstance(m.get("reasoning_content"), str) and THINK_END in c:
+        m["reasoning_content"] = c.split(THINK_END)[0].split(THINK)[-1]
+        c = c.split(THINK_END)[-1]
+    m["content"] = c.strip()
+    return m
+
+
 class _Marker:
     def __init__(self, o, c):
         self.o, self.c = o, c
@@ -118,6 +139,7 @@ class _Marker:
         return x
 
     def message(self, m):
+        m = _prepare(m)
         out = dict(m)
         if m["role"] not in KNOWN_ROLES:
             out["role"] = self.s(m["role"])

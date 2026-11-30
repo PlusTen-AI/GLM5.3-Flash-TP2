@@ -19,13 +19,14 @@ nccl_port = 29611
 link_port = 29650
 
 [paths]
-# The checkpoint folder, the same path on both nodes. Required. MODEL: what it holds (config.json, tokenizer.json,
-# generation_config.json, the chat template, the shards, its size) and where the served chat template comes from.
+# The checkpoint folder, the same path on both nodes. Required. nvidia/GLM-5.3-Flash-FP4-Local: config.json,
+# tokenizer.json, generation_config.json (sampling defaults T 1.0, top_p 0.95; eos 154820 / 154827 / 154829),
+# chat_template.jinja, 40 shards + model-inputscales.safetensors + tensors/native-QB.safetensors — 165.3 GiB. The served
+# chat template is the repo's copy (server/proto/chat_template.jinja, the same file; the start says so if it differs).
 weights = ""
 # Where ./start.sh download gets the checkpoint: Hugging Face repo and commit (a prefix of the commit hash is enough).
-# MODEL: the checkpoint's repo and pinned commit.
-weights_repo = ""
-weights_revision = ""
+weights_repo = "nvidia/GLM-5.3-Flash-FP4-Local"
+weights_revision = "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5"
 # Build cache, logs and the tensor table; the same path on both nodes. Relative paths are inside the repo.
 work = ".work"
 # The repo on the worker; empty = the same path as on the head. ./start.sh copies the head's repo there.
@@ -39,18 +40,19 @@ host = "0.0.0.0"
 port = 8888
 # Requests served at the same time (1 … 16): every round verifies all decoding ones in one target step (up to
 # drafts + 1 rows each) and drafts them in one pass, so the round's rows grow with them, not its count. The engine keeps
-# max(slots × (drafts + 1), decode.copy_rows) logit rows (at most 128). MODEL: the fixed memory per node beside the KV
-# pool by slot count (measure: engine/tests/mem_report.py). More requests than slots wait for one.
+# max(slots × (drafts + 1), decode.copy_rows) logit rows (at most 128). Beside the KV pool a slot holds its KDA state,
+# 70.4 MiB a node (16 slots: 1.1 GiB; measure: engine/tests/mem_report.py). More requests than slots wait for one.
 slots = 4
 # Tokens per request at most (prompt + output), up to the model's limit (server/model.py MAX_CONTEXT). With the KV
 # pool (patches.kv_pool, on by default) this costs no memory up front: the caches come from the pool as a request grows
-# (MODEL: bytes a token on each node), and the HTTP front's max_model_len is this or what the whole pool holds,
-# whichever is less. Without the pool every slot gets the caches for this many at start.
+# (6,342 B a token on each node: the DSA latent rows and indexer keys, split by position — 1M = 6.19 GiB), and the
+# HTTP front's max_model_len is this or what the whole pool holds, whichever is less. Without the pool every slot gets
+# the caches for this many at start.
 context = 1048576
 # Reply tokens (thinking + answer) of a request that sends no max_tokens / max_completion_tokens; 0 = all the room
 # left in the context. A request's own value wins (cut to the room as vLLM does).
 max_tokens = 131072
-chunk = 8192            # prompt rows per prefill step (MODEL: measure the best chunk with step_prof)
+chunk = 8192            # prompt rows per prefill step (measure the best chunk with step_prof)
 # Prompt rows a prefill step reads while other requests are decoding (0 = chunk): a new prompt's chunk is then read in
 # pieces of this many rows (≥ 512; the chunk's rest ≥ 512) with a decode round between two, so the running replies
 # wait one piece instead of a whole chunk. The same output (each piece runs the prefill kernels, which give a row the
@@ -74,8 +76,9 @@ memory_floor_gib = 4
 # client did not send the last reply's reasoning back, an agent rewrote an earlier message) restores the slot's longest
 # checkpoint at or below the common prefix and reads only the rest, instead of reading from 0 — the same output. A
 # slot takes one at every prompt's end and after a prefill chunk checkpoint_every tokens past its last one, at most
-# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each MODEL: MiB of the KV pool,
-# taken only when the pool has it beyond the running requests' reservations. 0 = none (every such prompt reads from 0).
+# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each ~70.4 MiB of the KV pool (a
+# sequence's KDA state; the positional rows stay shared), taken only when the pool has it beyond the running requests'
+# reservations. 0 = none (every such prompt reads from 0).
 checkpoints = 8
 checkpoint_every = 8192
 # Measurement: wait for every prefill chunk and log one [prefill] line a request — the time to first token a cold
@@ -94,7 +97,7 @@ start_timeout = 900     # ./start.sh: seconds to wait until both ranks are ready
 api_key = ""
 
 [decode]
-# Speculative decoding with the model's drafter (MODEL: which one; server/model.py DRAFTS drafts a round): every round
+# Speculative decoding with the checkpoint's MTP layer (server/model.py DRAFTS drafts a round, chained): every round
 # the drafter proposes tokens for each decoding sequence, one target step verifies them for all of them, and each
 # sequence emits the tokens the target accepts plus the target's own next one. Lossless: greedy requests get plain
 # decoding's tokens, sampled ones the same distribution (speculative acceptance with the request's sampling settings,
@@ -113,21 +116,24 @@ copy_match = 8          # tokens the reply's tail must repeat before a copy is o
 # expected tokens per ms instead of all — the expected tokens from each draft's acceptance estimate (the drafter's
 # confidence head when it has one, calibrated online by the rounds' outcomes), the ms from these two: verify_ms = ms of
 # the verify step by its rows (1, 2, 3, … over all the round's sequences; past the list along its last step), draft_ms =
-# the rest of a round (the drafting of the next one, accept, bookkeeping). MODEL: measure on TP2 (patch_check.py
-# --vcost); the values below are placeholders. Lossless: only the work a round does changes.
+# the rest of a round (the drafting of the next one, accept, bookkeeping). The MTP has no confidence head: the
+# estimates are by draft position. Measure on TP2 (patch_check.py --vcost); the values below are placeholders.
+# Lossless: only the work a round does changes.
 verify_ms = [10.0, 11.0]
 draft_ms = 1.0
 
 [thinking]
-# MODEL: the chat template's efforts and how requests map onto them (server/chat.py EFFORT_LEVEL / template_effort).
-# The common mapping: reasoning_effort none (or enable_thinking false, think false) → thinking off; minimal, low → the
-# budget_low level; medium → budget_medium; high, xhigh, max, none named → the template's top level with budget_high;
-# any other effort → 400.
-# Thinking-token budget per level (0 = no budget). When a reply's thinking reaches it, the server closes the thinking
-# (the template's think-end marker) and the model answers. A request's thinking_token_budget / thinking_budget wins.
-budget_low = 2048
-budget_medium = 8192
+# The chat template's efforts are its reasoning_effort levels low / high / max (the header "Reasoning Effort: …";
+# max when none is named). Requests map onto them (server/chat.py EFFORT_LEVEL):
+#   reasoning_effort none / no_think, chat_template_kwargs {"enable_thinking": false}, think false → thinking off (the
+#   template has no off switch: the generation prompt's <think> is closed at once, <think></think>)
+#   minimal, low → low · medium, high → high · xhigh, max, none named → max · any other effort → 400
+# Thinking-token budget per level (0 = no budget; the levels are the model's own). When a reply's thinking reaches it,
+# the server closes the thinking (</think>) and the model answers. A request's thinking_token_budget /
+# thinking_budget wins.
+budget_low = 0
 budget_high = 0
+budget_max = 0
 # A thinking loop (the last 256 thinking tokens repeat a pattern of at most 8 tokens) is closed the same way, once per
 # reply.
 loop_guard = true

@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""gate.py — the correctness gate (skeleton): the engine (TP=2, both ranks) against the reference forward
-(tools/ref/<model>_ref.py dumps — MODEL: written from the official serving code; the drafter's round too when the model
-drafts), layer by layer. Run through tools/tp2.sh (it appends --rank and --head-ip):
-  G53_TREE=<t> tools/tp2.sh gate python3 engine/tests/gate.py [--ref /work/results/ref] [--names a,b]
-Both ranks make the same calls; the rank that finds the dumps compares and writes <ref>/gate-<name>.txt (the other
-needs only <ref>/prompts.json). Per prompt:
-  A. one prefill step over the whole prompt: per-layer taps (MODEL: layer_lines — residual, attention / FFN outputs,
-     the model's own pieces) and the final hidden at the dump's positions; logits there (top-1 agreement, KL, max |Δ|)
-     and the prompt's next-token NLL, engine and reference side by side
-  C. a draft round from the end of the prompt (bonus = the engine's argmax at the last row): drafts and their logit
-     rows against the reference drafter's round at that row (when the model drafts and the dump has it)
-  B. the same prompt through the caches: chunks of 1000, the rest less 32 as one chunk, then 32 decode steps — logits
-     of the last 32 against the reference and against step A (batch invariance: bitwise; prefill vs decode may differ
-     in the last bits when the engine's prefill rule allows it — then judged against the reference's noise floor)
-  D. greedy draft rounds from the prompt's end against plain greedy decoding (the same 33 tokens), draft acceptance"""
+"""gate.py — the correctness gate of GLM-5.3-Flash: the engine (TP=2, both ranks) against the reference forward
+(tools/ref/glm53f_ref.py: the official glm5next math in the checkpoint's formats, TP2 rounding emulated) dumps at
+<work>/dumps/ref — a 64-token chat prompt (pass00, one prefill step, positions 0–63) and 8 greedy decode steps (pass01 …
+pass08, one row each at positions 64–71, fed the reference's own tokens). Run through tools/tp2.sh (it appends --rank
+and --head-ip):
+  G53_TREE=<t> tools/tp2.sh gate python3 engine/tests/gate.py [--ref /work/dumps/ref]
+Rank 0 compares and prints (both ranks make the same calls). Per pass:
+  · layer by layer (pass00 and pass01: every layer; the others: logits only): the residual streams entering each
+    sublayer, the mHC post / comb coefficients, the sublayer inputs and outputs (after the all-reduce), the routed
+    expert sets (rows whose top-8 set equals the reference's) — relative L2 error and max |Δ|
+  · the final hidden (final-norm output), the logits (top-1 agreement, KL(ref ‖ engine), max |Δ|)
+  · the greedy token of the pass against the reference's generated token (9 tokens: pass00's last row + 8 decodes)
+The engine runs its own step kinds (prefill chunk for pass00, decode for the rest: mHC mixes from bf16 R' / the fp32
+post sum as the reference does by kind). The formats' activation quantization (NVFP4 W4A4 experts, MXFP8 / FP8-block
+W8A8) and the engine's own accumulation orders make the bits differ; the gate's numbers are judged against that noise
+(errors grow slowly through the 45 layers, logits agree on top-1, the tokens are the reference's)."""
 import argparse
 import json
 import os
@@ -25,55 +26,40 @@ from safetensors.torch import load_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(os.path.dirname(HERE)), "server")]
-import model as M  # noqa: E402
 import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--ref", default="/work/results/ref")
-ap.add_argument("--names", default="ko_short,en_tools,doc_long")  # MODEL: tools/ref/prompts.py names
+ap.add_argument("--ref", default="/work/dumps/ref")
 ap.add_argument("--model", default="/models/GLM-5.3-Flash-FP4-Local")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)
-ap.add_argument("--max-rows", type=int, default=4608)
-ap.add_argument("--exact-p", action="store_true", help="diagnostics: attention P exact (G53_EXACT_P=1), not bf16")
-ap.add_argument("--tag", default="", help="suffix of the summary files")
+ap.add_argument("--out", default="/work/results/gate")
+ap.add_argument("--layers-passes", default="0,1", help="passes compared layer by layer")
 a = ap.parse_args()
-if a.exact_p:
-    os.environ["G53_EXACT_P"] = "1"
-LAYERS = 0  # MODEL: decoder layers (config.json)
-
-
-def layer_lines(taps, D, sel):
-    """MODEL: per-layer comparison lines of step A: taps = E.taps() (the engine binding's tuple, e.g. residual / attention
-    / FFN outputs per layer, expert sets, the model's own pieces, final hidden), D = the reference dump. Return
-    (lines, hidden) — hidden the engine's final hidden at sel (or None)."""
-    return [f"MODEL: gate.py layer_lines not written ({LAYERS} layers)"], None
-
-
-t0 = time.time()
-prompts = json.load(open(os.path.join(a.ref, "prompts.json")))
-have = {n: os.path.exists(os.path.join(a.ref, f"{n}.safetensors")) for n in a.names.split(",")}
-CMP = any(have.values())  # this rank compares
+R0 = a.rank == 0
+LAYERS = 45
 
 
 def say(*x):
-    if CMP or a.rank == 0:
+    if R0:
         print(*x, flush=True)
 
 
+t0 = time.time()
+meta = json.load(open(os.path.join(a.ref, "meta.json")))
+ids, gen = meta["prompt_ids"], meta["generated_ids"]
+T, NP = len(ids), len(meta["passes"])
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s · compares: {CMP}")
-E.init(a.model, a.table, a.rank, a.head_ip, 2, 8192, a.max_rows, 512, a.port)
-for f in M.INIT_CALLS + (("draft_init",) if M.DRAFTS else ()):  # MODEL: server/model.py
-    getattr(E, f)()
+say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s")
+E.init(a.model, a.table, a.rank, a.head_ip, 1, 4096, 256, 64, a.port, False, False)  # (the target alone)
 say(f"[gate] loaded · {time.time() - t0:.0f} s")
 
 
 def rel(x, y):
     x, y = x.float(), y.float()
-    return ((x - y).norm() / y.norm().clamp_min(1e-30)).item()
+    return ((x - y).norm() / y.norm().clamp_min(1e-30)).item(), (x - y).abs().max().item()
 
 
 def logit_stats(lg, ref):
@@ -83,141 +69,114 @@ def logit_stats(lg, ref):
     return top.mean().item(), kl.mean().item(), kl.max().item(), (lg - ref).abs().max().item()
 
 
-def nll_stats(lg, ref, nxt):
-    lp, lq = torch.log_softmax(ref.float(), -1), torch.log_softmax(lg.float(), -1)
-    t = torch.tensor(nxt, device=lg.device)[:, None]
-    conf = lp.max(-1).values.exp() >= 0.5
-    agree = (lg.argmax(-1) == ref.argmax(-1))[conf].float()
-    return (-lq.gather(1, t).mean().item(), -lp.gather(1, t).mean().item(),
-            agree.mean().item() if conf.any() else float("nan"), int(conf.sum()))
-
-
-def overlap(x, y):
-    """mean over rows of |x ∩ y| / |y| (index lists, −1 = none)"""
-    x, y = x.long(), y.long()
-    n = x.shape[0]
-    off = torch.arange(n, device=x.device)[:, None] << 32
-    xv, yv = x >= 0, y >= 0
-    hit = torch.isin((x + off)[xv], (y + off)[yv])
-    per = torch.zeros(n, device=x.device).index_add_(0, xv.nonzero()[:, 0], hit.float())
-    return (per / yv.sum(1).clamp_min(1)).mean().item()
-
-
-def sets_equal(x, y):
-    """rows whose sorted id sets are equal"""
-    return (x.long().sort(-1).values == y.long().sort(-1).values).all(-1).float().mean().item()
-
-
-for name in a.names.split(","):
-    ids = prompts[name]
-    T = len(ids)
-    sel = sorted(set(range(0, T, 16)) | set(range(max(0, T - 32), T)))
-    D = load_file(os.path.join(a.ref, f"{name}.safetensors"), device="cuda") if have[name] else None
-    if D is not None:
-        assert D["ids"].tolist() == ids and D["pos_sel"].tolist() == sel, f"{name}: dump ids / positions differ"
-    lines = []
-    # ---- A: one step
-    E.reset(0)
-    E.set_taps(sel)
+SIDES = ("attn", "ffn")
+lines, summary = [], {"passes": []}
+E.reset(0)
+toks = []
+for p in range(NP):
+    D = load_file(os.path.join(a.ref, meta["passes"][p]), device="cuda")
+    if p == 0:
+        step_ids, step_pos = ids, list(range(T))
+    else:
+        step_ids, step_pos = [gen[p - 1]], [T + p - 1]
+    assert D["tokens"].tolist() == step_ids and D["positions"].tolist() == step_pos, f"pass {p}: dump tokens differ"
+    layered = str(p) in a.layers_passes.split(",")
+    E.set_taps(layered)
     t = time.time()
-    lgA = E.step(ids, list(range(T)), [0], [0, T], False, sel)
+    lg = E.step(step_ids, step_pos, [0], [0, len(step_ids)], True, [], 1 if p == 0 else 0)
     torch.cuda.synchronize()
     dt = time.time() - t
-    taps = E.taps()
-    E.set_taps([])
-    say(f"[gate] {name}: A {T} tokens in one step · {dt:.2f} s")
-    if D is not None:
-        lines.append(f"{name}: {T} tokens · prefill step {dt:.2f} s")
-        ll, hid = layer_lines(taps, D, sel)
-        lines += ll
-        if hid is not None and "hidden" in D:
-            lines.append(f"hidden: rel {rel(hid, D['hidden']):.2e}")
-        top1, kl, klmax, dmax = logit_stats(lgA, D["logits_sel"])
-        lines.append(f"logits at {len(sel)} positions: top-1 agree {top1:.3f} · KL mean {kl:.2e} max {klmax:.2e} · "
-                     f"max |Δ| {dmax:.3f}")
-        k = [i for i, p in enumerate(sel) if p + 1 < T]
-        ne, nr, ca, nc = nll_stats(lgA[k], D["logits_sel"][k], [ids[sel[i] + 1] for i in k])
-        lines.append(f"prompt next-token NLL at {len(k)} positions: engine {ne:.3f} · reference {nr:.3f} · "
-                     f"top-1 agree where the reference is sure {ca:.3f} ({nc} positions)")
-    del taps
-    # ---- C: a draft round from the end of the prompt (the slot's source = row T − 1 of step A)
-    bonus = int(lgA[-1].argmax())
-    if not M.DRAFTS:
-        dr = []
-    else:
-        t = time.time()
-        dr = E.draft_at(0, bonus, T)
-        dl = E.draft_logits()
-        torch.cuda.synchronize()
-        dtc = time.time() - t
-        say(f"[gate] {name}: C bonus {bonus} drafts {dr} · {dtc * 1e3:.1f} ms")
-        fd = os.path.join(a.ref, f"{name}.draft.safetensors")
-        if D is not None and os.path.exists(fd):
-            F = load_file(fd, device="cuda")
-            rows = F["rows"].tolist()
-            if T - 1 in rows:
-                j = rows.index(T - 1)
-                rb, rd = int(F["bonus"][j]), F["drafts"][j].tolist()
-                n = 0
-                while n < min(len(dr), len(rd)) and dr[n] == rd[n]:
-                    n += 1
-                top1, kl, klmax, dmax = logit_stats(dl, F["logits"][j])
-                lines.append(f"draft round at row {T - 1}: bonus engine {bonus} / ref {rb} · drafts {dr} vs ref {rd} "
-                             f"(first {n} equal) · draft logits top-1 {top1:.3f} · KL mean {kl:.2e} max {klmax:.2e} · "
-                             f"max |Δ| {dmax:.3f}" + ("" if rb == bonus else " · (bonus differs: not comparable)"))
-    # ---- B: through the caches
-    E.reset(0)
-    tail = min(32, T - 1)
-    cut = T - tail
-    pos = 0
-    t = time.time()
-    while pos < cut:
-        n = min(1000, cut - pos)
-        E.step(ids[pos:pos + n], list(range(pos, pos + n)), [0], [0, n], False)
-        pos += n
-    outs = [E.step([ids[p]], [p], [0], [0, 1], False)[0] for p in range(cut, T)]
-    torch.cuda.synchronize()
-    dtb = time.time() - t
-    lgB = torch.stack(outs)
-    idx = [sel.index(p) for p in range(cut, T)]
-    same = (lgB - lgA[idx]).abs().max().item()
-    bits = torch.equal(lgB.view(torch.int32), lgA[idx].view(torch.int32))
-    say(f"[gate] {name}: B cached path {dtb:.1f} s · against step A max |Δ| {same:.3g} (bitwise {bits})")
-    if D is not None:
-        top1, kl, klmax, dmax = logit_stats(lgB, D["logits_sel"][idx])
-        lines.append(f"cached path (chunks of 1000, then {tail} single steps, {dtb:.1f} s): top-1 agree {top1:.3f} · "
-                     f"KL mean {kl:.2e} max {klmax:.2e} · max |Δ| {dmax:.3f} · against step A max |Δ| {same:.3g} "
-                     f"(bitwise {bits})")
-    # ---- D: greedy draft rounds against plain greedy decoding from the same prompt (tokens must be identical)
-    if M.DRAFTS:
-        N = 32
-        plain, t = [], int(lgB[-1].argmax())
-        for i in range(N):
-            plain.append(t)
-            t = int(E.step([t], [T + i], [0], [0, 1], False)[0].argmax())
-        plain.append(t)
-        E.reset(0)
-        E.step(ids, list(range(T)), [0], [0, T], False)
-        E.spec_stats(True)
-        spec = [E.spec_begin(0, 0.0, 1, 0, 0, 1.0, 0.0, 1.0, 0.0, 0.0, True)]
-        rounds = 0
-        while len(spec) < N + 1:
-            spec += E.spec_round([0], True, [])[0]
-            rounds += 1
-        st = E.spec_stats(True)
-        same = spec[:N + 1] == plain
-        say(f"[gate] {name}: D {rounds} draft rounds → {len(spec)} tokens · identical to plain greedy {same} · accepted "
-            f"{st['accepted'] / max(1, st['verified']):.3f} of verified drafts · {st['emitted'] / max(1, st['rounds']):.2f} "
-            f"tokens a round")
-        if D is not None:
-            lines.append(f"greedy draft rounds from the prompt end: {rounds} rounds, {len(spec)} tokens, identical to plain "
-                         f"greedy decoding {same} · draft acceptance {st['accepted'] / max(1, st['verified']):.3f} · "
-                         f"{st['emitted'] / max(1, st['rounds']):.2f} tokens a round")
-    if D is not None:
-        txt = "\n".join(lines)
-        print(txt, flush=True)
-        open(os.path.join(a.ref, f"gate-{name}{a.tag}.txt"), "w").write(txt + "\n")
+    tk = int(lg[-1].argmax())
+    toks.append(tk)
+    rec = {"pass": p, "rows": len(step_ids), "token": tk, "ref_token": gen[p]}
+    if R0:
+        ln = [f"pass {p:02d} ({len(step_ids)} rows, {'prefill' if p == 0 else 'decode'}, {dt * 1e3:.0f} ms): token "
+              f"{tk} vs reference {gen[p]} {'same' if tk == gen[p] else 'DIFFERENT'}"]
+        if layered:
+            tp = E.taps()
+            if p == 0:
+                tp0 = {k: v[-1].clone() for k, v in tp.items()}  # the last prompt row (the noise reference below)
+                lg0 = lg.clone()
+            if "embed" in tp:
+                r, m = rel(tp["embed"], D["embed"])
+                ln.append(f"  embed            rel {r:.2e}  max {m:.3g}")
+            worst = {}
+            for L in range(LAYERS):
+                parts = []
+                for sd in SIDES:
+                    for k in ("res", "in", "out", "post", "comb"):
+                        key = f"L{L}.{sd}.{k}"
+                        if key in tp and key in D:
+                            r, m = rel(tp[key], D[key])
+                            parts.append(f"{sd}.{k} {r:.1e}")
+                            worst[f"{sd}.{k}"] = max(worst.get(f"{sd}.{k}", 0.0), r)
+                            rec.setdefault("layers", {}).setdefault(str(L), {})[f"{sd}.{k}"] = r
+                key = f"L{L}.moe.ids"
+                if key in tp and key in D:
+                    same = (tp[key].long().sort(-1).values == D[key].long().sort(-1).values).all(-1).float().mean()
+                    parts.append(f"experts {same.item():.3f}")
+                    rec["layers"][str(L)]["experts"] = same.item()
+                key = f"L{L}.idx.cnt"
+                if key in tp and f"L{L}.idx.nsel" in D:
+                    ok = torch.equal(tp[key].flatten().long(), D[f"L{L}.idx.nsel"].long())
+                    parts.append(f"list sizes {'=' if ok else '≠'}")
+                ln.append(f"  L{L:02d} " + " · ".join(parts))
+            if "final.norm" in tp:
+                r, m = rel(tp["final.norm"], D["final.norm"])
+                ln.append(f"  final norm       rel {r:.2e}  max {m:.3g}")
+                rec["final.norm"] = r
+            ln.append("  worst over layers: " + " · ".join(f"{k} {v:.2e}" for k, v in worst.items()))
+            del tp
+        top1, kl, klmax, dmax = logit_stats(lg, D["logits"])
+        ln.append(f"  logits: top-1 agree {top1:.3f} · KL mean {kl:.2e} max {klmax:.2e} · max |Δ| {dmax:.3f}")
+        rec.update(top1=top1, kl=kl, kl_max=klmax, dmax=dmax)
+        print("\n".join(ln), flush=True)
+        lines += ln
+    summary["passes"].append(rec)
+    E.set_taps(False)
     del D
     torch.cuda.empty_cache()
+# ---- the noise reference: the prompt again through 64 decode-kind steps (recurrent KDA, fp32 mHC mix, kDec MoE / MLA /
+# GEMM chains) — two valid executions of the same model by the engine's own kernels; their spread is the scale the
+# reference comparison above is judged against
+E.reset(0)
+lgD = []
+for t in range(T):
+    E.set_taps(t == T - 1)
+    lgD.append(E.step([ids[t]], [t], [0], [0, 1], True, [], 0)[0].clone())
+lgD = torch.stack(lgD)
+if R0:
+    D = load_file(os.path.join(a.ref, meta["passes"][0]), device="cuda")
+    tpD = E.taps()
+    ln = [f"noise reference — the prompt through {T} decode steps (engine decode) vs the prefill step (engine prefill), "
+          f"both vs the reference prefill; last prompt row per layer, rel L2:"]
+    for L in range(LAYERS):
+        parts = []
+        for sd in SIDES:
+            for k in ("in", "out"):
+                key = f"L{L}.{sd}.{k}"
+                if key in tpD and key in tp0:
+                    rd, _ = rel(tpD[key][0], tp0[key])
+                    rr, _ = rel(tp0[key], D[key][-1])
+                    parts.append(f"{sd}.{k} dec/pf {rd:.1e} pf/ref {rr:.1e}")
+        ln.append(f"  L{L:02d} " + " · ".join(parts))
+    for nm, x, y in (("engine prefill vs reference", lg0, D["logits"]), ("engine decode vs reference", lgD, D["logits"]),
+                     ("engine decode vs engine prefill", lgD, lg0)):
+        top1, kl, klmax, dmax = logit_stats(x, y)
+        ln.append(f"  logits of the {T} prompt rows, {nm}: top-1 agree {top1:.3f} · KL mean {kl:.2e} max {klmax:.2e} · "
+                  f"max |Δ| {dmax:.3f}")
+        summary.setdefault("noise", {})[nm] = dict(top1=top1, kl=kl, kl_max=klmax)
+    print("\n".join(ln), flush=True)
+    lines += ln
+    del D, tpD
+E.set_taps(False)
+same = toks == gen[:NP]
+say(f"[gate] greedy tokens {toks} · reference {gen[:NP]} · {'IDENTICAL' if same else 'DIFFERENT'}")
+lines.append(f"greedy tokens {toks} vs reference {gen[:NP]}: {'identical' if same else 'DIFFERENT'}")
+summary["tokens_same"] = same
+if R0:
+    os.makedirs(a.out, exist_ok=True)
+    open(os.path.join(a.out, "gate.txt"), "w").write("\n".join(lines) + "\n")
+    json.dump(summary, open(os.path.join(a.out, "gate.json"), "w"), indent=1)
 E.close()
 say(f"[gate] done · {time.time() - t0:.0f} s")
