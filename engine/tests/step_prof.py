@@ -255,7 +255,8 @@ for n in ROWS:
 # the source row at P − 1 again (the verifies above replaced it)
 E.set_history(0, P - 1)
 E.step([ids[P - 1]], [P - 1], [0], [0, 1], False)
-if DRAFTS:
+# MODEL: draft_at is HY4's binding; GLM's drafter runs inside spec rounds (its round ms: tests/test_mtp.py, conc_prof)
+if DRAFTS and hasattr(E, "draft_at"):
     w = timed(draft, a.reps)
     g = staged(draft, max(2, a.reps // 2))
     say(f"[prof] drafting ({DRAFTS} drafts) @ {P}: wall {w:.2f} ms · parts (synchronized, sum {sum(g.values()):.2f}): "
