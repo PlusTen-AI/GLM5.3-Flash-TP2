@@ -38,7 +38,7 @@ two-rail RDMA between them. No quality is traded for speed.
 ```
 
 ```sh
-git clone https://github.com/PlusTen-AI/GLM-5.3-Flash-TP2.git && cd GLM-5.3-Flash-TP2
+git clone https://github.com/PlusTen-AI/GLM5.3-Flash-TP2.git && cd GLM5.3-Flash-TP2
 cp serve.local.toml.example serve.local.toml   # set the worker, its cable address, weights
 ./start.sh check   # everything start needs, one line each; nothing is changed
 ./start.sh         # finds the cable, builds the image once, starts both, waits for /health
@@ -197,7 +197,7 @@ Prefill by prompt length, from one cold read of a 994,868-token prompt (the serv
 An AI agent doing this for you: [AGENTS.md](AGENTS.md).
 
 ```sh
-git clone https://github.com/PlusTen-AI/GLM-5.3-Flash-TP2.git && cd GLM-5.3-Flash-TP2
+git clone https://github.com/PlusTen-AI/GLM5.3-Flash-TP2.git && cd GLM5.3-Flash-TP2
 cp serve.local.toml.example serve.local.toml
 $EDITOR serve.local.toml     # the worker's ssh name, its CX7 address, the checkpoint's path
 ./start.sh download          # only without the checkpoint (165 GiB, copied to the worker)
