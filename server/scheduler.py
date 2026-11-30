@@ -48,6 +48,11 @@ draft's acceptance estimate (a drafter's confidence head when it has one, calibr
 without it — the MTP has none — the running acceptance rate of each draft position), the ms from decode.verify_ms / draft_ms. Verifying a prefix of the
 drafts is standard speculative verification too: greedy requests keep plain decoding's tokens, sampled ones the same
 distribution; only the rows a round costs and the tokens it yields change.
+P684 spec_adapt (engine, with the MTP): in a round of one decoding sequence the drafter itself stops the chain by a
+rule on the drafts already drawn (draft j + 1 only while Π_{i≤j} q_i(d_i) ≥ th[j + 1], core/spec.h SpecRule); rounds of
+several sequences and greedy ones draft a fixed 2. A round's drafts (spec_drafts) are already the ones to verify —
+1 … block a sequence — and the rules above apply to them as they are (a sampling sequence's drawn drafts verified
+whole, the cap cutting what it emits). block (DRAFTS) is then the chain's most (5); the cache reservations take it.
 Copy drafts (decode.copy, P168; copy_draft.py): a round with one decoding request whose reply repeats text its history
 holds verifies the tokens that followed that text there instead (engine spec_copy: up to decode.copy_rows rows, each
 drawn as plain decoding draws it) — under the same caps; rounds shared by several requests are the rounds above. A

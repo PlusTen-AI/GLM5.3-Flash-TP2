@@ -43,7 +43,10 @@
 // drawn from the draft logits with the sequence's own temp / top_k / top_p / min_p (sample_rows, seed q.seed, counter =
 // position | nonce << 32 — a per-slot draw count ≥ 1, so no draft reuses a target draw's or an earlier round's
 // uniform), spec.qd[slot] = {prob, t, tp, mp, tk} and spec.qs[slot] = those fp32 logit rows (full vocabulary);
-// temp 0: argmax drafts, qd[slot].prob = false. Every rank makes the same drafts (same logits rows after the gather).
+// temp 0: argmax drafts, qd[slot].prob = false. q.qp: each draft's own q probability (sample_rows' prob; 1 greedy).
+// P684 spec_adapt on: in a call of ≤ spec.rule.solo sequences q.drafts holds the drafts spec.rule's stopping rule
+// reached (1 … ndraft; greedy: rule.fixed), the chain cut where no sequence continues; larger calls: rule.fixed drafts. Every rank makes the same drafts (same logits rows after
+// the gather).
 //
 // TP2 (docs/model.md "TP2 placement"): q_a ‖ kv_a, norms, router, indexer replicated; eh_proj replicated or (MtpCfg::
 // eh_split) by output columns + u all-gathered; q_b / kv_b by heads

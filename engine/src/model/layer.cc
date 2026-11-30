@@ -31,6 +31,10 @@ void gw(const GemmLin& L, std::vector<L2Range>& v) {
   v.push_back(L2Range{L.s, sb});
 }
 void lw(const Lin& L, std::vector<L2Range>& v) {
+  if (L.pk && (!L.w || patch::on(patch::lin_pack12))) {  // P013 / P679: decode reads the 12-bit copy (768 B a tile and
+    v.push_back(L2Range{L.pk, size_t(L.npad / 16) * (L.k / 32) * 768});  // k32 block)
+    return;
+  }
   if (L.w) v.push_back(L2Range{L.w, size_t(L.npad) * L.k * 2});
 }
 void mw(const mhc::MhcW& m, std::vector<L2Range>& v) {
@@ -38,6 +42,10 @@ void mw(const mhc::MhcW& m, std::vector<L2Range>& v) {
 }
 std::function<bool(int)> pdl_on() { return [](int) { return true; }; }  // launched as programmatic dependents
 std::function<bool(int)> pdl_lin() { return [](int M) { return M <= 32 && patch::on(patch::lin_pdl); }; }
+// kernels launched as programmatic dependents by P380 dec_pdl (kernels/misc/p380_pdl.cuh: M ≤ 64) — the indexer's
+std::function<bool(int)> pdl_380() { return [](int M) { return M <= 64 && patch::on(patch::dec_pdl); }; }
+// the DSA q_a / kv_a norm pair: P676 glue_pdl with P380
+bool norm_pdl(int M) { return M <= 64 && patch::on(patch::dec_pdl) && patch::on(patch::glue_pdl); }
 }  // namespace
 
 void Engine::build_program() {
@@ -218,8 +226,9 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         rms_pair(b.QKA + size_t(c.r0) * 2048, 2048, c.n, 1536, W(c).qa_norm, b.QC + size_t(c.r0) * 1536, 1536, 512,
-                 W(c).kva_norm, b.KVN + size_t(c.r0) * 512, 512, kNormEps, c.s);
+                 W(c).kva_norm, b.KVN + size_t(c.r0) * 512, 512, kNormEps, c.s, norm_pdl(c.n));
       };
+      o.pdl = [](int M) { return norm_pdl(M); };
       v.push_back(o);
     }
     // the absorbed q of all 64 heads (the position-split attention): own heads + an all-gather of q_lat (decode
@@ -250,8 +259,9 @@ void Engine::build_program() {
       o.weights = [this](int L, std::vector<L2Range>& v) { v.push_back(L2Range{L_[L]->kvb, size_t(16384) * 512 * 2}); };
       o.pdl = pdl_on();
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.bQLAT}, o.coll.writes = {b.bQX}, o.coll.window = 2;
+      o.coll.on = [] { return !patch::on(patch::dsa_gather1); };  // (P674: idx.sel's gather carries it)
       o.coll.custom = [this, q_rep](const PCtx& c, PComm& pc, bool async) {  // own heads → QX [rank 0 | rank 1 heads]
-        if (q_rep()) return -1;
+        if (q_rep() || patch::on(patch::dsa_gather1)) return -1;
         Bufs& b = *b_;
         const long h = 32L * 512 * 2;
         const AgPiece pp{b.QLAT + size_t(c.r0) * 32 * 512, b.QX + size_t(c.r0) * 64 * 512, h, 2 * h, 0, h, int(h)};
@@ -300,6 +310,7 @@ void Engine::build_program() {
         idx_query(b.QI + size_t(c.r0) * 4096, b.IW + size_t(c.r0) * 32, c.n, b.Q8 + size_t(c.r0) * 4096,
                   b.WQ + size_t(c.r0) * 32, c.s);
       };
+      o.pdl = pdl_380();
       v.push_back(side(o));
     }
     {
@@ -311,6 +322,7 @@ void Engine::build_program() {
         idx_kpool(b.KR + size_t(c.r0) * 128, b.IG + size_t(c.r0) * 128, q.iseq, q.B, c.n, W(c).idx,
                   idx_cache(dsa_index(c.layer)), c.s);
       };
+      o.pdl = pdl_380();
       v.push_back(side(o));
     }
     {
@@ -321,6 +333,7 @@ void Engine::build_program() {
         mla_kv_store(b.KVN + size_t(c.r0) * 512, 512, d_rslot_ + c.r0, d_pos_ + c.r0, c.n,
                      mla_cache(dsa_index(c.layer)), c.s);
       };
+      o.pdl = pdl_on();  // (kernels/mla launches it as a programmatic dependent)
       v.push_back(side(o));
     }
     {
@@ -332,13 +345,20 @@ void Engine::build_program() {
         idx_select(b.Q8 + size_t(c.r0) * 4096, b.WQ + size_t(c.r0) * 32, q.iseq, q.B, c.n, q.maxpos, prefill_,
                    idx_cache(dsa_index(c.layer)), b.CAND + size_t(c.r0) * kIdxList, idx_ws_, idx_ws_bytes_, c.s);
       };
-      o.coll.kind = PColl::kGather, o.coll.reads = {b.bCAND}, o.coll.writes = {b.bCAND2}, o.coll.window = 2;
-      o.coll.pieces = [this](const PCtx& c, AgPiece* pc) {  // [2][n][512] at the lane's rows 2·r0
+      o.pdl = pdl_380();
+      // P674 dsa_gather1: mla.absorb's own heads of q_lat (decode kind) as this gather's second piece — one collective
+      // a DSA layer instead of two (the same bytes in the same places)
+      o.coll.kind = PColl::kGather, o.coll.reads = {b.bCAND, b.bQLAT}, o.coll.writes = {b.bCAND2, b.bQX};
+      o.coll.window = 2;
+      o.coll.pieces = [this, q_rep](const PCtx& c, AgPiece* pc) {  // [2][n][512] at the lane's rows 2·r0
         Bufs& b = *b_;
         const long row = kIdxList * sizeof(IdxCand);
         pc[0] = AgPiece{b.CAND + size_t(c.r0) * kIdxList, b.CAND2 + size_t(2) * c.r0 * kIdxList, row, row, 0,
                         (long long)c.n * row, int(row)};
-        return 1;
+        if (q_rep() || !patch::on(patch::dsa_gather1)) return 1;
+        const long h = 32L * 512 * 2;  // own heads → QX [rank 0 | rank 1 heads], as mla.absorb's gather
+        pc[1] = AgPiece{b.QLAT + size_t(c.r0) * 32 * 512, b.QX + size_t(c.r0) * 64 * 512, h, 2 * h, 0, h, int(h)};
+        return 2;
       };
       v.push_back(o);
     }
@@ -352,11 +372,14 @@ void Engine::build_program() {
                   b.CNT + c.r0, c.s);
         if (tapping(c)) tap("idx.cnt", c.layer, b.CNT + c.r0, 4, {1}, c.r0, c.n, c.s);
       };
+      o.pdl = pdl_380();
       v.push_back(o);
     }
     // the attention of all 64 heads over the selected tokens this rank owns → partial (o / l bf16, lse); the peer's
     // 32 heads' half goes to it (an all-gather of half pieces: each rank sends only what the peer merges) → the exact
-    // merge of this rank's 32 heads
+    // merge of this rank's 32 heads. Decode / verify exchange the latent partials (32 KiB a row) and merge before W_UV;
+    // prefill chunks merge in V space (kernels/mla mla_vup_heads + mla_merge_v): W_UV of all 64 heads (kv_b whole) on
+    // this rank's partial first, then the exchange of the peer's 32 heads (16 KiB a row) and the merge into V
     {
       POp o = op("mla.attn", {b.bQX, b.bIDX, b.bMLA}, {b.bPART}, Rows::kHeads);
       // (not `causal`: earlier rows reach it only through the latent cache, a whole buffer written on main — a causal
@@ -370,27 +393,54 @@ void Engine::build_program() {
                  c.s);
       };
       o.pdl = pdl_on();
-      o.coll.kind = PColl::kGather, o.coll.reads = {b.bPART}, o.coll.writes = {b.bQX, b.bLX}, o.coll.window = 2;
+      v.push_back(o);
+    }
+    {
+      // prefill: OLAT [n][64 × 256] = this rank's partial through W_UV of all 64 heads; decode: no launch. The
+      // exchange after it: prefill the peer's 32 heads of OLAT (16 KiB a row), decode those of PART (32 KiB) → QX
+      // ([rank] halves of the row), and the peer's lse → LX
+      POp o = op("mla.vuph", {b.bPART}, {b.bOLAT}, Rows::kHeads);
+      o.run = [=](const PCtx& c) {
+        if (!prefill_) return;
+        Bufs& b = *b_;
+        mla_vup_heads(b.PART + size_t(c.r0) * 64 * 512, kMlaAllHeads, W(c).kvbf, c.n, b.OLAT + size_t(c.r0) * 64 * 256,
+                      64L * 256, kMlaPrefill, c.s);
+      };
+      o.coll.kind = PColl::kGather, o.coll.reads = {b.bPART, b.bOLAT}, o.coll.writes = {b.bQX, b.bLX}, o.coll.window = 2;
       o.coll.pieces = [this](const PCtx& c, AgPiece* pc) {  // the peer's heads of this rank's partial → QX / LX [rank]
         Bufs& b = *b_;
         const int pr = 1 - c.rank;
-        const long h = 32L * 512 * 2;
-        pc[0] = AgPiece{b.PART + size_t(c.r0) * 64 * 512 + size_t(pr) * 32 * 512, b.QX + size_t(c.r0) * 64 * 512, 2 * h,
-                        2 * h, 0, h, int(h)};
+        if (prefill_) {
+          const long h = 32L * 256 * 2;
+          pc[0] = AgPiece{b.OLAT + size_t(c.r0) * 64 * 256 + size_t(pr) * 32 * 256, b.QX + size_t(c.r0) * 64 * 512,
+                          2 * h, 4 * h, 0, h, int(h)};
+        } else {
+          const long h = 32L * 512 * 2;
+          pc[0] = AgPiece{b.PART + size_t(c.r0) * 64 * 512 + size_t(pr) * 32 * 512, b.QX + size_t(c.r0) * 64 * 512,
+                          2 * h, 2 * h, 0, h, int(h)};
+        }
         pc[1] = AgPiece{b.LSE + size_t(c.r0) * 64 + pr * 32, b.LX + size_t(c.r0) * 64, 256, 256, 0, 128, 128};
         return 2;
       };
       v.push_back(o);
     }
     {
-      POp o = op("mla.merge", {b.bPART, b.bQX, b.bLX}, {b.bOLAT}, Rows::kHeads);
+      POp o = op("mla.merge", {b.bPART, b.bOLAT, b.bQX, b.bLX}, {b.bOLAT, b.bV}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const int r = c.rank;
-        const bf16* own = b.PART + size_t(c.r0) * 64 * 512 + size_t(r) * 32 * 512;
         const float* lown = b.LSE + size_t(c.r0) * 64 + r * 32;
-        const bf16* peer = b.QX + size_t(c.r0) * 64 * 512 + size_t(1 - r) * 32 * 512;
         const float* lpeer = b.LX + size_t(c.r0) * 64 + (1 - r) * 32;
+        if (prefill_) {  // V space: own heads of OLAT (row 64 × 256), the peer's in QX (row 64 × 512, [rank] halves)
+          const bf16* own = b.OLAT + size_t(c.r0) * 64 * 256 + size_t(r) * 32 * 256;
+          const bf16* peer = b.QX + size_t(c.r0) * 64 * 512 + size_t(1 - r) * 32 * 256;
+          const long lo = 64L * 256, lp = 64L * 512;
+          mla_merge_v(r ? peer : own, r ? lpeer : lown, r ? own : peer, r ? lown : lpeer, r ? lp : lo, r ? lo : lp, 64,
+                      c.n, b.V + size_t(c.r0) * 8192, 8192, c.s);
+          return;
+        }
+        const bf16* own = b.PART + size_t(c.r0) * 64 * 512 + size_t(r) * 32 * 512;
+        const bf16* peer = b.QX + size_t(c.r0) * 64 * 512 + size_t(1 - r) * 32 * 512;
         mla_merge(r ? peer : own, r ? lpeer : lown, r ? own : peer, r ? lown : lpeer, 64L * 512, 64, true, c.n,
                   b.OLAT + size_t(c.r0) * 32 * 512, nullptr, c.s);
       };
@@ -399,9 +449,9 @@ void Engine::build_program() {
     {
       POp o = op("mla.vup", {b.bOLAT}, {b.bV}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
+        if (prefill_) return;  // (prefill: merged in V space)
         Bufs& b = *b_;
-        mla_vup(b.OLAT + size_t(c.r0) * 32 * 512, W(c).kvb, c.n, b.V + size_t(c.r0) * 8192, 8192,
-                prefill_ ? kMlaPrefill : kMlaDec, c.s);
+        mla_vup(b.OLAT + size_t(c.r0) * 32 * 512, W(c).kvb, c.n, b.V + size_t(c.r0) * 8192, 8192, kMlaDec, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
         v.push_back(L2Range{L_[L]->kvb, size_t(16384) * 512 * 2});

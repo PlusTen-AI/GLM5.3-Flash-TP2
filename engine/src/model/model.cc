@@ -19,6 +19,8 @@
 //     → the peer's 32 heads' half sent to it (an all-gather of half pieces, 32 KiB a row) → the exact fp32 merge of this
 //     rank's heads. The absorbed q of all 64 heads: decode kind = own heads + a q_lat all-gather (32 KiB a row; fewer
 //     bytes than the other half of q_b + W_UK); prefill = q_b / kv_b whole (P602: at 128K 2984 → 2841 ms a chunk).
+//     (batch 2) Prefill chunks merge in V space: W_UV of all 64 heads on this rank's partial (kv_b whole, always
+//     loaded: +0.17 GiB a rank when P602 is off), the peer's 32 heads exchanged at 16 KiB a row, mla_merge_v → V.
 //   · (session 2) the drafter's kept rows of a verify that no draft() took (a copy round that goes on, a round without
 //     drafting) are fed at the next step, before their hidden rows are overwritten (not at commit: a round's draft()
 //     writes them itself — feeding them there too would run the drafter's front twice a round); held rows are fed at

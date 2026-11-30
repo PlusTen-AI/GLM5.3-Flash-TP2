@@ -423,7 +423,7 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   const bool only12 = L.pk && !L.w;  // P097 / P098: no bf16 copy — every M reads the 12-bit one
   if (M <= kDecodeRows && L.pk && (only12 || patch::on(patch::lin_pack12)))
     return dispatch<kPack12, F32>(L, x, y, M, s);  // P013
-  if (M > kDecodeRows && p098::takes<F32>(L) && (only12 || patch::on(patch::lin12_prefill)) &&
+  if (M > kDecodeRows && p098::takes<F32>(L) && (only12 || (patch::on(patch::lin12_prefill) && !L.dec12)) &&
       (M > 2 * kDecodeRows || p098::ctas(L, M) >= 48)) {  // P098 (same bits as the bf16 paths below)
     p098::forward<F32>(L, x, y, M, s);
     return;

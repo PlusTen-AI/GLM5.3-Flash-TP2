@@ -164,6 +164,15 @@ void Engine::load() {
   L_.resize(kLayers);
   size_t dev0 = 0, dev1 = 0, tot = 0;
   CUDA_CHECK(cudaMemGetInfo(&dev0, &tot));
+  // P679 lin12_dec: the small bf16 projections read at every decode / verify step (KDA b / f_a / f_b / g_a / g_b,
+  // indexer wq_b / wk / gate) also as P013's 12-bit copy, read at M ≤ 64 (25 % fewer bytes, same bits); prefill keeps
+  // the bf16 copy and its kernels (Lin::dec12)
+  const int p12 = patch::on(patch::lin12_dec) ? kPack12Both : kPack12None;
+  auto lin_dec12 = [&](const std::string& name) {
+    Lin l = lin_upload(W, {name}, p12);
+    l.dec12 = l.pk != nullptr;
+    return l;
+  };
   for (int L = 0; L < kLayers; L++) {
     auto w = std::make_unique<LayerW>();
     w->L = L, w->dsa = is_dsa(L), w->moe = !is_dense(L);
@@ -178,21 +187,21 @@ void Engine::load() {
         qlog::fail("load", "layer %d: DSA projection shapes", L);
       w->qa_norm = dev_bf16(W, a + "q_a_layernorm.weight", 1536);
       w->kva_norm = dev_bf16(W, a + "kv_a_layernorm.weight", 512);
-      if (patch::on(patch::mla_q_rep)) {  // P602: q_b and kv_b whole (the absorbed q of all 64 heads on every rank)
+      if (patch::on(patch::mla_q_rep)) {  // P602: q_b whole (the absorbed q of all 64 heads on every rank)
         auto qw = W.raw(a + "q_b_proj.weight"), qs = W.raw(a + "q_b_proj.weight_scale");
         if (qw.size() != size_t(16384) * 1536 || qs.size() != size_t(128) * 12 * 4) qlog::fail("load", "layer %d: q_b whole", L);
         w->qbf = gemm_make(kGemmFp8b, 16384, 1536, qw.data(), {qs.data()}, {16384});
+      }
+      {  // kv_b whole on every rank: P602's absorb of all 64 heads and the prefill V-space merge (W_UV of all heads)
         auto kv = W.raw(a + "kv_b_proj.weight");
         if (kv.size() != size_t(32768) * 512 * 2) qlog::fail("load", "layer %d: kv_b whole", L);
         w->kvbf = dev_copy<bf16>(kv.data(), kv.size());
         w->kvb = w->kvbf + size_t(c_.rank) * 16384 * 512;
-      } else {
-        w->kvb = dev_raw<bf16>(W, a + "kv_b_proj.weight", "BF16", size_t(16384) * 512 * 2);
       }
       const std::string i = a + "indexer.";
-      w->iwq = lin_upload(W, {i + "wq_b.weight"});
-      w->iwk = lin_upload(W, {i + "wk.weight"});
-      w->igate = lin_upload(W, {i + "index_kpool_compress_gate"});
+      w->iwq = lin_dec12(i + "wq_b.weight");
+      w->iwk = lin_dec12(i + "wk.weight");
+      w->igate = lin_dec12(i + "index_kpool_compress_gate");
       w->idx.wp = dev_raw<bf16>(W, i + "weights_proj.weight", "BF16", size_t(32) * 4096 * 2);
       w->idx.ln_w = dev_bf16(W, i + "k_norm.weight", 128);
       w->idx.ln_b = dev_bf16(W, i + "k_norm.bias", 128);
@@ -201,11 +210,11 @@ void Engine::load() {
       w->qkv = gemm_upload(W, {a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight"});
       w->o = gemm_upload(W, {a + "o_proj.weight"});
       if (w->qkv.fmt != kGemmMxfp8A8 || w->qkv.n != kKdaQKV || w->o.k != kKdaP) qlog::fail("load", "layer %d: KDA shapes", L);
-      w->b = lin_upload(W, {a + "b_proj.weight"});
-      w->fa = lin_upload(W, {a + "f_a_proj.weight"});
-      w->fb = lin_upload(W, {a + "f_b_proj.weight"});
-      w->ga = lin_upload(W, {a + "g_a_proj.weight"});
-      w->gb = lin_upload(W, {a + "g_b_proj.weight"});
+      w->b = lin_dec12(a + "b_proj.weight");
+      w->fa = lin_dec12(a + "f_a_proj.weight");
+      w->fb = lin_dec12(a + "f_b_proj.weight");
+      w->ga = lin_dec12(a + "g_a_proj.weight");
+      w->gb = lin_dec12(a + "g_b_proj.weight");
       if (w->b.n != kKdaH || w->fa.n != 128 || w->fb.n != kKdaP || w->gb.n != kKdaP) qlog::fail("load", "layer %d: KDA gates", L);
       w->kda = kda_upload(W, L);
     }

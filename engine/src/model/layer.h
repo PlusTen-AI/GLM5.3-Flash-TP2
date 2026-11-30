@@ -23,8 +23,8 @@ struct LayerW {
   GemmLin qkva, qb, dso;
   GemmLin qbf;      // q_b whole (all 64 heads, P602's prefill path; empty when the patch is off at load)
   bf16 *qa_norm = nullptr, *kva_norm = nullptr;
-  bf16* kvb = nullptr;   // this rank's 32 heads' kv_b rows [16384][512] (a view into kvbf when that is loaded)
-  bf16* kvbf = nullptr;  // kv_b whole [32768][512] (P602), else null (kvb owned)
+  bf16* kvb = nullptr;   // this rank's 32 heads' kv_b rows [16384][512] (a view into kvbf)
+  bf16* kvbf = nullptr;  // kv_b whole [32768][512] (P602's absorb, the prefill V-space merge)
   Lin iwq, iwk, igate;
   IdxW idx;
   // FFN: dense (0–2) gate‖up / down MXFP8; MoE (3–44) shared gate‖up / down FP8 block + routed experts
@@ -48,8 +48,10 @@ struct Engine::Bufs {
   uint8_t* Q8;                    // [32][128] e4m3
   IdxCand *CAND, *CAND2;          // [512] · [2][512] (a lane's rank blocks at 2·r0 rows)
   int *IDX, *CNT;                 // [kIdxLd] · [1]
-  bf16 *QLAT, *OLAT, *V;          // own heads' q_lat [32][512] · merged o_lat [32][512] · v [8192]
-  bf16 *QX, *PART;                // [64][512]: all heads' q_lat, then the peer's partials ([2][32][512] by rank) · this
+  bf16 *QLAT, *OLAT, *V;          // own heads' q_lat [32][512] · merged o_lat [32][512] (prefill: the partial's V of
+                                  // all heads [64][256]) · v [8192]
+  bf16 *QX, *PART;                // [64][512]: all heads' q_lat, then the peer's partials ([2][32][512] by rank;
+                                  // prefill: V partials [2][32][256] in the row's first half) · this
                                   // rank's partial of all 64 heads over its tokens
   float *LSE, *LX;                // [64]: the partial's lse · the peer's lse ([2][32] by rank)
   bf16 *HN, *HR;                  // final hidden 8 KiB · head rows [logit_rows][4096]

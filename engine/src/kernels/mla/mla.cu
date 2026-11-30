@@ -1368,14 +1368,15 @@ __global__ void __launch_bounds__(128) k_merge(const void* __restrict__ p0, cons
 // the merge in V space of one (row, head): grid M · 32, 64 threads × 4 dims (mla.h mla_merge_v) — k_merge's
 // arithmetic on 256-wide rows
 __global__ void __launch_bounds__(64) k_merge_v(const bf16* __restrict__ p0, const float* __restrict__ l0,
-                                                const bf16* __restrict__ p1, const float* __restrict__ l1, long ldp,
-                                                long ldl, bf16* __restrict__ o, long ldo) {
+                                                const bf16* __restrict__ p1, const float* __restrict__ l1, long ldp0,
+                                                long ldp1, long ldl, bf16* __restrict__ o, long ldo) {
   pdl_launch();
   pdl_wait();
   const int tid = threadIdx.x, h = blockIdx.x % 32, r = blockIdx.x / 32;
   const float L0 = __ldg(l0 + (size_t)r * ldl + h), L1 = __ldg(l1 + (size_t)r * ldl + h);
-  const size_t i = (size_t)r * ldp + (size_t)h * kMlaV + 4 * tid;
-  const uint2 x = __ldg(reinterpret_cast<const uint2*>(p0 + i)), y = __ldg(reinterpret_cast<const uint2*>(p1 + i));
+  const size_t i = (size_t)h * kMlaV + 4 * tid;
+  const uint2 x = __ldg(reinterpret_cast<const uint2*>(p0 + (size_t)r * ldp0 + i)),
+              y = __ldg(reinterpret_cast<const uint2*>(p1 + (size_t)r * ldp1 + i));
   const float a[4] = {__uint_as_float(x.x << 16), __uint_as_float(x.x & 0xFFFF0000u), __uint_as_float(x.y << 16),
                       __uint_as_float(x.y & 0xFFFF0000u)};
   const float b[4] = {__uint_as_float(y.x << 16), __uint_as_float(y.x & 0xFFFF0000u), __uint_as_float(y.y << 16),
@@ -1519,12 +1520,13 @@ void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long l
   else run_bmm_pf<false>(x, xm, kvb, H, M, o, ldo, s);
 }
 
-void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp, long ldl, int M, bf16* o,
-                 long ldo, cudaStream_t s) {
+void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp0, long ldp1, long ldl,
+                 int M, bf16* o, long ldo, cudaStream_t s) {
   if (M <= 0) return;
-  if (ldp % 8 || ldp < (long)kMlaHeads * kMlaV || ldl < kMlaHeads || ldo % 8 || ldo < (long)kMlaHeads * kMlaV)
-    qlog::fail("mla", "merge_v: strides %ld %ld %ld", ldp, ldl, ldo);
-  launch(k_merge_v, dim3(M * kMlaHeads), dim3(64), 0, s, p0, l0, p1, l1, ldp, ldl, o, ldo);
+  const long w = (long)kMlaHeads * kMlaV;
+  if (ldp0 % 4 || ldp0 < w || ldp1 % 4 || ldp1 < w || ldl < kMlaHeads || ldo % 4 || ldo < w)
+    qlog::fail("mla", "merge_v: strides %ld %ld %ld %ld", ldp0, ldp1, ldl, ldo);
+  launch(k_merge_v, dim3(M * kMlaHeads), dim3(64), 0, s, p0, l0, p1, l1, ldp0, ldp1, ldl, o, ldo);
 }
 
 size_t mla_ws_bytes() { return (size_t)kPieceRows * (kMaxCh + 1) * kSlot * sizeof(float); }
@@ -1544,9 +1546,14 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
   if (c.fp8 && !qp_bf16(kind) && kind == kMlaPrefill) {  // FP8 Q and P, the prefill rule (p631_q8pf.cuh)
     constexpr size_t smem = sizeof(p631::Smem);
     static bool attr = false;
-    if (!attr) set_smem(p631::k_pf, smem), attr = true;
+    if (!attr) {
+      set_smem(p631::k_pf<false, false>, smem), set_smem(p631::k_pf<true, false>, smem);
+      set_smem(p631::k_pf<true, true>, smem), attr = true;
+    }
     P.G = 1;
-    launch(p631::k_pf, dim3(std::min(M * P.npr, sm_count())), dim3(p631::kTh), smem, s, P);
+    const bool cpa = patch::on(patch::mla_pf8_cpa), trim = cpa && patch::on(patch::mla_pf8_trim);
+    launch(trim ? p631::k_pf<true, true> : cpa ? p631::k_pf<true, false> : p631::k_pf<false, false>,
+           dim3(std::min(M * P.npr, sm_count())), dim3(p631::kTh), smem, s, P);
     return;
   }
   if (c.fp8 && !qp_bf16(kind)) {  // FP8 Q and P (upstream's math), kDec

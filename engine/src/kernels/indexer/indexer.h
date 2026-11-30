@@ -43,7 +43,9 @@
 // pages = 256 tokens alternate); nrank = 1: one rank holds everything. The ring is replicated (both ranks keep it).
 // Variants (patches.def 640–643, same lists): P640 decode-kind score tiles with staged queries and P641 the decode-kind
 // selection from order keys (both at ≥ 12288 local pools), P642 the sampled path scoring no pool twice, P643 the 2-rank
-// merge above 64 rows; P380 (dec_pdl) launches every kernel here as a programmatic dependent at M ≤ 64.
+// merge above 64 rows; P645 P641's first-level counts taken in the score pass, P646 the sampled path's T0 / candidate
+// selection by P641's prefix levels (patches.def 645–646);
+// P380 (dec_pdl) launches every kernel here as a programmatic dependent at M ≤ 64.
 // Byte order: q8 rows and pooled keys are stored in MMA order — byte P = 32t + 8kk + 4h + i holds dim
 // D = 32kk + 16h + 2t + {0,1,8,9}[i] — so one 32-byte load a lane feeds the 4 k-steps with b12x's dim blocks.
 //

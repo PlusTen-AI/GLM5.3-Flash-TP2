@@ -26,11 +26,13 @@ struct Sh {
   RadixSh rsh;
 };
 
-// rows' keys Lk [rows][ldl] (local index, okey) → cand lists out [rows][512] (g ascending); cap ≤ kCap (tests: less)
-template <bool PDL = false>
+// rows' keys Lk [rows][ldl] (local index, okey) → cand lists out [rows][512] (g ascending); cap ≤ kCap (tests: less).
+// kHist (P645): the first level's counts are the score pass's gh [rows][2048], and the key passes load 4 uint4 a thread
+// ahead (the same counts, the same members: the lists do not depend on the order keys are visited in).
+template <bool PDL = false, bool kHist = false>
 __global__ void __launch_bounds__(kNT) k_dsel(const uint32_t* __restrict__ Lk, int ldl,
                                               const IdxSeq* __restrict__ seqs, int B, int r0, IdxCache c,
-                                              IdxCand* __restrict__ out, int cap) {
+                                              IdxCand* __restrict__ out, int cap, const int* __restrict__ gh) {
   pdl_enter<PDL>();
   __shared__ Sh sh;
   const int r = r0 + blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -46,9 +48,17 @@ __global__ void __launch_bounds__(kNT) k_dsel(const uint32_t* __restrict__ Lk, i
   }
   const int n4 = ul >> 2;  // whole uint4s; the rest (< 4) by thread 0
   auto each = [&](auto&& f) {
-    for (int v = tid; v < n4; v += kNT) {
-      const uint4 x = __ldg(reinterpret_cast<const uint4*>(kr) + v);
-      f(4 * v, x.x), f(4 * v + 1, x.y), f(4 * v + 2, x.z), f(4 * v + 3, x.w);
+    constexpr int U = kHist ? 4 : 1;  // uint4s a thread in flight
+    const uint4* kr4 = reinterpret_cast<const uint4*>(kr);
+    for (int v0 = tid; v0 < n4; v0 += U * kNT) {
+      uint4 x[U];
+#pragma unroll
+      for (int u = 0; u < U; u++) x[u] = v0 + u * kNT < n4 ? __ldg(kr4 + v0 + u * kNT) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const int v = v0 + u * kNT;
+        if (v < n4) f(4 * v, x[u].x), f(4 * v + 1, x[u].y), f(4 * v + 2, x[u].z), f(4 * v + 3, x[u].w);
+      }
     }
     if (tid == 0)
       for (int i = 4 * n4; i < ul; i++) f(i, kr[i]);
@@ -59,11 +69,15 @@ __global__ void __launch_bounds__(kNT) k_dsel(const uint32_t* __restrict__ Lk, i
   int hb = 0, need = kIdxTop, dcnt = 0;
   for (;;) {
     const int wd = hb < 22 ? 11 : 10, sh_ = 32 - hb - wd, nb = 1 << wd;
-    for (int i = tid; i < 2048; i += kNT) sh.hist[i] = 0;
-    __syncthreads();
-    each([&](int, uint32_t k) {
-      if (hb == 0 || (k >> (32 - hb)) == P) atomicAdd(&sh.hist[(k >> sh_) & (nb - 1)], 1);
-    });
+    if (kHist && hb == 0) {  // P645: the score pass counted the first level
+      for (int i = tid; i < 2048; i += kNT) sh.hist[i] = __ldg(gh + (size_t)blockIdx.x * 2048 + i);
+    } else {
+      for (int i = tid; i < 2048; i += kNT) sh.hist[i] = 0;
+      __syncthreads();
+      each([&](int, uint32_t k) {
+        if (hb == 0 || (k >> (32 - hb)) == P) atomicAdd(&sh.hist[(k >> sh_) & (nb - 1)], 1);
+      });
+    }
     __syncthreads();
     // from the top digit down: thread t owns digits nb − 1 − 4t … nb − 4 − 4t (none when 4t ≥ nb)
     int hv[4], s = 0;

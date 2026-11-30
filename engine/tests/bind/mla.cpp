@@ -45,6 +45,20 @@ void vup(torch::Tensor o_lat, torch::Tensor kvb, torch::Tensor o, int kind) {
   glm53f::mla_vup(cb(o_lat), cb(kvb), M, mb(o), o.stride(0), glm53f::MlaKind(kind), cur());
 }
 
+// x [M, H, 512] → o [M, ≥ H·256] (row stride o.stride(0)); H = kvb rows / 512
+void vup_heads(torch::Tensor x, torch::Tensor kvb, torch::Tensor o, int kind) {
+  const int M = int(x.size(0)), H = int(kvb.size(0) / 512);
+  TORCH_CHECK(x.is_contiguous() && x.size(1) == H && kvb.is_contiguous() && o.stride(1) == 1, "vup_heads layout");
+  glm53f::mla_vup_heads(cb(x), H, cb(kvb), M, mb(o), o.stride(0), glm53f::MlaKind(kind), cur());
+}
+
+// p0 / p1 [M, ≥ 32·256] row views (own strides), l0 / l1 [M, ≥32] fp32 (one stride) → o [M, ≥ 8192]
+void merge_v(torch::Tensor p0, torch::Tensor l0, torch::Tensor p1, torch::Tensor l1, torch::Tensor o) {
+  TORCH_CHECK(p0.stride(1) == 1 && p1.stride(1) == 1 && l0.stride(0) == l1.stride(0) && o.stride(1) == 1, "merge_v");
+  glm53f::mla_merge_v(cb(p0), l0.data_ptr<float>(), cb(p1), l1.data_ptr<float>(), p0.stride(0), p1.stride(0),
+                      l0.stride(0), int(p0.size(0)), mb(o), o.stride(0), cur());
+}
+
 long ws_bytes() { return long(glm53f::mla_ws_bytes()); }
 
 // q_lat [M, H, 512]; cnt / o_lat / o32 / part / lse: empty tensors to skip; part: bf16 or fp32 [M, H, 512]
@@ -86,6 +100,8 @@ void kv_store(torch::Tensor kvn, torch::Tensor slot, torch::Tensor pos, torch::T
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("absorb", &absorb);
   m.def("vup", &vup);
+  m.def("vup_heads", &vup_heads);
+  m.def("merge_v", &merge_v);
   m.def("ws_bytes", &ws_bytes);
   m.def("attn", &attn);
   m.def("merge", &merge);

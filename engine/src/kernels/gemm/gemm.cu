@@ -221,6 +221,17 @@ void pf_launch(const gpf::Args& a, cudaStream_t s) {
   const int nblk = (full * gpf::GM + last) * a.ntiles;
   launch_cfg(reinterpret_cast<const void*>(fn), dim3(nblk), dim3(C::NTH), C::SMEM, s, 1, args);
 }
+template <bool LATE>
+void pf_mx_launch(const gpf::Args& a, cudaStream_t s) {  // P624
+  auto* fn = gpf::k_pfmx<LATE>;
+  static bool init = (opt_in(fn, gpf::pmx::SMEM), true);
+  (void)init;
+  gpf::Args aa = a;
+  void* args[] = {&aa};
+  const int full = a.mtiles / gpf::GM, last = a.mtiles - full * gpf::GM;
+  const int nblk = (full * gpf::GM + last) * a.ntiles;
+  launch_cfg(reinterpret_cast<const void*>(fn), dim3(nblk), dim3(gpf::pmx::NTH), gpf::pmx::SMEM, s, 1, args);
+}
 // tile configs (rows × tokens) — same bits whatever the tile. mxfp8 W8A16 / W8A8 (no stage accumulator): 0 = 128 ×
 // 128, 4 warps of 64 × 64, one k32 block a stage, 3 stages, the epilogue in 2 passes (≤ 37 KB: 2 CTAs an SM); 1 = 128 ×
 // 64 (≤ 512 rows); 4 = P620: 0's tile with 5 stages (44 KB, still 2 CTAs an SM). fp8b: 0 = 1 = 128 × 64, 4 warps of
@@ -228,11 +239,14 @@ void pf_launch(const gpf::Args& a, cudaStream_t s) {
 // ms, q_b 1.27 → 1.18); 2 = 256 × 64 (fp8b kEpiGluQ: 128 SwiGLU features a CTA); P621: 9 = 128 × 64 of 4 warps in 2
 // stages of 128 k (a 128-k group a stage, the promotion at its end; rows swizzled, fmt_fp8b_sw; 49 KB: 2 CTAs an SM),
 // 8 = its kEpiGluQ form 256 × 64 of 8 warps in 2 stages of 128 k (1 CTA an SM). 3 = tests: the 8-warp 128 × 128 tile
-// of 64 × 32 warp tiles. Measured 11-30 (M 4096, one GPU, the act quant launch included): patches.def P620 / P621.
+// of 64 × 32 warp tiles; 5 = P624 (mxfp8_a8): 0's tile and chains in ERNIE P103's form (gemm_pf.cuh k_pfmx: 3 stages
+// of 64 k, scale words in registers). Measured 11-30 (M 4096, one GPU, the act quant launch included): patches.def
+// P620 / P621 / P624.
 int g_pf_force = -1;  // tests
 int pf_cfg(int fmt, const GemmOut& o, int M) {
   if (g_pf_force >= 0) return g_pf_force;
   const bool glq = o.epi == kEpiGluQ && fmt == kGemmFp8b;
+  if (M > 512 && fmt == kGemmMxfp8A8 && patch::on(patch::gemm_pf_mx2)) return 5;
   if (M > 512 && fmt == kGemmMxfp8A8 && patch::on(patch::gemm_pf_mx)) return 4;
   if (M > 512 && fmt == kGemmFp8b && patch::on(patch::gemm_pf_fb)) return glq ? 8 : 9;
   return glq ? 2 : M > 512 ? 0 : 1;
@@ -254,6 +268,8 @@ void pf_dispatch(int cfg, const gpf::Args& a, cudaStream_t s) {
     if (cfg == 1) return pf_launch<P, 128, 64, 3, 32, 4, 1, LATE>(a, s);
     if (cfg == 3) return pf_launch<P, 128, 128, 3, 64, 4, 1, LATE>(a, s);
     if (cfg == 4) return pf_launch<P, 128, 128, 5, 32, 8, 2, LATE>(a, s);
+    if constexpr (P::kActMx)
+      if (cfg == 5) return pf_mx_launch<LATE>(a, s);
   }
   qlog::fail("gemm", "tile config %d", cfg);
 }
@@ -339,7 +355,10 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
         const uint8_t* ra = p0 < n ? w + (size_t)lrow(p0) * k + kb * 32 : nullptr;
         const uint8_t* rb = p1 < n ? w + (size_t)lrow(p1) * k + kb * 32 : nullptr;
         uint8_t* o = blk + lane * 16;
-        if (mx) {
+        if (fmt == kGemmMxfp8A8) {  // the m16n8k32 A operand a0 … a3 (fmt_mxfp8_a8's slot permutation)
+          if (ra) std::memcpy(o, ra + 8 * t, 4), std::memcpy(o + 8, ra + 8 * t + 4, 4);
+          if (rb) std::memcpy(o + 4, rb + 8 * t, 4), std::memcpy(o + 12, rb + 8 * t + 4, 4);
+        } else if (mx) {
           if (ra) std::memcpy(o, ra + 8 * t, 8);
           if (rb) std::memcpy(o + 8, rb + 8 * t, 8);
         } else {
@@ -347,7 +366,11 @@ GemmLin gemm_make(int fmt, int n, int k, const uint8_t* w, const std::vector<con
           if (rb) std::memcpy(o + 4, rb + 4 * t, 4), std::memcpy(o + 12, rb + 16 + 4 * t, 4);
         }
       }
-      if (mx) {
+      if (fmt == kGemmMxfp8A8) {  // [tile][128-k group][16 rows][4 k32 blocks]
+        const uint8_t* sc = static_cast<const uint8_t*>(s[0]);
+        uint8_t* sd = ps.data() + ((size_t)T * KG + kb / 4) * 64 + kb % 4;
+        for (int r = 0; r < 16; r++) sd[4 * r] = 16 * T + r < n ? sc[(size_t)lrow(16 * T + r) * KB + kb] : 0;
+      } else if (mx) {
         const uint8_t* sc = static_cast<const uint8_t*>(s[0]);
         uint8_t* sd = ps.data() + ((size_t)T * KB + kb) * 16;
         for (int g = 0; g < 8; g++) {
