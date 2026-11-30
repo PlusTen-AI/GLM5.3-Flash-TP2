@@ -45,7 +45,8 @@ port = 8888
 slots = 4
 # Tokens per request at most (prompt + output), up to the model's limit (server/model.py MAX_CONTEXT). With the KV
 # pool (patches.kv_pool, on by default) this costs no memory up front: the caches come from the pool as a request grows
-# (6,342 B a token on each node: the DSA latent rows and indexer keys, split by position — 1M = 6.19 GiB), and the
+# (3,366 B a token on each node: the DSA latent rows in FP8 (fp8_ds_mla) and indexer keys, split by position — 1M =
+# 3.29 GiB), and the
 # HTTP front's max_model_len is this or what the whole pool holds, whichever is less. Without the pool every slot gets
 # the caches for this many at start.
 context = 1048576

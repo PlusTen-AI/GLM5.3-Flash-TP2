@@ -61,6 +61,9 @@ Net with the planned copies: **≈ 86.8 GiB a rank** (rank 0 + the vision tower 
   on one rank; the brief's position-split selection): **6,342 B a token a rank**, a 1M request (1,048,576) =
   **6.19 GiB a rank**. Replicated instead: 12,684 B, 12.39 GiB a rank.
 - (bf16 pooled keys would be 64 B a token a layer: 6,528 B a token a rank split.)
+- **Served: FP8 KV** (`fp8_ds_mla`, Z.ai's Blackwell recipe): a latent row is 512 e4m3 + 4 fp32 scales = 528 B (NoPE:
+  no rope part) → 561 B a layer, 6,732 B a token over the pair, **3,366 B a token a rank** (server/model.py
+  TOKEN_BYTES), a 1M request = **3.29 GiB a rank**.
 
 **Fixed, per sequence a rank** (34 KDA layers, 32 heads a rank):
 - S: 32 × 128 × 128 × fp32 = 2 MiB a layer → 68 MiB.

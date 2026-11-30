@@ -278,6 +278,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         for R, v in sorted(dict(getattr(sched, "vrows", {})).items()):  # drafter rounds by verify rows (GPU-timed)
             for name, x in zip(("rounds", "seqs", "verified", "accepted", "verify_ms", "draft_ms", "accept_ms"), list(v)):
                 txt += f'glm53f_spec_{name}_total{{rows="{R}"}} {x}\n'
+        if getattr(sched, "copy", None) is not None:  # P168 copy drafts: lookups that found a copy / none, rounds, whole
+            txt += "".join(f'glm53f_copy_{k}_total {v}\n' for k, v in dict(sched.copy.c).items())
         for B, v in sorted(dict(sched.rstats).items()):
             for name, x in zip(("steps", "engine_ms", "wall_ms", "wall_steps"), v):
                 txt += f'glm53f_decode_{name}_total{{b="{B}"}} {x}\n'
