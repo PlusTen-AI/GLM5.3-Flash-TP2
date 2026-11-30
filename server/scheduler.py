@@ -5,7 +5,7 @@ reply token but the last (the last one is never run). What a slot holds beyond i
 (here: the KDA layers' recurrent state S and short-conv window, the indexer's open kpool group of ≤ 3 tokens, the
 MTP's carried hidden row — what the caches hold that is not one row per position), so a prompt that leaves the history part-way (the client did not send the last reply's
 reasoning back, an agent rewrote an earlier message) needs a checkpoint (P146 prefix_ckpt, engine ckpt_*): a copy of
-that state at one point of the slot's history, taken at every prompt's end and after a prefill chunk at least
+that state at one point of the slot's history, taken before every prompt's last row (at len − 1: the same prompt again restores there and runs that row) and after a prefill chunk at least
 server.checkpoint_every tokens past the slot's last one, at most server.checkpoints a slot (when full, the one adding
 the fewest tokens over the one below it goes — a tie: the lower one; never the newest; its size is the engine's ckpt_need, KV pool chunks, taken only when the
 pool has them beyond the running requests' reservations). Such a prompt restores the slot's longest checkpoint at or
@@ -583,13 +583,21 @@ class Scheduler:
             c1 = c0 + self.dchunk
             if r.cend - c1 < MIN_PIECE:
                 c1 = r.cend
+        # P146: the prompt's last row runs as a step of its own, after a checkpoint at len(P) − 1 — the same prompt sent
+        # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
+        # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
+        end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
+        if end1 and c1 - c0 >= 2:
+            c1 = len(P) - 1
         n = c1 - c0
         self._flush()
         if getattr(P, "media", None):  # image / video rows of this chunk: the tower's embeddings (server/media.py)
             media.feed(self.eng, P.media, c0, c1)
             s.media.update({k: v for k, v in _media_rows(P).items() if c0 <= k < c1})
         if c1 < len(P):
-            self.eng.fill(P[c0:c1], list(range(c0, c1)), [s.i], [0, n])
+            # the next token goes with the chunk: the drafter writes its last row now (none held over), so a checkpoint
+            # here holds the drafter's state as a later step from it expects (a restore = the cold read, drafts too)
+            self.eng.fill(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], [P[c1]])
             if self.marks:  # this chunk finished (rank 0's GPU only; the steps are in lockstep), then its time
                 self.peek.sync()
                 r.marks.append((c1, time.time()))
@@ -597,9 +605,12 @@ class Scheduler:
             r.pf = c1
             if self.copy:
                 self._copy_sync(s)
-            if self.ck_n and c1 == r.cend and c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every:
-                self._ck_take(s)  # P146: every checkpoint_every prefill tokens
+            if end1 or (self.ck_n and c1 == r.cend and
+                        c1 - max((p for p, _ in s.ck.values()), default=0) >= self.ck_every):
+                self._ck_take(s)  # P146: every checkpoint_every prefill tokens, and at len(P) − 1
             return
+        if end1:
+            self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # draft rounds: a plain step (its logits row gathered), the first token and the first drafts from it
             self.eng.step(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False)
             t = self._begin(r)
@@ -616,8 +627,6 @@ class Scheduler:
         self._deliver(r, t)
         if self.block:
             self._forced(r, t)
-        self._flush()  # the first token goes out before the checkpoint's copies
-        self._ck_take(s)  # P146: the prompt's end (after its first token: the caches change only with the next step)
 
     # ---- decode -------------------------------------------------------------------------------------------------
     def _round(self, rs):

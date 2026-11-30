@@ -813,6 +813,8 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
       P.h_ids.push_back(q.last), P.h_pos.push_back(q.pos - 1), P.h_rslot.push_back(q.slot);
       P.h_hp.push_back(P.pend + size_t(q.slot) * kH);
       held = true;
+      z.nonce = 0;  // a request's first drafts: its draft randomness counts from here, whatever the slot did before
+                    // (a restored prompt = the same prompt read cold, for a seed)
     } else {
       if (r.pos0 + r.n != q.pos || int(r.next.size()) != r.n - 1 || r.pos0 < 0)
         qlog::fail("mtp", "draft: slot %d rows %d + %d end ≠ q.pos − 1 = %d (or %zu next tokens)", q.slot, r.pos0, r.n,

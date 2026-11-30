@@ -17,8 +17,8 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
   media     test media made here, sent as data: URLs: a 448×224 PNG with a code to read · a second image with another
             code, the same question → its own code, the first image's rows not reused · a 6 s clip (224×224, 2 fps)
             showing three digits in turn → the digits in order
-  exact     (only when named in --only) four prompts with seeds: alone, all four at once, alone again → the same text
-            every time (the engine is deterministic for a seed and batch-invariant)
+  exact     (only when named in --only) four prompts with seeds: sampled alone and alone again (a restored prefix) →
+            the same text; greedy alone, all four at once, alone again → the same text (deterministic, batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
             document: from the second turn on, ≥ 90% of each prompt is reused
   needle    one request per --needle length (cut to the server's context): three short facts hidden at 10% / 50% /
@@ -589,22 +589,27 @@ def media():
 
 # ---- exact --------------------------------------------------------------------------------------------------------
 def exact():
+    """the same request gives the same text: sampled with a seed, alone and alone again (a cold read, then a restored
+    prefix); greedy, also four at once (batch-invariant). (Sampled at once differs by design: a lone sequence's rounds
+    draft by P684's rule, rounds of several a fixed 2 — the same distribution, other random draws.)"""
     prompts = ["Describe a lighthouse at night in four sentences.", "List five uses of copper and explain one.",
                "Write a short dialogue between a cat and a clock.", "Explain why ice floats, step by step."]
 
-    def run(i, out):
-        out[i] = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, seed=100 + i)["choices"][0]["message"]["content"]
-    alone, together, again = [None] * 4, [None] * 4, [None] * 4
-    for i in range(4):
-        run(i, alone)
-    th = [threading.Thread(target=run, args=(i, together)) for i in range(4)]
-    [t.start() for t in th]
-    [t.join() for t in th]
-    for i in range(4):
-        run(i, again)
-    same = [alone[i] == together[i] == again[i] for i in range(4)]
-    say(all(same), "exact", f"4 prompts × (alone, at once, alone again): {sum(same)}/4 identical"
-                            + ("" if all(same) else f" · differs: {[i for i in range(4) if not same[i]]}"))
+    def run(i, out, **kw):
+        out[i] = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, seed=100 + i, **kw)["choices"][0]["message"]["content"]
+    for name, kw in (("sampled", {}), ("greedy", {"temperature": 0})):
+        alone, together, again = [None] * 4, [None] * 4, [None] * 4
+        for i in range(4):
+            run(i, alone, **kw)
+        if kw:
+            th = [threading.Thread(target=run, args=(i, together), kwargs=kw) for i in range(4)]
+            [t.start() for t in th]
+            [t.join() for t in th]
+        for i in range(4):
+            run(i, again, **kw)
+        same = [alone[i] == again[i] and (not kw or alone[i] == together[i]) for i in range(4)]
+        say(all(same), "exact", f"{name}: 4 prompts × (alone, {'at once, ' if kw else ''}alone again): {sum(same)}/4 identical"
+                                + ("" if all(same) else f" · differs: {[i for i in range(4) if not same[i]]}"))
 
 
 # ---- filler text --------------------------------------------------------------------------------------------------
