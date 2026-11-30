@@ -44,10 +44,13 @@ sv, cl, dc = S["server"], S["cluster"], S["decode"]
 # Draft rounds (decode.draft): model.DRAFTS drafts a round (MODEL: the drafter's block − 1). Every slot verifies up to
 # DRAFTS + 1 rows a round, so the engine keeps logits for slots × (DRAFTS + 1) rows; plain decoding: one row a slot
 BLOCK = model.DRAFTS if dc["draft"] else 0
-# P168 copy drafts (decode.copy, with draft rounds): a copy round verifies up to decode.copy_rows rows of one request
+# P168 copy drafts (decode.copy, with draft rounds): a copy round verifies up to decode.copy_rows rows of one request,
+# within the engine's rows of one sequence in a verify step (MODEL: model.VERIFY_ROWS)
 COPY = bool(BLOCK and dc["copy"])
-if COPY and not 2 <= dc["copy_rows"] <= 64:
-    qlog.fail("serve", f"decode.copy_rows must be 2 … 64, got {dc['copy_rows']}")
+VROWS = min(64, getattr(model, "VERIFY_ROWS", 64))
+if COPY and not 2 <= dc["copy_rows"] <= VROWS:
+    qlog.fail("serve", f"decode.copy_rows must be 2 … {VROWS} (the engine's verify rows of one sequence), got "
+                       f"{dc['copy_rows']}")
 LOGIT_ROWS = max(sv["slots"] * (BLOCK + 1), dc["copy_rows"] if COPY else 0)
 MAX_CONTEXT = model.MAX_CONTEXT  # MODEL: the model's positions
 if not 1 <= sv["context"] <= MAX_CONTEXT:
@@ -134,7 +137,7 @@ if a.rank == 1:
     calls = link.reader(link.hello(sock, 1, digest()))
     eng = load_engine(1)
     eng.init(a.model, a.table, 1, head, sv["slots"], sv["context"], max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS,
-             cl["nccl_port"], KV_POOL)
+             cl["nccl_port"], KV_POOL, bool(BLOCK))
     n = link.replay(eng, calls)  # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
     close_engine(eng, "serve")
     qlog.ok("serve", f"rank 1 stopped · {n:,} engine calls")
@@ -199,7 +202,7 @@ from scheduler import Scheduler, VerifyCost  # noqa: E402
 
 eng = load_engine(0)
 eng.init(a.model, a.table, 0, head, sv["slots"], sv["context"], max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS,
-         cl["nccl_port"], KV_POOL)
+         cl["nccl_port"], KV_POOL, bool(BLOCK))
 chat = Chat(a.model)
 m = link.Mirror(eng, sock)
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
@@ -215,14 +218,15 @@ from kvguard import KvGuard  # noqa: E402
 # P125: last thing before serving (after draft_init when the server drafts): both ranks run the serving paths once
 # (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
 # takes the room left (the same chunk count on both)
-if KV_POOL:
-    m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
+if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, rank0_gib, max_gib); positional: the link forwards no keywords)
+    m.kv_pool_init(float(sv["memory_free_gib"]), 0.0, float(sv["kv_pool_gib"]))
 kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]))
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
                   prefill_marks=bool(sv["prefill_marks"]), copy=COPY and eng.patch_on("copy_draft"),
                   copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
+                  prob_drafts=bool(getattr(model, "PROB_DRAFTS", False)),
                   vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and eng.patch_on("verify_cost")
                   else None)
 front.app = build(chat, sched, sv["served_name"], kv.max_tokens(), S["thinking"], int(sv["max_tokens"]))
