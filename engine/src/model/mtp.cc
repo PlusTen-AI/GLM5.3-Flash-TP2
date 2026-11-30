@@ -797,7 +797,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   P.h_seed.clear(), P.h_ctr.assign(size_t(P.ND) * P.S, 0);
   std::vector<SpecSeq*> on;  // the sequences that draft (a source row exists)
   int maxp = 0;
-  bool sel = false;
+  bool sel = false, held = false;  // held: some sequence drafts from its held prompt row (its first drafts)
   for (size_t b = 0; b < seqs.size(); b++) {
     SpecSeq& q = *seqs[b];
     const MtpRows& r = rows[b];
@@ -812,6 +812,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
       }
       P.h_ids.push_back(q.last), P.h_pos.push_back(q.pos - 1), P.h_rslot.push_back(q.slot);
       P.h_hp.push_back(P.pend + size_t(q.slot) * kH);
+      held = true;
     } else {
       if (r.pos0 + r.n != q.pos || int(r.next.size()) != r.n - 1 || r.pos0 < 0)
         qlog::fail("mtp", "draft: slot %d rows %d + %d end ≠ q.pos − 1 = %d (or %zu next tokens)", q.slot, r.pos0, r.n,
@@ -855,11 +856,13 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   const long pdl = patch::on(patch::mtp_pdl), qsd = long(reinterpret_cast<uintptr_t>(P.qs_dst));
   const int np = patch::on(patch::mtp_graph_parts) ? 2 : 1;  // P683: the front as its own graph
   const bool adapt = patch::on(patch::spec_adapt);
-  // the whole chain in one program: the base (nd_run drafts) or P684 in a call of more than rule.solo sequences
+  // the whole chain in one program: the base (nd_run drafts), or P684 in a call of more than rule.solo sequences and
+  // for a sequence's first drafts after its prompt (held row: spec_begin drafts each new sequence alone, so a round of
+  // several sequences then starts with the drafts the base would make — every round of ≥ 2 the base's bits)
   const int ke = adapt ? std::min(P.nd_run, std::max(1, spec.rule.fixed)) : P.nd_run;
   std::vector<int> nk(B, ke);  // drafts each sequence keeps
   int steps = ke;              // chain steps run (step 0 included)
-  if (!adapt || B > spec.rule.solo) {
+  if (!adapt || B > spec.rule.solo || held) {
     P.k_end = P.pf_end = ke;
     auto fwd = [&] { P.forward(M, B, sel, bucket); };
     if (gr) {
