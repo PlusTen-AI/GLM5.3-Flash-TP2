@@ -46,8 +46,8 @@ struct SpecSeq {
 // whose step j + 1 is "draw from q_{j+1}" while the rule continues and "draw from the target p_{j+1}" once it stopped
 // (a choice made from drafts ≤ j, before the draw) — those oracle drafts are accepted with probability 1 and the
 // bonus then comes from p, so stopping there is the same output law; any fixed-length verification is exact for any
-// drafter. Greedy sequences, and every sequence of a larger call: the first `fixed` drafts (the base's count; any
-// length is exact for greedy). Stopping early also skips the drafter's later chain steps when no sequence of the call
+// drafter. Greedy sequences, every sequence of a larger call and a sequence's first drafts after its prompt: the first
+// `fixed` drafts (the base's count; any length is exact for greedy). Stopping early also skips the drafter's later chain steps when no sequence of the call
 // continues. solo 1 (11-30 TP2, T 1.0, SQL prompt ~3K tokens, MTP 2 → the rule with 5 at most: c 1 40.4 → 43.7 tok/s,
 // c 4 89.4 → 85.6 — at B 4 the chain runs to the longest sequence's length, draft 5.1 → 11.0 ms, rows 12 → 15.3).
 // th (11-30, from expected tokens per ms — no tuning): draft j is worth its row when the tokens it is expected to add,

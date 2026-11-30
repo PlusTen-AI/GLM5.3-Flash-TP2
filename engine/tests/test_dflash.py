@@ -15,7 +15,8 @@
          2 a sequence at c 4). With an :a variant, first P684's exactness: greedy rounds with the rule's pieces ==
          plain decoding; T 1.0 with every threshold 0 (the base's lengths through P684's pieces, c 4 too) == the base
          bitwise (c 1 and c 4); T 1.0 with the rule: the tokens == the base's (2 drafts) through every round before
-         the first round of another length
+         the first round of another length; after the variants, its c 4 tokens == mtp:2's (rounds of ≥ 2 sequences and
+         first drafts: the base's 2)
 Rank 0 prints."""
 import argparse
 import json
@@ -401,7 +402,7 @@ def speed():
         al = E.dfl_t("aux", rows=len(lng))
         say(f"[speed] aux rows of a {len(lng)}-row prompt chunk, lanes + SP vs eager: {E.info()} · "
             f"{'bitwise' if torch.equal(ae, al) else 'DIFFERENT'}")
-    table = []
+    table, got = [], {}
     for name, kind, nd, q4, ad in vs:
         rule = set_variant(E, kind, nd, ad, q4 if kind == "dflash" and w4 else None)
         if rule:
@@ -437,6 +438,7 @@ def speed():
                     walls.append(w)
                     t_all += w
             st = E.spec_stats(True)
+            got[(name, c)] = toks
             sr = sum(hist)
             acc = [sum(hist[i:]) / sr for i in range(1, nd + 1)]
             mean_acc = sum(i * hist[i] for i in range(nd + 1)) / sr
@@ -466,6 +468,11 @@ def speed():
                 f"tokens/round/seq {row['tok']:.2f} · {row['tps']:.1f} tok/s (all {c}) · drafts verified a round a "
                 f"sequence {row['kv']:.2f} ({' / '.join(str(x) for x in kver)}) · a_i "
                 f"{' '.join(f'{x:.3f}' for x in acc)}")
+    b2 = next((v[0] for v in vs if v[1] == "mtp" and v[2] == 2 and not v[4]), None)
+    for v in vs:
+        if v[4] and b2 and (v[0], 4) in got:
+            same = got[(v[0], 4)] == got[(b2, 4)]
+            say(f"[check] c 4: {v[0]} tokens == {b2}'s: {'IDENTICAL' if same else 'DIFFERENT'}")
     say("[table] variant · c · round ms (mean) · verify · draft · rows · drafts verified · tok/round/seq · tok/s · "
         "a_1 … a_k")
     for x in table:

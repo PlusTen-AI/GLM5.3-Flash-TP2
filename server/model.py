@@ -11,7 +11,8 @@ MAX_CONTEXT = 1048576
 # MODEL: drafts a round of the model's drafter (its block − 1; vLLM's num_speculative_tokens). 0 = no drafter: the
 # server decodes plainly whatever decode.draft says. Every slot verifies up to DRAFTS + 1 rows a round, so the engine
 # keeps logits for slots × (DRAFTS + 1) rows. With a drafter the binding has draft_init() (called after INIT_CALLS).
-DRAFTS = 2          # the MTP chain's first 2 (official recipe 5): most accepted tokens per ms (11-30, thinking + code, T 1.0)
+DRAFTS = 5          # the MTP chain at most (official recipe 5) for P684 spec_adapt: a round of one sequence drafts by its
+                    # stopping rule (1 … 5), rounds of ≥ 2 and greedy ones 2 (SpecRule::fixed; P684 off: all 5)
 # MODEL: which drafter (engine/src/model: "mtp" = the checkpoint's MTP layer, model/mtp; "dflash" = the DFlash2 block
 # drafter incoai/GLM-5.3-Flash-DFlash2 beside the checkpoint, model/dflash — official 7 drafts, block 8; DRAFTS then
 # counts its mask rows, ≤ 15). Passed to the binding's init (server/main.py).
