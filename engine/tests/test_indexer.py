@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""test_indexer.py — the indexer family (kernels/indexer: head weights, query rotation, LayerNorm + pooling + ring,
+scores, local selection, rank merge + expand) on random data (no checkpoint needed).
+  python3 engine/tests/test_indexer.py            # the three checks
+  python3 engine/tests/test_indexer.py --time     # ms vs floor (decode M 1, mid 64, prefill 4096 at --ctx)
+Checks (one each):
+  1. exactness: pooled keys (bytes + scales) and the query's e4m3 rows / scales / scaled head weights bit for bit
+     against upstream's Triton kernels (copied below from vllm main @1b9e16f glm5next/nvidia/ops/kpool_compress.py,
+     Apache-2.0) and its head-weight scaling (common/attention.py); scores vs exact e4m3 dots
+     in the fixed head tree (bitwise count, max rel err); the token lists == torch's top-512 of the engine's scores
+     by (higher score, lower pool) + the tail, on one rank and on the 2-rank split + merge, dense and sampled paths,
+     with an all-tie row.
+  2. batch invariance: a mixed decode batch (2 sequences, verify blocks) vs every row alone: lists bitwise.
+  3. prefill chunk split: one chunk vs two (split mid-pool, on the 2-rank cache): pooled cache + ring bitwise, the
+     second chunk's lists == the same rows of the one-chunk run."""
+import argparse
+import functools
+import os
+import statistics
+import sys
+
+import torch
+import triton
+import triton.language as tl
+
+print = functools.partial(print, flush=True)  # noqa: A001
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ext  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--time", action="store_true")
+ap.add_argument("--ctx", default="128,1024", help="timing contexts, K tokens")
+ap.add_argument("--ws-mb", type=int, default=1024, help="timing: idx_select workspace MiB")
+a = ap.parse_args()
+m = ext.load("indexer", ["src/kernels/indexer/indexer.cu"], log=os.environ.get("G53_BUILD_LOG"))
+dev = "cuda"
+torch.manual_seed(0)
+FAIL = []
+TOP, LD, PAGE = 512, 2056, 8448
+PERM = torch.tensor(m.perm(), device=dev)  # byte position of each dim: natural = mma[..., PERM]
+INV = torch.argsort(PERM)  # dim at each byte position: mma = natural[..., INV]
+
+
+def same(name, x, y):
+    eq = torch.equal(x, y)
+    if not eq:
+        FAIL.append(name)
+        bad = (x != y).nonzero()
+        print(f"  FAIL {name}: {int((x != y).sum())} differ, first {bad[:4].tolist()}")
+    else:
+        print(f"  ok   {name}")
+    return eq
+
+
+# ---- upstream Triton kernels (vllm main @1b9e16f glm5next/nvidia/ops/kpool_compress.py, verbatim) ---------------------
+@triton.jit
+def pack_ue8m0_x4(scale):  # stub: only in the MX_SCALE (SM100) branch, never compiled here
+    return scale.to(tl.int32)
+
+
+@triton.jit
+def _hadamard128_stage(x, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
+    x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
+    x3 = tl.trans(x3, 0, 2, 1)
+    a, b = tl.split(x3)
+    x3 = tl.join(a + b, a - b)
+    x3 = tl.trans(x3, 0, 2, 1)
+    return tl.reshape(x3, (128,))
+
+
+@triton.jit
+def _hadamard128(x):
+    x = _hadamard128_stage(x, 64, 1)
+    x = _hadamard128_stage(x, 32, 2)
+    x = _hadamard128_stage(x, 16, 4)
+    x = _hadamard128_stage(x, 8, 8)
+    x = _hadamard128_stage(x, 4, 16)
+    x = _hadamard128_stage(x, 2, 32)
+    x = _hadamard128_stage(x, 1, 64)
+    return x * 0.08838834764831845  # 1/sqrt(128)
+
+
+@triton.jit
+def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
+    x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
+    x3 = tl.trans(x3, 0, 2, 1)
+    a, b = tl.split(x3)
+    x3 = tl.join(a + b, a - b)
+    x3 = tl.trans(x3, 0, 2, 1)
+    return tl.reshape(x3, (N,))
+
+
+@triton.jit
+def _fwht_quant_kernel(q_ptr, qout_ptr, sout_ptr, n_rows, BLOCK_R: tl.constexpr):
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    rmask = rows < n_rows
+    offs = tl.arange(0, 128)
+    x = tl.load(q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
+    N: tl.constexpr = BLOCK_R * 128
+    x = tl.reshape(x, (N,))
+    x = _fwht_stage(x, N, BLOCK_R * 64, 1)
+    x = _fwht_stage(x, N, BLOCK_R * 32, 2)
+    x = _fwht_stage(x, N, BLOCK_R * 16, 4)
+    x = _fwht_stage(x, N, BLOCK_R * 8, 8)
+    x = _fwht_stage(x, N, BLOCK_R * 4, 16)
+    x = _fwht_stage(x, N, BLOCK_R * 2, 32)
+    x = _fwht_stage(x, N, BLOCK_R, 64)
+    x = x * 0.08838834764831845  # 1/sqrt(128), exact in fp32
+    x = x.to(tl.bfloat16).to(tl.float32)
+    x = tl.reshape(x, (BLOCK_R, 128))
+    absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
+    scale = tl.exp2(tl.ceil(tl.log2(absmax * (1.0 / 448.0))))
+    y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0)
+    tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
+    tl.store(sout_ptr + rows, scale, mask=rmask)
+
+
+@triton.jit
+def _kpool_softmax_rotate_write_cache_kernel(
+    buf_fp8_ptr, buf_fp32_ptr, slot_k_ptr, slot_score_ptr, ape_ptr, loc_ptr, write_mask_ptr, compressed_k_ptr,
+    compressed_scale_ptr, slot_k_stride_0, slot_k_stride_1, slot_score_stride_0, slot_score_stride_1, ape_stride_0,
+    PAGE_SIZE: tl.constexpr, BUF_NUMEL_PER_PAGE: tl.constexpr, POOL_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr,
+    S_OFFSET_NBYTES_IN_PAGE: tl.constexpr, ROUND_SCALE: tl.constexpr, MX_SCALE: tl.constexpr,
+    HAS_WRITE_MASK: tl.constexpr, RETURN_COMPRESSED: tl.constexpr, WRITE_CACHE: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    do_write = True
+    if HAS_WRITE_MASK:
+        do_write = tl.load(write_mask_ptr + row)
+    offs = tl.arange(0, BLOCK_D)
+    mask = (offs < HEAD_DIM) & do_write
+    max_score = tl.full((BLOCK_D,), -float("inf"), tl.float32)
+    for slot in tl.static_range(0, POOL_SIZE):
+        score = tl.load(slot_score_ptr + row * slot_score_stride_0 + slot * slot_score_stride_1 + offs, mask=mask,
+                        other=0.0).to(tl.float32)
+        score += tl.load(ape_ptr + slot * ape_stride_0 + offs, mask=mask, other=0.0).to(tl.float32)
+        max_score = tl.maximum(max_score, score)
+    acc = tl.full((BLOCK_D,), 0.0, tl.float32)
+    denom = tl.full((BLOCK_D,), 0.0, tl.float32)
+    for slot in tl.static_range(0, POOL_SIZE):
+        score = tl.load(slot_score_ptr + row * slot_score_stride_0 + slot * slot_score_stride_1 + offs, mask=mask,
+                        other=0.0).to(tl.float32)
+        score += tl.load(ape_ptr + slot * ape_stride_0 + offs, mask=mask, other=0.0).to(tl.float32)
+        prob = tl.exp(score - max_score)
+        denom += prob
+        k = tl.load(slot_k_ptr + row * slot_k_stride_0 + slot * slot_k_stride_1 + offs, mask=mask,
+                    other=0.0).to(tl.float32)
+        acc += k * prob
+    x = acc / denom
+    x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
+    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
+    fp8_max = 448.0
+    fp8_max_inv = 1.0 / fp8_max
+    absmax = tl.max(tl.abs(x), axis=0)
+    absmax = tl.maximum(absmax, 1e-4)
+    if ROUND_SCALE:
+        scale = tl.exp2(tl.ceil(tl.log2(absmax * fp8_max_inv)))
+    else:
+        scale = absmax * fp8_max_inv
+    quantized = x / scale
+    quantized = tl.minimum(tl.maximum(quantized, -fp8_max), fp8_max)
+    if WRITE_CACHE:
+        loc = tl.load(loc_ptr + row, mask=do_write, other=0)
+        loc_page_index = loc // PAGE_SIZE
+        loc_token_offset_in_page = loc % PAGE_SIZE
+        out_k_offsets = loc_page_index * BUF_NUMEL_PER_PAGE + loc_token_offset_in_page * HEAD_DIM + offs
+        out_s_offset = (loc_page_index * BUF_NUMEL_PER_PAGE // 4 + S_OFFSET_NBYTES_IN_PAGE // 4
+                        + loc_token_offset_in_page)
+        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
+        if MX_SCALE:
+            tl.store(buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset, pack_ue8m0_x4(scale), mask=do_write)
+        else:
+            tl.store(buf_fp32_ptr + out_s_offset, scale, mask=do_write)
+    if RETURN_COMPRESSED:
+        tl.store(compressed_k_ptr + row * HEAD_DIM + offs, quantized, mask=offs < HEAD_DIM)
+        tl.store(compressed_scale_ptr + row, scale)
+
+
+def tri_query(q, w):  # q [M,32,128] bf16, w [M,32] fp32 → q8 [M,32,128] u8 natural, scale, wq (as the Indexer)
+    n = q.shape[0] * 32
+    q8 = torch.empty(n, 128, dtype=torch.float8_e4m3fn, device=dev)
+    sc = torch.empty(n, 1, dtype=torch.float32, device=dev)
+    _fwht_quant_kernel[(triton.cdiv(n, 32),)](q.reshape(n, 128), q8, sc, n, BLOCK_R=32, num_warps=2)
+    # common/attention.py _fused_indexer_weight_scale: (w · q_scale) · softmax_scale · n_head^-½
+    wq = (w.unsqueeze(-1) * sc.view(-1, 32, 1) * (128 ** -0.5 * 32 ** -0.5)).squeeze(-1)
+    return q8.view(torch.uint8).view(-1, 32, 128), sc.view(-1, 32), wq
+
+
+def tri_pool(kn, gate, ape):  # kn, gate [4G,128] bf16 → cache [pages, 8448] u8 (natural byte order)
+    G = kn.shape[0] // 4
+    cache = torch.zeros(triton.cdiv(G, 64), PAGE, dtype=torch.uint8, device=dev)
+    loc = torch.arange(G, dtype=torch.int64, device=dev)
+    sk, ss = kn.view(G, 4, 128), gate.view(G, 4, 128)
+    _kpool_softmax_rotate_write_cache_kernel[(G,)](
+        cache.view(torch.float8_e4m3fn), cache.view(torch.float32), sk, ss, ape, loc, loc, loc, loc,
+        sk.stride(0), sk.stride(1), ss.stride(0), ss.stride(1), ape.stride(0), PAGE_SIZE=64, BUF_NUMEL_PER_PAGE=PAGE,
+        POOL_SIZE=4, HEAD_DIM=128, S_OFFSET_NBYTES_IN_PAGE=64 * 128, ROUND_SCALE=True, MX_SCALE=False,
+        HAS_WRITE_MASK=False, RETURN_COMPRESSED=False, WRITE_CACHE=True, BLOCK_D=128, num_warps=4)
+    return cache
+
+
+# ---- helpers ----------------------------------------------------------------------------------------------------------
+def local_count(U, rank, nrank):
+    P, rem = U >> 6, U & 63
+    return 64 * ((P - rank + nrank - 1) // nrank if P > rank else 0) + (rem if P % nrank == rank else 0)
+
+
+def new_cache(nrank, rank, slots, pools):
+    pages = (local_count(pools, rank, nrank) + 63) // 64 + 1
+    return (torch.zeros(slots, pages, PAGE, dtype=torch.uint8, device=dev),
+            torch.zeros(slots, 16, 2, 128, dtype=torch.bfloat16, device=dev))
+
+
+def global_pools(caches, slot, U):
+    """pool records [U, 132] (natural byte order: 128 key bytes, 4 scale bytes) from the rank caches"""
+    nrank = len(caches)
+    g = torch.arange(U, device=dev)
+    rank, lg = (g >> 6) % nrank, (((g >> 6) // nrank) << 6) | (g & 63)
+    out = torch.empty(U, 132, dtype=torch.uint8, device=dev)
+    for r, (pl, _) in enumerate(caches):
+        sel = rank == r
+        rec = pl[slot].view(-1, PAGE)
+        keys = rec[:, :8192].reshape(-1, 128)[:, PERM]  # local pool → natural dims
+        scl = rec[:, 8192:].reshape(-1, 4)
+        out[sel, :128] = keys[lg[sel]]
+        out[sel, 128:] = scl[lg[sel]]
+    return out
+
+
+def seqs_t(rows):  # [(slot, pos0, row0, n)]
+    return torch.tensor(rows, dtype=torch.int32, device=dev).view(-1, 4)
+
+
+def okey(L):
+    f = torch.where(L == 0, torch.zeros_like(L), L)
+    u = f.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(u >= 0x80000000, (~u) & 0xFFFFFFFF, u | 0x80000000)
+
+
+def ref_list(Lrow, p):
+    """token list [LD] and count of a row at position p from its scores at global pool index (torch top-k)"""
+    U = (p + 1) // 4
+    out = torch.full((LD,), -1, dtype=torch.int32, device=dev)
+    if U <= TOP:
+        out[: p + 1] = torch.arange(p + 1, device=dev, dtype=torch.int32)
+        return out, p + 1
+    g = torch.arange(U, device=dev, dtype=torch.int64)
+    k64 = (okey(Lrow[:U]) << 32) | ((~g) & 0xFFFFFFFF)
+    k64 = k64 ^ torch.iinfo(torch.int64).min  # unsigned order in int64
+    sel = torch.sort(g[torch.topk(k64, TOP).indices]).values
+    tok = (4 * sel[:, None] + torch.arange(4, device=dev)).reshape(-1)
+    tail = torch.arange(4 * U, p + 1, device=dev)
+    allt = torch.cat([tok, tail]).to(torch.int32)
+    out[: allt.numel()] = allt
+    return out, allt.numel()
+
+
+def run_lists(caches, q8, wq, seqs, max_pos, prefill, ws):
+    cands = [m.select(q8, wq, seqs, max_pos, prefill, pl, rg, r, len(caches), ws) for r, (pl, rg) in enumerate(caches)]
+    return m.merge(torch.stack(cands).contiguous(), seqs)
+
+
+def rand_w():
+    return [(torch.randn(32, 4096, device=dev) * 0.02).bfloat16(), (1 + 0.1 * torch.randn(128, device=dev)).bfloat16(),
+            (0.1 * torch.randn(128, device=dev)).bfloat16(), (0.5 * torch.randn(4, 128, device=dev)).bfloat16()]
+
+
+def e4m3f(b):
+    return b.view(torch.float8_e4m3fn).to(torch.float32)
+
+
+# ---- checks -------------------------------------------------------------------------------------------------------------
+def checks():
+    W = rand_w()
+    T, T2, split = 24000, 9000, 13001  # sequence A (slot 0), sequence C (slot 1); A's 2-chunk split (mid-pool)
+    kraw = [torch.randn(T, 128, device=dev).bfloat16(), torch.randn(T2, 128, device=dev).bfloat16()]
+    gate = [(2 * torch.randn(T, 128, device=dev)).bfloat16(), (2 * torch.randn(T2, 128, device=dev)).bfloat16()]
+    one = [new_cache(1, 0, 2, T // 4)]
+    two = [new_cache(2, r, 2, T // 4) for r in (0, 1)]
+    two1 = [new_cache(2, r, 2, T // 4) for r in (0, 1)]  # A in one chunk on the split cache (check 3)
+    for s, n in ((0, T), (1, T2)):
+        m.kpool(kraw[s], gate[s], seqs_t([s, 0, 0, n]), W, one[0][0], one[0][1], 0, 1)
+        for r in (0, 1):
+            m.kpool(kraw[s], gate[s], seqs_t([s, 0, 0, n]), W, two1[r][0], two1[r][1], r, 2)
+            if s == 1:
+                m.kpool(kraw[s], gate[s], seqs_t([s, 0, 0, n]), W, two[r][0], two[r][1], r, 2)
+    for r in (0, 1):  # A in two chunks: [0, split), [split, T)
+        m.kpool(kraw[0][:split].contiguous(), gate[0][:split].contiguous(), seqs_t([0, 0, 0, split]), W, two[r][0],
+                two[r][1], r, 2)
+        m.kpool(kraw[0][split:].contiguous(), gate[0][split:].contiguous(), seqs_t([0, split, 0, T - split]), W,
+                two[r][0], two[r][1], r, 2)
+    torch.cuda.synchronize()
+
+    print("[1] exactness vs upstream kernels and torch")
+    kn = m.knorm(kraw[0], W)
+    ln = torch.nn.functional.layer_norm(kraw[0].float(), (128,), W[1].float(), W[2].float(), 1e-6).bfloat16()
+    print(f"  info LayerNorm (fixed order) vs torch F.layer_norm: {int((kn != ln).sum())} of {kn.numel()} bf16 differ")
+    ref = tri_pool(kn, gate[0], W[3])
+    U = T // 4
+    refrec = torch.cat([ref[:, :8192].reshape(-1, 128)[:U], ref[:, 8192:].reshape(-1, 4)[:U]], 1)
+    same("pooled keys + scales (1 rank) == upstream Triton", global_pools(one, 0, U), refrec)
+    same("pooled keys + scales (2-rank split, 2 chunks) == upstream Triton", global_pools(two, 0, U), refrec)
+
+    # rows: decode / verify / prefill positions of A and C (scores need U > 512: positions ≥ 2051)
+    pos = [T - 1, T - 2, T - 3, T - 4, 5000, 2051, 2047, 12000]
+    M = len(pos)
+    x = torch.randn(M, 4096, device=dev).bfloat16()
+    q = torch.randn(M, 32, 128, device=dev).bfloat16()
+    q[3] = 0  # all-tie row: every score 0 → the lowest 512 pools
+    hw = m.weights(x, W)
+    hwr = x.float() @ W[0].float().t()
+    print(f"  info head weights (fixed fp32 order) vs torch fp32 matmul: max rel "
+          f"{float(((hw - hwr).abs() / hwr.abs().clamp_min(1e-6)).max()):.2e}, bitwise {float((hw == hwr).float().mean()):.3f}")
+    q8, wq = m.query(q, hw)
+    tq8, tsc, twq = tri_query(q, hw)
+    same("query e4m3 rows == upstream Triton", q8[:, :, PERM], tq8)
+    same("scaled head weights == upstream Triton", wq, twq)
+
+    # scores: one rank (global index = local), rows of A one at a time (each its own seq entry)
+    seqs = seqs_t(sum(([0, p, i, 1] for i, p in enumerate(pos)), []))
+    L = m.score(q8, wq, seqs, 0, M, max(pos), one[0][0], one[0][1], 0, 1)
+    recs = global_pools(one, 0, U)
+    k8, ks = e4m3f(recs[:, :128].contiguous()), recs[:, 128:].contiguous().view(torch.float32)[:, 0]
+    qf = e4m3f(q8[:, :, PERM].contiguous())
+    nb, nt, worst = 0, 0, 0.0
+    for i, p in enumerate(pos):
+        Ui = (p + 1) // 4
+        if Ui <= TOP:
+            continue
+        d = torch.einsum("hd,gd->hg", qf[i].double(), k8[:Ui].double())  # exact
+        dst = d.view(32, Ui).float()  # one rounding of the exact dot (MMA probe: see the mma line)
+        e = (wq[i][:, None] * dst.clamp_min(0))  # w_h · relu(d_h), fp32
+        ee = e.view(2, 2, 8, Ui)  # [half][pair (h, h+8)][head in 8][pool] → e(h) = w_h r_h + w_{h+8} r_{h+8}
+        pair = ee[:, 0] + ee[:, 1]  # [half][8][pool]
+        P = pair[:, 0::2] + pair[:, 1::2]  # P_t = e(2t) + e(2t+1)
+        Th = (P[:, 0] + P[:, 1]) + (P[:, 2] + P[:, 3])
+        Lr = (Th[0] + Th[1]) * ks[:Ui]
+        Lk = L[i, :Ui]
+        A = (wq[i].abs()[:, None] * dst.clamp_min(0)).sum(0) * ks[:Ui]  # Σ |terms|: the sum's condition
+        nb += int((Lk == Lr).sum())
+        nt += Ui
+        worst = max(worst, float(((Lk - Lr).abs() / A.clamp_min(1e-30)).max()))
+    print(f"  info scores vs exact e4m3 dots (one rounding) in the head tree: bitwise {nb}/{nt}, "
+          f"max err / Σ|terms| {worst:.2e}")
+    if worst > 1e-4:
+        FAIL.append("scores")
+        print("  FAIL scores beyond fp32 order")
+    d = m.mma_probe(qf[:4, :8].contiguous().to(torch.float8_e4m3fn).view(torch.uint8)[:, :, INV].contiguous(),
+                    k8[:64].view(4, 16, 128).contiguous().to(torch.float8_e4m3fn).view(torch.uint8)[:, :, INV].contiguous())
+    ex = torch.einsum("nhd,ngd->ngh", qf[:4, :8].double(), k8[:64].view(4, 16, 128).double()).float()
+    print(f"  info mma: plain == block-scaled {bool(torch.equal(d[:, 0], d[:, 1]))}, keys-as-A == q-as-A "
+          f"{bool(torch.equal(d[:, 0], d[:, 2]))}, == one rounding of the exact dot {bool(torch.equal(d[:, 0], ex))}")
+
+    # selection: torch top-512 of the engine's scores; 1 rank, 2-rank split + merge; dense and sampled
+    tref = [ref_list(L[i], p) for i, p in enumerate(pos)]
+    ridx = torch.stack([t[0] for t in tref])
+    rcnt = torch.tensor([t[1] for t in tref], dtype=torch.int32, device=dev)
+    ws = torch.empty(m.ws_bytes(M, max(pos), 1, True) * 2 + (64 << 20), dtype=torch.uint8, device=dev)
+    for path, name in ((0, "dense"), (1, "sampled st 4")):
+        m.force_path(path, 4)
+        for cs, nm in ((one, "1 rank"), (two, "2-rank split + merge")):
+            idx, cnt = run_lists(cs, q8, wq, seqs, max(pos), True, ws)
+            same(f"lists {nm}, {name} == torch top-512 + tail", idx, ridx)
+            same(f"counts {nm}, {name}", cnt, rcnt)
+    m.force_path(-1, 0)
+    print(f"  info tie row (q = 0): first pools {ridx[3, :8].tolist()}")
+
+    print("[2] batch invariance: a mixed decode batch vs every row alone")
+    # verify block of 5 rows of A at T-5 … T-1, 3 rows of C at T2-3 … T2-1, one decode row of A at 7000 (slot 0)
+    rows = [(0, T - 5 + i) for i in range(5)] + [(1, T2 - 3 + i) for i in range(3)] + [(0, 7000)]
+    Mb = len(rows)
+    qb = torch.randn(Mb, 32, 128, device=dev).bfloat16()
+    q8b, wqb = m.query(qb, m.weights(torch.randn(Mb, 4096, device=dev).bfloat16(), W))
+    sb = seqs_t([0, T - 5, 0, 5, 1, T2 - 3, 5, 3, 0, 7000, 8, 1])
+    wsb = torch.empty(m.ws_bytes(Mb, T, 2, False), dtype=torch.uint8, device=dev)
+    ib, cb = run_lists(two1, q8b, wqb, sb, T - 1, False, wsb)
+    alone = []
+    for i, (s, p) in enumerate(rows):
+        ia, ca = run_lists(two1, q8b[i:i + 1].contiguous(), wqb[i:i + 1].contiguous(), seqs_t([s, p, 0, 1]), p, False,
+                           wsb)
+        alone.append((ia, ca))
+    xh = torch.randn(100, 4096, device=dev).bfloat16()
+    same("head weights M 100 (prefill tile) == M 8 (decode kernel)", m.weights(xh, W)[:8], m.weights(xh[:8].contiguous(), W))
+    same("lists batched == alone", ib, torch.cat([x[0] for x in alone]))
+    same("counts batched == alone", cb, torch.cat([x[1] for x in alone]))
+
+    print("[3] prefill chunk split")
+    for r in (0, 1):
+        same(f"rank {r} pooled cache, 2 chunks == 1 chunk", two[r][0][0], two1[r][0][0])
+        same(f"rank {r} ring, 2 chunks == 1 chunk", two[r][1][0], two1[r][1][0])
+    n2 = T - split
+    qc = torch.randn(n2, 32, 128, device=dev).bfloat16()
+    q8c, wqc = m.query(qc, m.weights(torch.randn(n2, 4096, device=dev).bfloat16(), W))
+    wsc = torch.empty(512 << 20, dtype=torch.uint8, device=dev)
+    i1, c1 = run_lists(two1, q8c, wqc, seqs_t([0, split, 0, n2]), T - 1, True, wsc)  # all rows in one call
+    h = n2 // 2  # the chunk's rows in two calls (as two smaller chunks would)
+    ia, ca = run_lists(two1, q8c[:h].contiguous(), wqc[:h].contiguous(), seqs_t([0, split, 0, h]), split + h - 1, True,
+                       wsc)
+    ib2, cb2 = run_lists(two1, q8c[h:].contiguous(), wqc[h:].contiguous(), seqs_t([0, split + h, 0, n2 - h]), T - 1,
+                         True, wsc)
+    same("chunk lists, one call == two calls", i1, torch.cat([ia, ib2]))
+    same("chunk counts, one call == two calls", c1, torch.cat([ca, cb2]))
+
+
+# ---- timing ---------------------------------------------------------------------------------------------------------------
+BW, TF = 273e9, 204e12  # LPDDR5X peak; e4m3 mma.sync peak (HY4's measurement on GB10)
+
+
+def timed(fn, n=5):
+    flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
+    fn()
+    ts = []
+    for _ in range(n):
+        flush.zero_()
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record()
+        fn()
+        e1.record()
+        torch.cuda.synchronize()
+        ts.append(e0.elapsed_time(e1))
+    return statistics.median(ts)
+
+
+def rand_cache(slots, pools, rank, nrank):
+    pl, rg = new_cache(nrank, rank, slots, pools)
+    keys = (torch.randn(slots, pl.shape[1], 8192, device=dev) * 64).clamp(-448, 448).to(torch.float8_e4m3fn)
+    pl[:, :, :8192] = keys.view(torch.uint8)
+    sc = torch.exp2(torch.randint(-10, -4, (slots, pl.shape[1], 64), device=dev).float())
+    pl[:, :, 8192:] = sc.view(torch.uint8).view(slots, pl.shape[1], 256)
+    return pl, rg
+
+
+def timing():
+    W = rand_w()
+    ws = torch.empty(a.ws_mb << 20, dtype=torch.uint8, device=dev)
+    print("[time] per rank (rank 0 of 2), ms (median of 5, L2 flushed) vs floor = max(bytes / 273 GB/s, FLOPs / 204 TFLOPS)")
+    for M in (1, 64, 4096):
+        x = torch.randn(M, 4096, device=dev).bfloat16()
+        q = torch.randn(M, 32, 128, device=dev).bfloat16()
+        kr, gt = torch.randn(M, 128, device=dev).bfloat16(), torch.randn(M, 128, device=dev).bfloat16()
+        hw = m.weights(x, W)
+        pl, rg = new_cache(2, 0, 1, 8192)
+        sq = seqs_t([0, 16384, 0, M])
+        tw = timed(lambda: m.weights(x, W))
+        tq = timed(lambda: m.query(q, hw))
+        tp = timed(lambda: m.kpool(kr, gt, sq, W, pl, rg, 0, 2))
+        fb = (M * 4096 * 2 + 32 * 4096 * 2) / BW * 1e3
+        print(f"  prep M {M:5d}: weights {tw:.4f} (floor {fb:.4f}) · query {tq:.4f} · kpool {tp:.4f} ms")
+    for ck in (int(c) for c in a.ctx.split(",")):
+        C = ck * 1024
+        U = C // 4
+        nloc = local_count(U, 0, 2)
+        cases = [("decode M 1", 1, 1, False), ("mid M 64 (4 seq × 16)", 4, 16, False), ("prefill 4096", 1, 4096, True)]
+        for name, nseq, n, pf in cases:
+            caches = [rand_cache(nseq, U, r, 2) for r in (0, 1)]
+            M = nseq * n
+            rows = sum(([s, C - n, s * n, n] for s in range(nseq)), [])
+            seqs = seqs_t(rows)
+            q8, wq = m.query(torch.randn(M, 32, 128, device=dev).bfloat16(),
+                             m.weights(torch.randn(M, 4096, device=dev).bfloat16(), W))
+            need = m.ws_bytes(M, C - 1, 2, pf)
+            passes = -(-need // ws.numel())
+            pl, rg = caches[0]
+            c1 = m.select(q8, wq, seqs, C - 1, pf, caches[1][0], caches[1][1], 1, 2, ws)
+            t_sel = timed(lambda: m.select(q8, wq, seqs, C - 1, pf, pl, rg, 0, 2, ws))
+            c0 = m.select(q8, wq, seqs, C - 1, pf, pl, rg, 0, 2, ws)
+            cs = torch.stack([c0, c1]).contiguous()
+            t_mrg = timed(lambda: m.merge(cs, seqs))
+            t_sc = None
+            if not pf:  # the score kernel alone (dense scores into a preallocated buffer)
+                Ls = torch.empty(M, m.ws_bytes(1, C - 1, 2, False) // 4, dtype=torch.float32, device=dev)
+                t_sc = timed(lambda: m.score_into(Ls, q8, wq, seqs, C - 1, pl, rg, 0, 2))
+                del Ls
+            # floor: this rank's keys of every sequence (+ q8, wq), the rows' MMA work (pools each row sees)
+            pools_row = [local_count((C - n + i + 1) // 4, 0, 2) for i in range(n)]
+            flops = nseq * sum(pools_row) * 32 * 128 * 2
+            byts = nseq * nloc * 132 + M * (4096 + 128)
+            fl = max(byts / BW, flops / TF) * 1e3
+            sc = f" (score {t_sc:.3f})" if t_sc is not None else ""
+            print(f"  {ck:5d}K {name:22s}: select {t_sel:8.3f}{sc} + merge {t_mrg:.3f} ms · floor {fl:8.3f} ms "
+                  f"({'mem' if byts / BW >= flops / TF else 'mma'}; {byts / 1e6:.1f} MB, {flops / 1e9:.1f} GFLOP)"
+                  f" · ratio {(t_sel + t_mrg) / fl:.2f}" + (f" · {passes} passes" if passes > 1 else ""))
+            del caches, cs, c0, c1
+            torch.cuda.empty_cache()
+
+
+if a.time:
+    timing()
+else:
+    checks()
+    print(f"[indexer] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all checks passed'}")
+    sys.exit(1 if FAIL else 0)

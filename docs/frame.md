@@ -5,6 +5,72 @@ structure — step graphs, side streams, prefetch windows, prefill lanes, concur
 staged debugging — is `engine/src/core/` and is never rewritten per model. None of it changes a kernel, an operand or a
 stream's launch order: a patch that moves work onto it stays bitwise equal to the eager base (patch_check).
 
+## The model's layer program (core/program.h) — the default from GLM-5.3-Flash on
+The model writes per layer kind an op table in the reference's order (the eager order: it defines the bits) instead of
+wiring the scheduling by hand; `Program` derives the plans below from it. `step()` still validates rows, builds the
+step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, mode), &graphs, key, cap)`.
+
+- Buffers: `buf(name, ptr, row_bytes, persist, per_layer)` — logical ids; row-indexed activations, or row_bytes 0 (a
+  cache, a state: one whole). Ops conflict when one writes what the other reads or writes (on intersecting rows); name
+  disjoint regions (a ring's step rows vs its older rows) as different buffers.
+- `POp`: `run(PCtx)` (stream, sid for per-stream workspaces, layer, rows [r0, r0 + n), lane, rank), `reads` / `writes`,
+  `rows` (kRep replicated per row · kHeads this rank's heads, row-wise · kCols a partial for the collective after it ·
+  kWhole one call over all rows), `causal`, `coll` (kAllReduce in place on a buffer · kGather row pieces · kCustom a
+  call returning a ticket; `window` = its prefetch budget), `weights(layer)`, and the placement hints: `side`,
+  `side_rows`, `early`, `stream`, `gate` (a patch id), `pdl(M)`; `sp`, `own_first`, `defer`.
+- `kind(name, ops)`, `pre(ops)` (layer −1), `post(ops)` (layer nlayers), `layers({kind…})`; `init(PComm*, main, l2pf
+  defaults)`; `plan(M, PMode)` (cached; sync mode → eager), `exec(plan[, part])`, `run(plan, GraphCache*, key, cap)`,
+  `count` / `describe` / `table()` (TSV per op instance for `tools/floor.py`), `auto_cuts(first, grow)`
+  (G53_GRAPH_SPLIT overrides). Collectives through `PComm` (`CommP` wraps Comm; tests a one-GPU stand-in).
+- Passes (`PMode`, each a patch of the caller; the eager plan is the base, every pass bitwise it):
+  - `sides` (decode / verify; P203–P207, P381 in HY4): a `side` op without a collective forks right after the last call
+    it depends on (RAW / WAR / WAW on the named buffers; its layer's start at the earliest unless `early` — P205's
+    lookups at the step start), joins before the first later call that conflicts, at the latest at its part's end; a
+    join before a programmatic launch on main, or a fork of a programmatic side op onto a stream whose last node is a
+    kernel, takes a `Sides::cut` (no kernel with two programmatic in-edges in a graph). Streams: the hint, else the first free one (up to `nside`).
+  - `l2pf` (P350): before each collective on main, `L2Prefetch::issue` of the weights of the main ops after it up to the
+    second collective after it, inside its part (≤ 16 ranges; the window budget cuts the bytes).
+  - `cuts` (P383): graph parts before the given layers; each part ends with every side stream and prefetch joined.
+  - conc rows (P530): `decode_path()` picks the decode plan for decode-kind steps; a side op also needs M ≤ `side_rows`.
+  - `lanes` (P075 / P260): the table cut into segments at every collective (and SP gather) and every kWhole op; a
+    segment runs lane by lane (each lane a sub-step: `PCtx::lane`), collectives asynchronous (tickets), joined only
+    before the first call touching their rows (`causal`: all earlier rows; kWhole / flat buffers: everything); kWhole
+    ops once over all rows (experts reading their weights once a chunk); `defer` n: the last n lanes after the next
+    kWhole op (P102).
+  - `sp` (P261 / P094, TP2, even lanes): kRep ops with `sp` (no persistent writes) run on this rank's half of each lane;
+    what a non-SP call reads is all-gathered in place right after the run of SP ops that wrote it (one gather of ≤ 5
+    buffers — q_a ‖ kv_a, router ‖ latent — ending a segment, so every lane's front runs before the attentions); a bf16
+    all-reduce read only by SP ops becomes a reduce-scatter (P094: the residual stays SP); `own_first` (P140): a
+    row-wise op reading a gathered buffer runs this rank's rows before the join, the peer's after it.
+- What the table does not derive (the model writes it as a variant table for that mode, the frame schedules it): ops
+  that change operands — P100 a2a (the attention's output side on the row owner with the peer's weights), P136 (the
+  shared expert's both halves on the owner), P078 tp_split (column halves of replicated weights), P141's "no query in a
+  lane with no long row" (a data-dependent skip). Not expressed: ERNIE's lane lead E55_A2A_AHEAD (fronts n lanes ahead:
+  the plan is phase-major, P101's final form), FFN parts of ≤ 8192 rows inside a chunk (kWhole = the whole chunk), SP of
+  per-layer buffers. A side op's collective (P205's Engram all-reduce) is a separate op on main after it.
+
+## Sequence caches (core/cache.h)
+- Kinds on top of kv_pool: `pos_kind(name, row_bytes, layers, ratio)` — positional rows (ratio 1) or pooled rows (one
+  per `ratio` tokens: an indexer's compressed keys); `state_kind(name, bytes, layers, spec_rows | rec_bytes, rec_rows)`
+  — a fixed blob per sequence (a linear-attention state, a conv tail) with `spec_rows` verify pages or a record area.
+  `pos_kind(…, page_rows, split)`: a page table of `page_rows` rows a page (fixed at ready — the VMM ranges never move);
+  `split` 2: page g on rank g % 2 only (a position split), ⌈pages / 2⌉ mapped on both ranks so the pools count alike.
+  GLM: MLA latent rows 1 KiB, `page_rows` 2048 (a page = one 2 MiB pool chunk); indexer keys ratio 4, `page_rows` 64,
+  split 2.
+- `workspace(name, bytes_per_row, rows, streams)`: fixed buffers reserved at load whatever the patch state, one per
+  stream that runs the kernel (the indexer's 1M-key prefill workspace, mHC's rows) — `ws(id, sid)`, `ws_bytes()`.
+- Views kernels receive: `PosView::at(slot, pos)` (each slot's rows contiguous: base + slot·stride), `PageView`
+  (`page(s, g)`, `at(s, pos)`, `own(pos)`), host `row_at(kind, layer, slot, pos)`, `StateView` (`page`, device `cur(s)`
+  = the live page, `after(s, j)` = the page of the state after verify row j), `RecView`.
+- P125: `need(tokens)`, `held(slot)`, `free_chunks()`, `total_chunks()`, `reserve(slots, ends)` (KvFull "KV pool
+  full: …" before anything changed), `reset(slot)` (chunks back, states zeroed, its checkpoints dropped).
+- Speculative rows: `commit(slots, keep)` — page kinds flip the live page to the state after the kept rows (no copy;
+  keep 0 = rollback), record kinds store keep for the model's replay (`flush` hook before a checkpoint).
+- P146: `ckpt_init(n)`, `ckpt_need(q)`, `ckpt_save(slot, k, q)` (the live state pages + the pooled kinds' open rows — a
+  paged kind's whole open page, counted on both ranks, copied by its owner),
+  `ckpt_restore(slot, k, hist)` → q (chunks past q and the slot's later checkpoints back), `ckpt_copy(dst, src, k,
+  hist)` (rows below q copied), `ckpt_drop` — the server's ckpt_* calls one to one.
+
 ## The model's Engine (model/model.{h,cc})
 - `step(ids, pos, slot, seq_start, all_logits, rows)`: validates rows, builds the step's small host arrays, decides the
   scheduling, sends the inputs (`StepInputs`), then one of: `run_graph` (decode path, no taps), `forward_lanes`
@@ -52,8 +118,10 @@ stream's launch order: a patch that moves work onto it stays bitwise equal to th
   `prof_take()`; `sync_mode()` turns the side streams and graphs off.
 
 ## Writing a new model
-1. Weights + layer math in `forward` on the main stream only (eager, M rows). Gate it against the reference.
-2. Decode path: `decode_path` → side streams per sublayer (`Sides`), `GraphCache` with the step key, `StepInputs`.
-3. Prefetch windows: list the next weights per collective, `L2Prefetch::issue`.
-4. Prefill: `Lanes` + async collectives + `sp_gather` for replicated projections.
-5. Drafter forward + `SpecTarget` → `Spec`. Every step is a patch with the eager base kept (patches.def), proven bitwise.
+1. Weights + the op table per layer kind (core/program.h) with each op's reads / writes / rows / collective / weights;
+   caches as kinds (core/cache.h). The eager plan is the forward: gate it against the reference.
+2. Decode path: `decode_path` → `PMode{sides, l2pf, cuts}` → `Program::run` with the step's graph key; `StepInputs`.
+   Mark the side ops (`side`, `pdl`), give side streams their own workspaces (`PCtx::sid`).
+3. Prefill: `Lanes::plan` → `PMode{lanes, sp}`; lane sub-step views per `PCtx::lane`.
+4. Drafter forward + `SpecTarget` → `Spec`; `Caches::commit` in the target's commit. Every pass is a patch with the eager
+   plan kept (patches.def), proven bitwise (patch_check). (Without the table: the pieces below by hand, as before.)

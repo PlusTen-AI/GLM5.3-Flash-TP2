@@ -1,0 +1,152 @@
+// Test binding for the MoE family (engine/src/kernels/moe/): synthetic or real experts packed from checkpoint-layout
+// tensors, forward per step kind, routing outputs, logits, and per-call timing (events, L2 flushed between calls).
+#include <ATen/cuda/CUDAContext.h>
+#include <torch/extension.h>
+
+#include <algorithm>
+#include <map>
+#include <vector>
+
+#include "kernels/moe/moe.h"
+
+namespace mo = glm53f::moe;
+namespace {
+std::map<int, mo::MoeW*> Ws;
+std::map<int, mo::MoeScratch*> Ss;
+int next_h = 1;
+cudaStream_t cur() { return at::cuda::getCurrentCUDAStream(); }
+const uint8_t* u8(const torch::Tensor& t) { return t.data_ptr<uint8_t>(); }
+void chk(const torch::Tensor& t, at::ScalarType dt, std::vector<int64_t> shape) {
+  TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.scalar_type() == dt && t.sizes().vec() == shape, "bad tensor");
+}
+
+int alloc() {
+  Ws[next_h] = mo::moe_alloc();
+  return next_h++;
+}
+void free_(int h) {
+  cudaDeviceSynchronize();
+  mo::moe_free(Ws.at(h));
+  Ws.erase(h);
+}
+// gate/up [E,1024,2048] u8, their scales [E,1024,256] u8 (e4m3), down [E,4096,512], down scales [E,4096,64],
+// globals [E,3] fp32 (gate, up, down) on the host; router [288,4096] bf16, bias [288] fp32
+void pack(int h, torch::Tensor gate, torch::Tensor gate_s, torch::Tensor up, torch::Tensor up_s, torch::Tensor down,
+          torch::Tensor down_s, torch::Tensor glob, torch::Tensor router, torch::Tensor bias) {
+  const int E = mo::kE;
+  chk(gate, torch::kUInt8, {E, mo::kI, mo::kH / 2});
+  chk(up, torch::kUInt8, {E, mo::kI, mo::kH / 2});
+  chk(gate_s, torch::kUInt8, {E, mo::kI, mo::kH / 16});
+  chk(up_s, torch::kUInt8, {E, mo::kI, mo::kH / 16});
+  chk(down, torch::kUInt8, {E, mo::kH, mo::kI / 2});
+  chk(down_s, torch::kUInt8, {E, mo::kH, mo::kI / 16});
+  chk(router, torch::kBFloat16, {E, mo::kH});
+  chk(bias, torch::kFloat32, {E});
+  auto g = glob.to(torch::kCPU).contiguous();
+  const float* gp = g.data_ptr<float>();
+  for (int e = 0; e < E; e++) {
+    mo::ExpertSrc s{};
+    s.gate = u8(gate) + size_t(e) * mo::kI * (mo::kH / 2);
+    s.up = u8(up) + size_t(e) * mo::kI * (mo::kH / 2);
+    s.gate_s = u8(gate_s) + size_t(e) * mo::kI * (mo::kH / 16);
+    s.up_s = u8(up_s) + size_t(e) * mo::kI * (mo::kH / 16);
+    s.down = u8(down) + size_t(e) * mo::kH * (mo::kI / 2);
+    s.down_s = u8(down_s) + size_t(e) * mo::kH * (mo::kI / 16);
+    s.ld_gate = s.ld_up = mo::kH / 2;
+    s.ld_gate_s = s.ld_up_s = mo::kH / 16;
+    s.ld_down = mo::kI / 2;
+    s.ld_down_s = mo::kI / 16;
+    s.g_gate = gp[3 * e];
+    s.g_up = gp[3 * e + 1];
+    s.g_down = gp[3 * e + 2];
+    mo::moe_pack_expert(Ws.at(h), e, s, cur());
+  }
+  mo::moe_set_router(Ws.at(h), reinterpret_cast<const glm53f::bf16*>(router.data_ptr()), bias.data_ptr<float>(), cur());
+}
+
+int scratch(int max_pf) {
+  Ss[next_h] = mo::moe_scratch(max_pf, cur());
+  return next_h++;
+}
+void scratch_free(int h) {
+  cudaDeviceSynchronize();
+  mo::moe_scratch_free(Ss.at(h));
+  Ss.erase(h);
+}
+
+// x [M,4096] bf16 → (out [M,4096], ids [M,8], w [M,8]); shared: optional [M,4096] bf16
+std::vector<torch::Tensor> forward(int h, int sh, int kind, torch::Tensor x, c10::optional<torch::Tensor> shared) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 && x.size(1) == mo::kH && x.is_contiguous());
+  const int M = x.size(0);
+  auto out = torch::empty_like(x);
+  auto ids = torch::empty({M, mo::kTopK}, x.options().dtype(torch::kInt32));
+  auto w = torch::empty({M, mo::kTopK}, x.options().dtype(torch::kFloat32));
+  const glm53f::bf16* sp = nullptr;
+  if (shared) {
+    TORCH_CHECK(shared->sizes() == x.sizes() && shared->is_contiguous() && shared->scalar_type() == torch::kBFloat16);
+    sp = reinterpret_cast<const glm53f::bf16*>(shared->data_ptr());
+  }
+  mo::moe_forward(Ws.at(h), Ss.at(sh), mo::Kind(kind), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH, M,
+                  reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, sp, ids.data_ptr<int>(), w.data_ptr<float>(),
+                  cur());
+  return {out, ids, w};
+}
+torch::Tensor logits(int sh, int M) {
+  auto t = torch::empty({M, mo::kE}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32));
+  cudaMemcpyAsync(t.data_ptr(), mo::moe_last_logits(Ss.at(sh)), size_t(M) * mo::kE * 4, cudaMemcpyDeviceToDevice, cur());
+  return t;
+}
+int distinct(int sh) { return mo::moe_last_distinct(Ss.at(sh), cur()); }
+std::vector<double> pf_prof(int h, int sh, torch::Tensor x) {
+  auto out = torch::empty_like(x);
+  float ms[4];
+  mo::moe_prefill_prof(Ws.at(h), Ss.at(sh), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), x.size(0),
+                       reinterpret_cast<glm53f::bf16*>(out.data_ptr()), ms, cur());
+  return {ms[0], ms[1], ms[2], ms[3]};
+}
+std::vector<double> phases(int sh) {
+  double us[5];
+  mo::moe_last_phases(Ss.at(sh), us, cur());
+  return {us[0], us[1], us[2], us[3], us[4]};
+}
+
+// median ms of `iters` calls, each timed alone with events, a 96 MB write between calls (L2 flushed)
+double time_ms(int h, int sh, int kind, torch::Tensor x, int iters) {
+  const int M = x.size(0);
+  auto out = torch::empty_like(x);
+  auto flush = torch::empty({96 << 20}, x.options().dtype(torch::kUInt8));
+  cudaEvent_t a, b;
+  cudaEventCreate(&a);
+  cudaEventCreate(&b);
+  std::vector<float> ms;
+  for (int i = 0; i < iters + 1; i++) {
+    cudaMemsetAsync(flush.data_ptr(), i & 255, flush.numel(), cur());
+    cudaEventRecord(a, cur());
+    mo::moe_forward(Ws.at(h), Ss.at(sh), mo::Kind(kind), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH, M,
+                    reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, nullptr, nullptr, nullptr, cur());
+    cudaEventRecord(b, cur());
+    cudaEventSynchronize(b);
+    float t = 0;
+    cudaEventElapsedTime(&t, a, b);
+    if (i) ms.push_back(t);  // first call warms up
+  }
+  cudaEventDestroy(a);
+  cudaEventDestroy(b);
+  std::sort(ms.begin(), ms.end());
+  return ms[ms.size() / 2];
+}
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("alloc", &alloc);
+  m.def("free", &free_);
+  m.def("pack", &pack);
+  m.def("scratch", &scratch);
+  m.def("scratch_free", &scratch_free);
+  m.def("forward", &forward, py::arg("h"), py::arg("sh"), py::arg("kind"), py::arg("x"), py::arg("shared") = py::none());
+  m.def("logits", &logits);
+  m.def("distinct", &distinct);
+  m.def("phases", &phases);
+  m.def("pf_prof", &pf_prof);
+  m.def("time_ms", &time_ms);
+}
