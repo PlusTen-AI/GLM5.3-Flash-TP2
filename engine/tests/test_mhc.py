@@ -5,12 +5,12 @@ the checkpoint).
 1. official op (torch fp32, no TF32: vLLM mhc_post_torch / mhc_pre_torch + big_fuse's fused RMSNorm rule, b12x's
    layer-0 pre as upstream's hc_expand + full-fn pre, hc_contract + rms_norm) vs the kernels at M = 5: post + pre (dec rule: mixer on the unrounded
    r; prefill rule: on bf16 R'), layer-0 pre, pre on a stored R, head (+ final norm)
-2. dec / mid batch invariance, two launches (P650 off) and one (P650 mhc_dec1 on): M = 128 batched (workspace
+2. dec / mid batch invariance: M = 128 batched (workspace
    poisoned with NaN first) == the base (one CTA a row) == rows alone (M = 1) == a 64-, 24- and 6-row batch, bitwise
    (R', post, comb, inp), for post + pre, layer-0 pre, pre; post + pre through the row-range entry as 37 + 91 rows
 3. prefill: M = 4096 post + pre and layer-0 pre in one call (base path, and the default P651 + P652) == the base ==
    the row-range entry on rows 0 … 999 then 1000 … 4095 of the same buffers (absolute workspace rows / tickets), bitwise
-4. µs per call vs floor (bytes): post + pre dec M = 1 / 6 / 24 (c = 4: 4 × 6) / 64, P650 off / on (mixers in turn, more
+4. µs per call vs floor (bytes): post + pre dec M = 1 / 6 / 24 (c = 4: 4 × 6) / 64 (mixers in turn, more
    fn than L2, back to back); prefill M = 4096, base path / P651 + P652"""
 import argparse
 import os
@@ -162,22 +162,19 @@ for what, name, (h, _) in ((1, "post + pre", mixers[0]), (2, "layer-0 pre", (h0,
     m.force_base(True)
     bas = run(what, 0, h, out, R, post, comb)
     m.force_base(False)
-    for dec1 in (False, True):
-        m.set_patch("mhc_dec1", dec1)
-        m.poison()
-        big = run(what, 0, h, out, R, post, comb)
-        ok = all(same(x, y) for x, y in zip(big, bas))
-        ok64 = all(same(x, y[:n]) for n in (64, 24, 6) for x, y in zip(run(what, 0, h, out[:n], R[:n], post[:n], comb[:n]), big))
-        ok1 = True
-        for row in (0, 37, 127):
-            one = run(what, 0, h, out[row:row + 1], R[row:row + 1], post[row:row + 1], comb[row:row + 1])
-            ok1 &= all(same(x, y[row:row + 1]) for x, y in zip(one, big))
-        okr = what != 1 or all(same(x, y) for x, y in zip(m.run_rows(1, 0, h, out, R, post, comb, [0, 37, 37, 91]), big))
-        finite = all(bool(torch.isfinite(t.float()).all()) for t in big)
-        check(ok and ok64 and ok1 and okr and finite,
-              f"dec {name}, P650 {'on ' if dec1 else 'off'}: M 128 (poisoned ws) == base {ok} · == 64 / 24 / 6-row {ok64} · "
-              f"== rows alone {ok1} · rows entry 37 + 91 {okr}")
-m.set_patch("mhc_dec1", False)
+    m.poison()
+    big = run(what, 0, h, out, R, post, comb)
+    ok = all(same(x, y) for x, y in zip(big, bas))
+    ok64 = all(same(x, y[:n]) for n in (64, 24, 6) for x, y in zip(run(what, 0, h, out[:n], R[:n], post[:n], comb[:n]), big))
+    ok1 = True
+    for row in (0, 37, 127):
+        one = run(what, 0, h, out[row:row + 1], R[row:row + 1], post[row:row + 1], comb[row:row + 1])
+        ok1 &= all(same(x, y[row:row + 1]) for x, y in zip(one, big))
+    okr = what != 1 or all(same(x, y) for x, y in zip(m.run_rows(1, 0, h, out, R, post, comb, [0, 37, 37, 91]), big))
+    finite = all(bool(torch.isfinite(t.float()).all()) for t in big)
+    check(ok and ok64 and ok1 and okr and finite,
+          f"dec {name}: M 128 (poisoned ws) == base {ok} · == 64 / 24 / 6-row {ok64} · "
+          f"== rows alone {ok1} · rows entry 37 + 91 {okr}")
 
 # ---- 3. prefill: one call == base == row ranges ------------------------------------------------------------------------
 PF = [("base path", False), ("P651 + P652", True)]
@@ -212,12 +209,8 @@ if not a.skip_time:
     for M in (1, 6, 24, 64):  # decode · verify · c = 4 verify (4 × 6) · mid
         out, R, post, comb = inputs(M, 4)
         floor = (FN + M * (2 * D * 2 + 2 * H * 2 + 2 * 80)) / BW
-        t = []
-        for dec1 in (False, True):
-            m.set_patch("mhc_dec1", dec1)
-            t.append(statistics.median(m.bench(1, 0, hs, out, R, post, comb, 9)))
-        m.set_patch("mhc_dec1", False)
-        print(f"[time] dec M {M:3d}: {t[0]:6.2f} µs · P650 {t[1]:6.2f} µs · floor {floor:5.2f} µs")
+        us = statistics.median(m.bench(1, 0, hs, out, R, post, comb, 9))
+        print(f"[time] dec M {M:3d}: {us:6.2f} µs · floor {floor:5.2f} µs (×{us / floor:.2f})")
     M = 4096
     out, R, post, comb = inputs(M, 4)
     floor = (FN + M * (2 * D * 2 + 2 * H * 2 + 2 * 80)) / BW

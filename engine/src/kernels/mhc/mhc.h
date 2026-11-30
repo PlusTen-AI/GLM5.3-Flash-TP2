@@ -72,9 +72,7 @@
 //            L2 (ticket), 4 rows a collapse pass (P072, P106). pre / layer-0 pre: k_chunk over blocks of 16 rows
 //            + k_rows (P051; once a forward).
 // head       one CTA a row (once a forward).
-// patches (patches.def 650–652; each bitwise the base above):
-// P650 (off) dec kind, M ≤ 128: k_dec1 — k_chunk's grid in one launch, the last min(M, 64) CTAs to arrive finish the
-//            rows (k_rows' row_finish) once all 64 arrived (an arrival counter a call, +64 a call, never reset)
+// patches (patches.def 651–652; each bitwise the base above):
 // P651       prefill post + pre and layer-0 pre: k_pf2 — k_pf's work with a 9th warp taking the tickets (named
 //            barriers; the block loop never waits on the fence / atomic) and 4 blocks a CTA (G53_MHC_PF_NB 2 / 4)
 // P652       with P651: a finished full aligned block's partial lines discarded from L2 once read (no write-back)

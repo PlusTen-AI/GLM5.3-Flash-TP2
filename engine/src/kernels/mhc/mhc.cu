@@ -4,7 +4,6 @@
 // reduction), so all schedules give the base's bits within a Kind (tests/test_mhc.py).
 #include "kernels/mhc/mhc.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -45,9 +44,7 @@ static_assert(kOut <= 32, "a lane a partial row");
 float* g_ws = nullptr;        // chunk partials (ws_off)
 int g_rows = 0;
 unsigned* g_cnt = nullptr;    // k_pf tickets, at a block's first absolute row (0 between calls)
-unsigned* g_ep = nullptr;     // k_dec1 arrival counters, at a call's first absolute row (+64 a call, never reset)
 bool g_base = false;
-bool g_dec1_ok = false;      // k_dec1's grid fits one wave with room (reserve)
 int g_pf_nb = 4;              // P651: row blocks a CTA (G53_MHC_PF_NB 2 / 4)
 
 __host__ __device__ __forceinline__ size_t ws_off(int c, int m) {
@@ -232,7 +229,6 @@ struct Args {
   bf16* inp;         // [M][4096]
   float* ws;         // chunk partials (ws_off of the absolute row wr0 + m)
   unsigned* cnt;     // k_pf tickets (at the absolute row of a block's first row)
-  unsigned* ep;      // k_dec1 arrival counters (at wr0)
   int M;
   int wr0;           // the absolute row of the call's row 0 (workspace rows, tickets); the pointers above are at it
 };
@@ -489,7 +485,7 @@ __device__ __forceinline__ void load_wts(const Args& a, Wts& t) {
   }
 }
 
-// one row's finish (k_rows' CTA, k_dec1's finishers; kNT threads): the 64 partials folded in chunk order, the
+// one row's finish (k_rows' CTA; kNT threads): the 64 partials folded in chunk order, the
 // coefficients on warp 8, pre + the collapse on warps 0–7. part: 64 × 25 floats, vmix / red: shared.
 template <int MODE>
 __device__ __forceinline__ void row_finish(const Args& a, int m, const Wts& t, float* part, float* vmix, float* red) {
@@ -550,89 +546,6 @@ __global__ void __launch_bounds__(kNT) k_rows(Args a) {
   griddep_wait();
   griddep_launch();  // the next kernel's prologue (its fn / weight copies) under this finish
   row_finish<MODE>(a, blockIdx.x, t, part, vmix, red);
-}
-
-// ---- dec / mid in one launch (P650 mhc_dec1; M ≤ 128): k_chunk's 64 chunk CTAs over all rows, then the last
-// F = min(M, 64) CTAs to arrive finish the rows — finisher i (arrival 64 − F + i) rows i, i + F, … with k_rows' finish
-// (row_finish), once all 64 have arrived (an arrival counter a call: +64 a call, never reset; the last arrival never
-// waits). The waiting finishers spin only on CTAs of the same one-wave grid that already passed griddepcontrol.wait or
-// are yet to be scheduled — the dependents launch only after every CTA has triggered or exited, so they cannot hold
-// the slots those need. Same chains, same finish: bitwise the two launches (k_chunk + k_rows).
-__device__ __forceinline__ unsigned ld_acquire(const unsigned* p) {
-  unsigned v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
-  return v;
-}
-
-template <int MODE, int R>
-__global__ void __launch_bounds__(kNT, 2) k_dec1(Args a) {
-  __shared__ __align__(128) uint8_t W[kWBytes];   // the chunk's fn (MODE 2: 6 KB used)
-  __shared__ __align__(16) float xs[kPass][kXs];  // x_q of a pass's rows; in the finish: the row's 64 × 25 partials
-  __shared__ __align__(8) uint64_t bar;
-  __shared__ float vmix[kOut], red[8];
-  __shared__ unsigned tk;
-  static_assert(kPass * kXs >= kChunks * kOut, "the finish's partials in xs");
-  const int c = blockIdx.x, tid = threadIdx.x, MB = a.M;
-  if (tid == 0) {
-    mbar_init(&bar);
-    const uint32_t wb = MODE == 2 ? kWBytesB : kWBytes;
-    tma_load(W, reinterpret_cast<const uint8_t*>(a.w) + (size_t)c * wb, wb, &bar);
-  } else if (tid == 32) {
-    prefetch_l2(a.nw + c * 64);
-    if (c == 0) prefetch_l2(a.sb);
-    if (c == 1) prefetch_l2(a.sb + 26);
-  } else if (is_post(MODE) && tid > 32 && tid < 64) {
-    const int nc = (MB * 16 + 31) / 32, np = (MB * 4 + 31) / 32;
-    for (int i = tid - 33; i < nc + np; i += 31) prefetch_l2(i < nc ? a.comb + i * 32 : a.post + (i - nc) * 32);
-  } else if (tid >= 64) {
-    for (int i = tid - 64; i < 4 * MB; i += kNT - 64) {
-      const int m = i >> 2, j = i & 3;
-      if constexpr (MODE == 2) {
-        if (j == 0) prefetch_l2(a.in + (size_t)m * kHidden + c * kCh);
-      } else {
-        prefetch_l2(a.R + (size_t)m * kHcDim + j * kHidden + c * kCh);
-      }
-    }
-  }
-  griddep_wait();
-  const int hl = (tid & 7) * 8, h0 = c * kCh + hl;
-  for (int p0 = 0; p0 < MB; p0 += kPass) {
-    const int mp = min(kPass, MB - p0);
-    if (p0) __syncthreads();
-    if (tid < 8 * mp) {
-      float v[32];
-      make_unit<MODE>(a, p0 + (tid >> 3), h0, v);
-      store_unit<MODE>(xs[tid >> 3], hl, v);
-    }
-    __syncthreads();
-    if (p0 == 0) mbar_wait(&bar, 0);
-    chains<MODE, R>(W, xs, a, c, p0, mp);
-  }
-  __syncthreads();  // every chain's partials (and R') stored
-  if (tid == 0) {   // release: bar.sync, then one thread's fence and acq_rel atomic (as k_pf's tickets)
-    __threadfence();
-    tk = atom_add_acq_rel(a.ep + a.wr0, 1u);
-  }
-  __syncthreads();
-  griddep_launch();  // the next kernel's prologue under the finish
-  const unsigned t = tk;
-  const int idx = int(t & unsigned(kChunks - 1)), F = min(MB, kChunks);
-  if (idx < kChunks - F) return;
-  if (idx != kChunks - 1) {  // wait for the call's 64th arrival
-    if (tid == 0) {
-      const unsigned target = (t | unsigned(kChunks - 1)) + 1u;
-      while (int(ld_acquire(a.ep + a.wr0) - target) < 0) __nanosleep(32);
-    }
-    __syncthreads();
-  }
-  Wts wt;
-  load_wts(a, wt);
-  float* part = &xs[0][0];
-#pragma unroll 1
-  for (int m = idx - (kChunks - F); m < MB; m += F) {
-    row_finish<MODE>(a, m, wt, part, vmix, red);
-    __syncthreads();  // part / vmix reused by the next row
-  }
 }
 
 // ---- prefill post + pre (k_pf): 64 chunks × groups of kPfNB blocks of 16 rows, one launch (P072 / P106) -------------
@@ -1074,14 +987,6 @@ void chunk_rows(const Args& a, int rb, cudaStream_t s) {
   }
   launch_pdl(k_rows<MODE>, dim3(a.M), kNT, 0, s, a);
 }
-template <int MODE>
-void dec1(const Args& a, cudaStream_t s) {  // P650: M ≤ kDecRB, one launch
-  switch (rows_of(a.M)) {
-    case 1: launch_pdl(k_dec1<MODE, 1>, dim3(kChunks), kNT, 0, s, a); break;
-    case 2: launch_pdl(k_dec1<MODE, 2>, dim3(kChunks), kNT, 0, s, a); break;
-    default: launch_pdl(k_dec1<MODE, 4>, dim3(kChunks), kNT, 0, s, a); break;
-  }
-}
 
 // rows [r0, r0 + M) of buffers whose row 0 the pointers are at (in: [·][4096], R: [·][16384], post / comb, inp)
 template <int MODE>
@@ -1094,7 +999,7 @@ void run(const MhcW& m, const bf16* in, bf16* R, int r0, int M, float* post, flo
   if (!w) qlog::fail("mhc", MODE == 2 ? "layer-0 pre on a mixer without fnb" : "mixer not uploaded");
   const size_t o = size_t(r0);
   const Args a{w,          m.sb,          m.nw,  R ? R + o * kHcDim : nullptr, in ? in + o * kHidden : nullptr,
-               post + o * 4, comb + o * 16, inp + o * kHidden, g_ws, g_cnt, g_ep, M, r0};
+               post + o * 4, comb + o * 16, inp + o * kHidden, g_ws, g_cnt, M, r0};
   if (g_base) {
     k_base<MODE><<<M, 256, size_t(MODE == 2 ? kHidden : kHcDim) * 4, s>>>(a);
     CUDA_CHECK(cudaGetLastError());
@@ -1113,8 +1018,7 @@ void run(const MhcW& m, const bf16* in, bf16* R, int r0, int M, float* post, flo
   if constexpr (MODE == 3) {
     launch_pdl(k_pf<3>, dim3(kChunks, (M + kPfRB * kPfNB - 1) / (kPfRB * kPfNB)), kPfNT, 0, s, a);
   } else {
-    if (k == Kind::dec && M <= kDecRB && g_dec1_ok && patch::on(patch::mhc_dec1)) dec1<MODE>(a, s);
-    else chunk_rows<MODE>(a, k == Kind::prefill ? kPfRB : kDecRB, s);
+    chunk_rows<MODE>(a, k == Kind::prefill ? kPfRB : kDecRB, s);
   }
 }
 
@@ -1193,12 +1097,10 @@ void release(MhcW& m) {
 
 void reserve(int max_rows) {
   if (max_rows <= g_rows) return;
-  if (g_ws) cudaFree(g_ws), cudaFree(g_cnt), cudaFree(g_ep);
+  if (g_ws) cudaFree(g_ws), cudaFree(g_cnt);
   CUDA_CHECK(cudaMalloc(&g_ws, ws_floats(max_rows) * 4));
   CUDA_CHECK(cudaMalloc(&g_cnt, size_t(max_rows) * sizeof(unsigned)));
   CUDA_CHECK(cudaMemset(g_cnt, 0, size_t(max_rows) * sizeof(unsigned)));
-  CUDA_CHECK(cudaMalloc(&g_ep, size_t(max_rows) * sizeof(unsigned)));
-  CUDA_CHECK(cudaMemset(g_ep, 0, size_t(max_rows) * sizeof(unsigned)));
   g_rows = max_rows;
   if (const char* e = std::getenv("G53_MHC_PF_NB")) pf_blocks(std::atoi(e));
   static const bool attrs = [] {  // shared-memory opt-ins, once (not inside a graph capture)
@@ -1206,19 +1108,6 @@ void reserve(int max_rows) {
     CUDA_CHECK(cudaFuncSetAttribute(k_base<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kHcDim * 4));
     CUDA_CHECK(cudaFuncSetAttribute(k_base<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, kHcDim * 4));
     CUDA_CHECK(cudaFuncSetAttribute(k_base<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kHidden * 4));
-    // P650's waiting finishers need its 64 CTAs resident at once with room to spare: else the two launches
-    int dev = 0, sms = 0, per = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    for (auto k : {k_dec1<0, 1>, k_dec1<0, 2>, k_dec1<0, 4>, k_dec1<1, 1>, k_dec1<1, 2>, k_dec1<1, 4>, k_dec1<2, 1>,
-                   k_dec1<2, 2>, k_dec1<2, 4>}) {
-      int b = 0;
-      CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, k, kNT, 0));
-      per = per ? std::min(per, b) : b;
-    }
-    g_dec1_ok = per * sms >= kChunks + kChunks / 4;
-    if (!g_dec1_ok) qlog::warn("mhc", "P650 off: %d k_dec1 CTAs resident (%d SMs × %d) < %d", per * sms, sms, per,
-                               kChunks + kChunks / 4);
     return true;
   }();
   (void)attrs;
