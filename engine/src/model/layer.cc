@@ -52,11 +52,13 @@ void Engine::build_program() {
   b.bCORE = p.buf("CORE", b.CORE, kKdaP * 2);
   b.bAQ = p.buf("AQ", b.AQ, 6144 + 192), b.bSQ = p.buf("SQ", b.SQ, 1024 + 32), b.bSH = p.buf("SH", b.SH, H * 2);
   b.bQKA = p.buf("QKA", b.QKA, 2048 * 2), b.bQC = p.buf("QC", b.QC, 1536 * 2), b.bKVN = p.buf("KVN", b.KVN, 512 * 2);
-  b.bQB = p.buf("QB", b.QB, 8192 * 2), b.bQI = p.buf("QI", b.QI, 4096 * 2), b.bKR = p.buf("KR", b.KR, 256);
+  b.bQB = p.buf("QB", b.QB, 16384 * 2), b.bQI = p.buf("QI", b.QI, 4096 * 2), b.bKR = p.buf("KR", b.KR, 256);
   b.bIG = p.buf("IG", b.IG, 256), b.bIW = p.buf("IW", b.IW, 128), b.bWQ = p.buf("WQ", b.WQ, 128);
   b.bQ8 = p.buf("Q8", b.Q8, 4096), b.bCAND = p.buf("CAND", b.CAND, kIdxList * 8);
   b.bCAND2 = p.buf("CAND2", b.CAND2, 2 * kIdxList * 8), b.bIDX = p.buf("IDX", b.IDX, kIdxLd * 4 + 16);
   b.bQLAT = p.buf("QLAT", b.QLAT, 32 * 512 * 2), b.bOLAT = p.buf("OLAT", b.OLAT, 32 * 512 * 2);
+  b.bQX = p.buf("QX", b.QX, 64 * 512 * 2), b.bPART = p.buf("PART", b.PART, 64 * 512 * 2 + 64 * 4);
+  b.bLX = p.buf("LX", b.LX, 64 * 4);
   b.bV = p.buf("V", b.V, 8192 * 2), b.bHN = p.buf("HN", b.HN, H * 2), b.bHEAD = p.buf("HEAD", b.HR, 0);
   b.bMLA = p.buf("mla", nullptr, 0, true, true), b.bIDXC = p.buf("idxc", nullptr, 0, true, true);
   b.bKDA = p.buf("kda", nullptr, 0, true, true);
@@ -64,6 +66,8 @@ void Engine::build_program() {
 
   // ---- step-time views
   auto gk = [this] { return prefill_ ? kGemmPrefill : kGemmDec; };
+  // P602: a prefill chunk takes the absorbed q of all heads from q_b / kv_b whole (loaded when the patch was on)
+  auto q_rep = [this] { return prefill_ && patch::on(patch::mla_q_rep) && L_[3]->qbf.w; };
   auto mk = [this] { return prefill_ ? mhc::Kind::prefill : mhc::Kind::dec; };
   struct SV {
     const IdxSeq* iseq;
@@ -207,25 +211,41 @@ void Engine::build_program() {
       };
       v.push_back(o);
     }
+    // the absorbed q of all 64 heads (the position-split attention): own heads + an all-gather of q_lat (decode
+    // kind), or q_b and kv_b whole (P602, prefill chunks) — the same chain per head (kernels/mla): same bits
     {
       POp o = op("dsa.qb", {b.bQC}, {b.bQB}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        gemm1(gk(), W(c).qb, b.QB + size_t(c.r0) * 8192, 8192, b.QC + size_t(c.r0) * 1536, 1536, c.n, ws(c), c.s);
+        const GemmLin& q = q_rep() ? W(c).qbf : W(c).qb;
+        gemm1(gk(), q, b.QB + size_t(c.r0) * 16384, 16384, b.QC + size_t(c.r0) * 1536, 1536, c.n, ws(c), c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { gw(L_[L]->qb, v); };
       o.pdl = pdl_on(), o.own_first = true;
       v.push_back(o);
     }
     {
-      POp o = op("mla.absorb", {b.bQB}, {b.bQLAT}, Rows::kHeads);
+      POp o = op("mla.absorb", {b.bQB}, {b.bQLAT, b.bQX}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        mla_absorb(b.QB + size_t(c.r0) * 8192, 8192, W(c).kvb, c.n, b.QLAT + size_t(c.r0) * 32 * 512,
-                   prefill_ ? kMlaPrefill : kMlaDec, c.s);
+        const MlaKind k = prefill_ ? kMlaPrefill : kMlaDec;
+        if (q_rep())
+          mla_absorb(b.QB + size_t(c.r0) * 16384, 16384, W(c).kvbf, kMlaAllHeads, c.n, b.QX + size_t(c.r0) * 64 * 512, k,
+                     c.s);
+        else
+          mla_absorb(b.QB + size_t(c.r0) * 16384, 16384, W(c).kvb, kMlaHeads, c.n, b.QLAT + size_t(c.r0) * 32 * 512, k,
+                     c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { v.push_back(L2Range{L_[L]->kvb, size_t(16384) * 512 * 2}); };
       o.pdl = pdl_on();
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.bQLAT}, o.coll.writes = {b.bQX}, o.coll.window = 2;
+      o.coll.custom = [this, q_rep](const PCtx& c, PComm& pc, bool async) {  // own heads → QX [rank 0 | rank 1 heads]
+        if (q_rep()) return -1;
+        Bufs& b = *b_;
+        const long h = 32L * 512 * 2;
+        const AgPiece pp{b.QLAT + size_t(c.r0) * 32 * 512, b.QX + size_t(c.r0) * 64 * 512, h, 2 * h, 0, h, int(h)};
+        return pc.gather_rows(&pp, 1, c.n, c.s, async);
+      };
       v.push_back(o);
     }
     auto side = [](POp o) {
@@ -319,16 +339,46 @@ void Engine::build_program() {
       };
       v.push_back(o);
     }
+    // the attention of all 64 heads over the selected tokens this rank owns → partial (o / l bf16, lse); the peer's
+    // 32 heads' half goes to it (an all-gather of half pieces: each rank sends only what the peer merges) → the exact
+    // merge of this rank's 32 heads
     {
-      POp o = op("mla.attn", {b.bQLAT, b.bIDX, b.bMLA}, {b.bOLAT}, Rows::kHeads);
-      o.causal = true;
+      POp o = op("mla.attn", {b.bQX, b.bIDX, b.bMLA}, {b.bPART}, Rows::kHeads);
+      // (not `causal`: earlier rows reach it only through the latent cache, a whole buffer written on main — a causal
+      // read of QX would make lane k + 1 wait for lane k's exchange, which writes QX rows of lane k)
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        mla_attn(b.QLAT + size_t(c.r0) * 32 * 512, b.IDX + size_t(c.r0) * kIdxLd, kIdxLd, b.CNT + c.r0, d_rslot_ + c.r0,
-                 c.n, mla_cache(dsa_index(c.layer)), b.OLAT + size_t(c.r0) * 32 * 512, nullptr, mla_ws_,
-                 prefill_ ? kMlaPrefill : kMlaDec, c.s);
+        MlaOut out;
+        out.part = b.PART + size_t(c.r0) * 64 * 512, out.part_bf16 = true, out.lse = b.LSE + size_t(c.r0) * 64;
+        mla_attn(b.QX + size_t(c.r0) * 64 * 512, kMlaAllHeads, b.IDX + size_t(c.r0) * kIdxLd, kIdxLd, b.CNT + c.r0,
+                 d_rslot_ + c.r0, c.n, mla_cache(dsa_index(c.layer)), out, mla_ws_, prefill_ ? kMlaPrefill : kMlaDec,
+                 c.s);
       };
       o.pdl = pdl_on();
+      o.coll.kind = PColl::kGather, o.coll.reads = {b.bPART}, o.coll.writes = {b.bQX, b.bLX}, o.coll.window = 2;
+      o.coll.pieces = [this](const PCtx& c, AgPiece* pc) {  // the peer's heads of this rank's partial → QX / LX [rank]
+        Bufs& b = *b_;
+        const int pr = 1 - c.rank;
+        const long h = 32L * 512 * 2;
+        pc[0] = AgPiece{b.PART + size_t(c.r0) * 64 * 512 + size_t(pr) * 32 * 512, b.QX + size_t(c.r0) * 64 * 512, 2 * h,
+                        2 * h, 0, h, int(h)};
+        pc[1] = AgPiece{b.LSE + size_t(c.r0) * 64 + pr * 32, b.LX + size_t(c.r0) * 64, 256, 256, 0, 128, 128};
+        return 2;
+      };
+      v.push_back(o);
+    }
+    {
+      POp o = op("mla.merge", {b.bPART, b.bQX, b.bLX}, {b.bOLAT}, Rows::kHeads);
+      o.run = [=](const PCtx& c) {
+        Bufs& b = *b_;
+        const int r = c.rank;
+        const bf16* own = b.PART + size_t(c.r0) * 64 * 512 + size_t(r) * 32 * 512;
+        const float* lown = b.LSE + size_t(c.r0) * 64 + r * 32;
+        const bf16* peer = b.QX + size_t(c.r0) * 64 * 512 + size_t(1 - r) * 32 * 512;
+        const float* lpeer = b.LX + size_t(c.r0) * 64 + (1 - r) * 32;
+        mla_merge(r ? peer : own, r ? lpeer : lown, r ? own : peer, r ? lown : lpeer, 64L * 512, 64, true, c.n,
+                  b.OLAT + size_t(c.r0) * 32 * 512, nullptr, c.s);
+      };
       v.push_back(o);
     }
     {

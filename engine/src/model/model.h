@@ -135,8 +135,8 @@ class Engine {
   IdxCache idx_cache(int dsa_layer) const;   // the layer's indexer cache view (kernels/indexer)
   int rank() const { return c_.rank; }
   const EngineCfg& cfg() const { return c_; }
-  // the tokens after each sequence's last row of the next step (prompt chunks: the next chunk's first token; −1 =
-  // not known, the drafter holds that row) — set before step(), consumed by it
+  // the tokens after each sequence's last row of the next step (optional: −1 / not given = not known yet — the drafter
+  // holds the row, and the slot's next plain / prefill step writes it with its own first token) — consumed by step()
   std::vector<int> next_after;
 
   // ---- tests ------------------------------------------------------------------------------------------------------
@@ -171,7 +171,11 @@ class Engine {
   Lanes lanes_;
   std::vector<std::unique_ptr<LayerW>> L_;
   Mtp* mtp_ = nullptr;          // (owned; only when model/mtp.cc is in the build)
-  std::vector<MtpRows> mrows_;  // the kept rows of the last commit (the next draft())
+  std::vector<MtpRows> mrows_;
+  // per slot the last row of its last plain / prefill step whose next token was not known (its hidden copy, position;
+  // −1 none): the slot's next such step writes it into the drafter with that step's first token
+  bf16* hold_ = nullptr;
+  std::vector<long> hold_pos_;  // the kept rows of the last commit (the next draft())
   // globals
   bf16* emb_ = nullptr;      // [kVocabHalf][4096]
   bf16* norm_w_ = nullptr;   // model.norm (bf16 RN of the stored F32)

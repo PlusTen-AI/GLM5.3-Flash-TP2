@@ -1,11 +1,12 @@
-// mla.h — the sparse MLA attention core of GLM-5.3-Flash's DSA layers (3, 7, …, 43 and the MTP layer) on this rank's
-// 32 heads (TP2 head split). Reference (zai): upstream vLLM main @1b9e16f vllm/models/glm5next/common/attention.py
+// mla.h — the sparse MLA attention core of GLM-5.3-Flash's DSA layers (3, 7, …, 43 and the MTP layer). TP2: the
+// latent cache split by token position (MlaCache), each rank's attention over all 64 heads and its own tokens, the
+// partials exchanged by heads and merged (mla_merge); W_UV on this rank's 32 heads. Reference (zai): upstream vLLM main @1b9e16f vllm/models/glm5next/common/attention.py
 // (Glm5NextMLAAttention → MultiHeadLatentAttentionWrapper, the absorbed MQA path) and nvidia/specialized_decode/
 // dsa_attention.py (DsaAttentionStage: absorb bmm → sparse MLA → W_UV bmm). Not here: q_a / q_b / kv_a / o
 // projections, the q_a / kv_a norms, the indexer (its token list is this family's input).
 //
-// Per DSA layer and step (rows m = this step's tokens; h < 32 this rank's heads; kv_b = this rank's kv_b_proj rows
-// [512h … 512h + 511] of heads 32·rank + h, bf16 [16384][512] in the checkpoint's own layout, no copy):
+// Per DSA layer and step (rows m = this step's tokens; h a head of kv_b = kv_b_proj rows [512h … 512h + 511] of those
+// heads, bf16 in the checkpoint's own layout, no copy: all 64 heads for the absorb, this rank's 32 for W_UV):
 //   mla_absorb  q_lat[m][h][n] = bf16( Σ_k q[m][256h + k] · kv_b[512h + k][n] )           k < 256 (nope), n < 512
 //   mla_attn    o_lat[m][h]    = bf16( Σ_j p_j · c_j ),  p = softmax_j(q_lat[m][h] · c_j / 16)  j ∈ the row's list
 //   mla_vup     o[m][256h + v] = bf16( Σ_n o_lat[m][h][n] · kv_b[512h + 256 + v][n] )      v < 256 (→ o_proj input)
@@ -16,8 +17,13 @@
 // head_gemv differ only in summation order) → bf16 q_lat; scale = qk_head_dim^-½ = 1/16; o_lat bf16 into W_UV; no LSE
 // (no DCP). Inside the attention (the reference's kernel is TRTLLM-Gen, not in the tree): scores fp32, scaled into
 // base 2 (s·(log2 e / 16), one fp32 constant), online softmax with exp2 (ex2.approx.ftz), fp32 max / sum of the
-// unrounded p, P rounded to bf16 for the P·V MMA, fp32 sums, o / l → bf16 — the standard flash form. KV cache and
-// query bf16: the reference's FP8 KV cache + static FP8 query quant is an approximation, left out.
+// unrounded p, P rounded to bf16 for the P·V MMA, fp32 sums, o / l → bf16 — the standard flash form. KV cache:
+// upstream's fp8_ds_mla rows (MlaCache, boss 11-30). On an fp8 cache the default (boss 11-30) is upstream's attention
+// math on GB10 — FlashInfer 0.7.4 sparse_mla_sm120 GLM53_NOPE: Q per (head, 128 dims) and P per (head, 128-dim V
+// chunk, 64-key block) quantized to e4m3 inside the kernel, Q·K and P·V on e4m3 MMAs (mla.cu "FP8 Q and P");
+// Default since 11-30: bf16 Q / P (the cache read back exactly, bf16 MMAs) — faster today; G53_MLA_QP_FP8=1 = upstream's FP8 Q / P. Position split (boss 11-30):
+// each rank attends all 64 heads over the selected tokens it owns → partial (o / l, lse) → the model exchanges
+// heads → mla_merge (exact, fp32) → W_UV.
 //
 // The list (indexer output: kernels/indexer/indexer.h idx_merge; reference expand_pools_and_append_tail in
 // glm5next/nvidia/ops/kpool_compress.py; sequences ≤ 2048 tokens: every causal token): [M][ld] int32 request-relative
@@ -59,7 +65,7 @@
 // the kernels are the same; only the gather locality changes (no score buffers, no long rows to ticket).
 //
 // Day-1 checklist (docs/ladder.md):
-//   Family: sparse MLA (absorb · attention · v-up)  Format: bf16 (kv_b_proj bf16, cache bf16)
+//   Family: sparse MLA (absorb · attention · merge · v-up)  Format: kv_b_proj bf16; cache fp8_ds_mla (or bf16)
 //   Regimes: decode ≤16 | mid 17–128 | prefill >128 | long ctx (keys 128K–1M)
 //   - One entry per regime with a step-kind flag from the model (dec / prefill); M picks tiles only inside a kind.  ✓
 //   - Floor per regime (bytes, FLOPs); stop within 20–25 %.                                    (engine/tests/test_mla.py)
@@ -77,7 +83,8 @@ namespace glm53f {
 
 // ---- shape constants (config.json: num_attention_heads 64 / TP2, kv_lora_rank, qk_nope_head_dim, qk_rope_head_dim 0,
 // v_head_dim, index_topk + index_kpool − 1) ----
-constexpr int kMlaHeads = 32;    // heads per rank
+constexpr int kMlaHeads = 32;    // heads per rank (W_UV, the merge, o_proj's input)
+constexpr int kMlaAllHeads = 64; // heads of the attention under the position split (every rank: all heads)
 constexpr int kMlaLat = 512;     // latent (kv_lora_rank): q_lat / cache row / o_lat width
 constexpr int kMlaNope = 256;    // q_nope per head (= qk_head_dim: NoPE)
 constexpr int kMlaV = 256;       // v per head
@@ -85,36 +92,68 @@ constexpr int kMlaList = 2051;   // most valid entries a row (512 pools × 4 + 3
 constexpr int kMlaLd = 2056;     // longest list row (the indexer's kIdxLd: 16-byte rows)
 constexpr int kMlaChunk = 128;   // kDec: list entries a chunk (part of the bits)
 constexpr int kMlaMaxDecRows = 128;  // kDec rows a call (verify of up to 16 sequences × 8)
+constexpr int kMlaRowBf16 = 1024;    // cache row bytes: bf16 latent
+constexpr int kMlaRowFp8 = 528;      // cache row bytes: fp8_ds_mla (GLM NoPE): 512 e4m3 + 4 fp32 scales
 
 enum MlaKind : int { kMlaDec = 0, kMlaPrefill = 1 };
 
-// The layer's latent cache: rows of kMlaLat bf16. Token t of slot s is at row
-//   table ? (table[s·ld_table + (t >> page_shift)] << page_shift) | (t & (2^page_shift − 1))   (a page table)
-//         : s·slot_rows + t                                                                    (contiguous)
+// The layer's latent cache on this rank. Rows of kMlaRowFp8 (fp8) or kMlaRowBf16 bytes.
+//   fp8 (upstream fp8_ds_mla, what vLLM serves `--kv-cache-dtype fp8` / auto as on SM12x: csrc/cache_kernels.cu
+//   concat_and_cache_ds_mla, 528-byte GLM NoPE rows): bytes 0…511 e4m3 x_d / s_g, bytes 512…527 fp32 s_g for the
+//   4 tiles g of 128 dims, s_g = 2^⌈log2(max(amax_g / 448, 1e-4))⌉ (fp32), e4m3 = cvt satfinite. Read back exactly:
+//   e4m3 · s_g is a bf16 value (pow2 scale) — the kernels compute on those bf16 values (as with a bf16 cache).
+// Position split (split 2): token t lives on rank (t >> 8) & 1 (the indexer's 64-pool pages) at local token
+// ((t >> 9) << 8) | (t & 255); every rank stores only its tokens. split 1: every token, local token = t.
+// Local token u of slot s is at row
+//   table ? (table[s·ld_table + (u >> page_shift)] << page_shift) | (u & (2^page_shift − 1))   (a page table)
+//         : s·slot_rows + u                                                                    (contiguous)
 struct MlaCache {
-  bf16* kv = nullptr;
+  void* kv = nullptr;
   const int* table = nullptr;
   int ld_table = 0;
   int page_shift = 0;
   long slot_rows = 0;
+  int split = 1, rank = 0;
+  bool fp8 = false;
 };
 
-// q [M][ldq] bf16 (q_b_proj output; head h at cols 256h …) → q_lat [M][32][512] bf16. kvb: this rank's kv_b_proj.
-void mla_absorb(const bf16* q, long ldq, const bf16* kvb, int M, bf16* q_lat, MlaKind kind, cudaStream_t s);
+// q [M][ldq] bf16 (q_b_proj output; head h at cols 256h …) → q_lat [M][H][512] bf16, H heads of kvb (kv_b_proj rows
+// [512h …] of those heads). Position split: q_lat for all 64 heads on both ranks, either way bitwise the same (a
+// head's chain does not depend on the others): H = 64 with q_b and kv_b replicated, or H = 32 (own heads) + an
+// all-gather of q_lat by the model.
+void mla_absorb(const bf16* q, long ldq, const bf16* kvb, int H, int M, bf16* q_lat, MlaKind kind, cudaStream_t s);
 
-// Workspace bytes of mla_attn (any M, any kind; one per concurrent stream). Zero it once when allocated (not needed by
+// Workspace bytes of mla_attn (any M, H, kind; one per concurrent stream). Zero it once when allocated (not needed by
 // the kernels — every slot read is written in the same call — but keeps poisoning tests meaningful).
 size_t mla_ws_bytes();
 
-// q_lat [M][32][512], list [M][ld] (ld ≤ kMlaLd) + cnt [M] (or null), slot [M] (the row's sequence slot) → o_lat
-// [M][32][512] bf16 and / or o32 (the same, fp32 before rounding; tests). kDec requires M ≤ kMlaMaxDecRows.
-void mla_attn(const bf16* q_lat, const int* list, int ld, const int* cnt, const int* slot, int M, MlaCache c,
-              bf16* o_lat, float* o32, void* ws, MlaKind kind, cudaStream_t s);
+// mla_attn's output: final (o and / or o32 [M][H][512]: o / l; split 1) or the partial of this rank's keys (split 2):
+// part [M][H][512] (fp32, or bf16 when part_bf16) = o / l and lse [M][H] fp32 = m + log2 l (base 2; no keys: −inf, 0)
+struct MlaOut {
+  bf16* o = nullptr;
+  float* o32 = nullptr;
+  void* part = nullptr;
+  bool part_bf16 = true;
+  float* lse = nullptr;
+};
 
-// o_lat [M][32][512] → o [M][ldo] bf16 (head h at cols 256h …; ldo ≥ 8192)
+// q_lat [M][H][512] (H = 32 or 64), list [M][ld] (ld ≤ kMlaLd) + cnt [M] (or null), slot [M] (the row's sequence
+// slot) → out. kDec requires M ≤ kMlaMaxDecRows.
+void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt, const int* slot, int M, MlaCache c,
+              MlaOut out, void* ws, MlaKind kind, cudaStream_t s);
+
+// The exact merge of the two ranks' partials of this rank's 32 heads (after the model's exchange): p_r rows [M] at
+// stride ldp elements, 32 × 512 each (fp32, or bf16), l_r rows [M] at stride ldl floats, 32 each; fp32, rank order:
+//   L = max(L0, L1); w_r = 2^(L_r − L); o = (p0·w0 + p1·w1) / (w0 + w1)   (both −inf: 0)
+// → o_lat [M][32][512] bf16 (and / or o32 fp32; tests)
+void mla_merge(const void* p0, const float* l0, const void* p1, const float* l1, long ldp, long ldl, bool part_bf16,
+               int M, bf16* o_lat, float* o32, cudaStream_t s);
+
+// o_lat [M][32][512] → o [M][ldo] bf16 (head h at cols 256h …; ldo ≥ 8192); kvb: this rank's 32 heads
 void mla_vup(const bf16* o_lat, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s);
 
-// The step's cache rows: kvn [M][ldk] bf16 (kv_a_layernorm output, cols 0…511) → token pos[m] of slot[m]
+// The step's cache rows: kvn [M][ldk] bf16 (kv_a_layernorm output, cols 0…511) → token pos[m] of slot[m], the rows this
+// rank owns (fp8: upstream's quantization, above)
 void mla_kv_store(const bf16* kvn, long ldk, const int* slot, const int* pos, int M, MlaCache c, cudaStream_t s);
 
 }  // namespace glm53f

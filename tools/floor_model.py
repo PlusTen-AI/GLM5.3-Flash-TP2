@@ -1,9 +1,10 @@
 """floor model block — GLM-5.3-Flash (tools/floor.py reads it; engine/src/model/layer.cc has the op names).
 Per rank (TP2): routed experts NVFP4 (codes + the decoded E4M3 scales, 1/8 of the codes), KDA / DSA / dense / lm_head
 as stored (MXFP8 / FP8 block / bf16), the KDA states (S fp32 2 MiB a layer a sequence, read + written once a step),
-the MLA latent rows a row attends (≤ 2051, 1 KiB each, replicated), the indexer's pooled keys of this rank (132 B per
-4 tokens, half by position), the step's collectives (two bf16 all-reduces a layer + the embedding's, the candidate
-all-gather of the 11 DSA layers, the logits gather)."""
+the MLA latent rows a row attends that this rank owns (≤ 2051 a row, half by position, fp8_ds_mla 528 B; all 64 heads),
+the indexer's pooled keys of this rank (132 B per 4 tokens, half by position), the step's collectives (two bf16
+all-reduces a layer + the embedding's; per DSA layer the candidate all-gather, the q_lat all-gather and the partial
+exchange, 32 KiB a row each; the logits gather)."""
 import re
 
 NAME = "GLM-5.3-Flash"
@@ -58,11 +59,12 @@ def extra(step, M, B, ctx):
     pools = (ctx + M) / 4 / TP
     return [
         dict(stage="kda", what="KDA states", bytes=KDA_LAYERS * B * 2 * (32 * 128 * 128 * 4)),
-        dict(stage="mla", what="latent rows", bytes=DSA_LAYERS * T * keys * 1024,
-             flops=DSA_LAYERS * T * keys * 32 * 512 * 2 * 2),
+        dict(stage="mla", what="latent rows (own half, fp8)", bytes=DSA_LAYERS * T * keys / TP * 528,
+             flops=DSA_LAYERS * T * keys / TP * 64 * 512 * 2 * 2),
         dict(stage="indexer", what="pooled keys", bytes=DSA_LAYERS * B * pools * 132,
              flops=DSA_LAYERS * T * pools * 32 * 128 * 2),
         dict(stage="collectives", what="all-reduces", calls=2 * LAYERS + 1, link=(2 * LAYERS + 1) * T * H * 2),
         dict(stage="collectives", what="candidates", calls=DSA_LAYERS, link=DSA_LAYERS * T * 512 * 8),
+        dict(stage="collectives", what="q_lat + partials", calls=2 * DSA_LAYERS, link=DSA_LAYERS * T * (2 * 32768 + 128)),
         dict(stage="collectives", what="logits", calls=1, link=T * VOCAB // TP * 4),
     ]

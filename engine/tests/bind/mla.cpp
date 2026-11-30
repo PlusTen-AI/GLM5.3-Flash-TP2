@@ -1,6 +1,6 @@
-// Test binding for the mla family (engine/src/kernels/mla/mla.cu): the three ops and the cache store on torch tensors,
-// on the current stream. Cache: kv [rows, 512] bf16; table [slots, ld] int32 page ids (or an empty tensor: contiguous,
-// slot_rows rows a slot).
+// Test binding for the mla family (engine/src/kernels/mla/mla.cu): the ops, the merge and the cache store on torch
+// tensors, on the current stream. Cache: kv [rows, 1024 | 528] uint8 (bf16 | fp8_ds_mla rows); table [slots, ld]
+// int32 page ids (or an empty tensor: contiguous, slot_rows rows a slot); split 1 | 2 and rank (position split).
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 
@@ -13,10 +13,12 @@ const bf16* cb(const torch::Tensor& t) { return reinterpret_cast<const bf16*>(t.
 bf16* mb(torch::Tensor& t) { return reinterpret_cast<bf16*>(t.data_ptr()); }
 cudaStream_t cur() { return at::cuda::getCurrentCUDAStream(); }
 
-glm53f::MlaCache cache(torch::Tensor kv, torch::Tensor table, int page_shift, long slot_rows) {
-  TORCH_CHECK(kv.dtype() == torch::kBFloat16 && kv.size(-1) == glm53f::kMlaLat && kv.is_contiguous(), "kv");
+glm53f::MlaCache cache(torch::Tensor kv, torch::Tensor table, int page_shift, long slot_rows, int split, int rank) {
+  TORCH_CHECK(kv.dtype() == torch::kUInt8 && kv.dim() == 2 && kv.is_contiguous(), "kv: uint8 rows");
+  TORCH_CHECK(kv.size(1) == glm53f::kMlaRowBf16 || kv.size(1) == glm53f::kMlaRowFp8, "kv row bytes");
   glm53f::MlaCache c;
-  c.kv = mb(kv);
+  c.kv = kv.data_ptr();
+  c.fp8 = kv.size(1) == glm53f::kMlaRowFp8;
   if (table.numel()) {
     TORCH_CHECK(table.dtype() == torch::kInt32 && table.dim() == 2 && table.is_contiguous(), "table");
     c.table = table.data_ptr<int>();
@@ -24,15 +26,16 @@ glm53f::MlaCache cache(torch::Tensor kv, torch::Tensor table, int page_shift, lo
     c.page_shift = page_shift;
   }
   c.slot_rows = slot_rows;
+  c.split = split, c.rank = rank;
   return c;
 }
 
 void absorb(torch::Tensor q, torch::Tensor kvb, torch::Tensor q_lat, int kind) {
-  const int M = int(q.size(0));
-  TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.stride(1) == 1 && q.size(1) >= glm53f::kMlaHeads * glm53f::kMlaNope, "q");
-  TORCH_CHECK(kvb.is_contiguous() && kvb.size(0) == glm53f::kMlaHeads * 512 && kvb.size(1) == 512, "kvb");
-  TORCH_CHECK(q_lat.is_contiguous() && q_lat.numel() >= (long)M * glm53f::kMlaHeads * glm53f::kMlaLat, "q_lat");
-  glm53f::mla_absorb(cb(q), q.stride(0), cb(kvb), M, mb(q_lat), glm53f::MlaKind(kind), cur());
+  const int M = int(q.size(0)), H = int(kvb.size(0) / 512);
+  TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.stride(1) == 1 && q.size(1) >= H * glm53f::kMlaNope, "q");
+  TORCH_CHECK(kvb.is_contiguous() && kvb.size(1) == 512, "kvb");
+  TORCH_CHECK(q_lat.is_contiguous() && q_lat.numel() >= (long)M * H * glm53f::kMlaLat, "q_lat");
+  glm53f::mla_absorb(cb(q), q.stride(0), cb(kvb), H, M, mb(q_lat), glm53f::MlaKind(kind), cur());
 }
 
 void vup(torch::Tensor o_lat, torch::Tensor kvb, torch::Tensor o, int kind) {
@@ -43,25 +46,39 @@ void vup(torch::Tensor o_lat, torch::Tensor kvb, torch::Tensor o, int kind) {
 
 long ws_bytes() { return long(glm53f::mla_ws_bytes()); }
 
-// cnt / o_lat / o32: empty tensors to skip
-void attn(torch::Tensor q_lat, torch::Tensor list, torch::Tensor cnt, torch::Tensor slot, torch::Tensor kv, torch::Tensor table,
-          int page_shift, long slot_rows, torch::Tensor o_lat, torch::Tensor o32, torch::Tensor ws, int kind) {
-  const int M = int(list.size(0));
+// q_lat [M, H, 512]; cnt / o_lat / o32 / part / lse: empty tensors to skip; part: bf16 or fp32 [M, H, 512]
+void attn(torch::Tensor q_lat, torch::Tensor list, torch::Tensor cnt, torch::Tensor slot, torch::Tensor kv,
+          torch::Tensor table, int page_shift, long slot_rows, int split, int rank, torch::Tensor o_lat,
+          torch::Tensor o32, torch::Tensor part, torch::Tensor lse, torch::Tensor ws, int kind) {
+  const int M = int(list.size(0)), H = int(q_lat.size(1));
   TORCH_CHECK(list.dtype() == torch::kInt32 && list.is_contiguous() && slot.dtype() == torch::kInt32, "list / slot");
-  TORCH_CHECK(q_lat.is_contiguous() && q_lat.numel() >= (long)M * glm53f::kMlaHeads * glm53f::kMlaLat, "q_lat");
-  TORCH_CHECK(ws.numel() == 0 || ws.nbytes() >= glm53f::mla_ws_bytes(), "ws");
+  TORCH_CHECK(q_lat.is_contiguous() && q_lat.dim() == 3 && q_lat.size(0) == M, "q_lat");
   TORCH_CHECK(cnt.numel() == 0 || (cnt.dtype() == torch::kInt32 && cnt.numel() == M), "cnt");
-  glm53f::mla_attn(cb(q_lat), list.data_ptr<int>(), int(list.size(1)), cnt.numel() ? cnt.data_ptr<int>() : nullptr,
-                   slot.data_ptr<int>(), M,
-                   cache(kv, table, page_shift, slot_rows), o_lat.numel() ? mb(o_lat) : nullptr,
-                   o32.numel() ? o32.data_ptr<float>() : nullptr, ws.numel() ? ws.data_ptr() : nullptr,
-                   glm53f::MlaKind(kind), cur());
+  TORCH_CHECK(ws.numel() == 0 || ws.nbytes() >= glm53f::mla_ws_bytes(), "ws");
+  glm53f::MlaOut out;
+  out.o = o_lat.numel() ? mb(o_lat) : nullptr;
+  out.o32 = o32.numel() ? o32.data_ptr<float>() : nullptr;
+  out.part = part.numel() ? part.data_ptr() : nullptr;
+  out.part_bf16 = part.numel() && part.dtype() == torch::kBFloat16;
+  out.lse = lse.numel() ? lse.data_ptr<float>() : nullptr;
+  glm53f::mla_attn(cb(q_lat), H, list.data_ptr<int>(), int(list.size(1)), cnt.numel() ? cnt.data_ptr<int>() : nullptr,
+                   slot.data_ptr<int>(), M, cache(kv, table, page_shift, slot_rows, split, rank), out,
+                   ws.numel() ? ws.data_ptr() : nullptr, glm53f::MlaKind(kind), cur());
+}
+
+// p0 / p1 [M, ≥32, 512] views (row stride p.stride(0)), l0 / l1 [M, ≥32] fp32 → o_lat [M, 32, 512] (and / or o32)
+void merge(torch::Tensor p0, torch::Tensor l0, torch::Tensor p1, torch::Tensor l1, torch::Tensor o_lat,
+           torch::Tensor o32) {
+  TORCH_CHECK(p0.stride(0) == p1.stride(0) && l0.stride(0) == l1.stride(0) && p0.dtype() == p1.dtype(), "merge");
+  glm53f::mla_merge(p0.data_ptr(), l0.data_ptr<float>(), p1.data_ptr(), l1.data_ptr<float>(), p0.stride(0),
+                    l0.stride(0), p0.dtype() == torch::kBFloat16, int(p0.size(0)), o_lat.numel() ? mb(o_lat) : nullptr,
+                    o32.numel() ? o32.data_ptr<float>() : nullptr, cur());
 }
 
 void kv_store(torch::Tensor kvn, torch::Tensor slot, torch::Tensor pos, torch::Tensor kv, torch::Tensor table,
-              int page_shift, long slot_rows) {
+              int page_shift, long slot_rows, int split, int rank) {
   glm53f::mla_kv_store(cb(kvn), kvn.stride(0), slot.data_ptr<int>(), pos.data_ptr<int>(), int(kvn.size(0)),
-                       cache(kv, table, page_shift, slot_rows), cur());
+                       cache(kv, table, page_shift, slot_rows, split, rank), cur());
 }
 }  // namespace
 
@@ -70,5 +87,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("vup", &vup);
   m.def("ws_bytes", &ws_bytes);
   m.def("attn", &attn);
+  m.def("merge", &merge);
   m.def("kv_store", &kv_store);
 }

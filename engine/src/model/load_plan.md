@@ -25,7 +25,7 @@ indexer        bf16 (11)                     0.15         0.15           0.15   
 router · mhc · norms                         0.16         0.16           0.16   replicated
 mtp (head, dsa, shared, indexer, router)     0.21         0.15           0.15   eh_proj (64 MiB) replicated, rest as above
 visual         nvfp4_w4a16 · mxfp8 · bf16    0.36         0              0      skipped (text only)
-expert input_scale (36,288 fp32 scalars)     0.00         0              0      skipped (A4 only; W4A16 everywhere)
+expert input_scale (36,288 fp32 scalars)     0.00      0.00           0.00   replicated (W4A4 activation scales)
 total                                      165.24        86.76          87.52
 ```
 
@@ -76,7 +76,7 @@ a node (the one with less free decides)                         GiB
 free before start (B measured: MemAvailable 118.5, MemTotal 123.2)  118.0
 weights + planned copies                                          −86.8
 runtime reserve (estimate, below)                                  −5.1
-memory_free_gib (serve.toml default)                              −15.0
+memory_free_gib (serve.toml default; boss 11-30: 12)                −12.0
 KV pool                                                            ≈ 11.1
 ```
 

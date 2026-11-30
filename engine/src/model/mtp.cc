@@ -152,6 +152,8 @@ struct Mtp::Impl {
   // ---- work ----
   bf16 *E, *X8, *U, *XN, *QKV, *KVN, *KR, *GT;                      // front rows [FR]
   bf16 *XL, *QA, *QC, *Q, *QI, *QLAT, *OLAT, *V8, *A, *R, *HM, *SH, *MO;  // back / chain rows [S]
+  bf16 *QX, *PART;   // [S][64][512]: all heads' q_lat, then the peer's partials ([2][32][512] by rank) · this rank's
+  float *LSE, *LX;   // partial of all 64 heads over its tokens · [S][64] its lse · the peer's lse (TP2, position split)
   bf16 *G, *UC;                                                     // [ND][S][4096]: g, u per step
   uint8_t *Q8, *SQ, *SQS;
   float *WTS, *WQ, *LH, *LF;
@@ -214,6 +216,9 @@ Mtp::Mtp(const MtpCfg& c, const MtpShared& sh) : p_(std::make_unique<Impl>()) {
   P.KVN = bf(FR * kKv), P.KR = bf(FR * kIdxDim), P.GT = bf(FR * kIdxDim);
   P.XL = bf(S * kH), P.QA = bf(S * kQa), P.QC = bf(S * kQa), P.Q = bf(S * kQ), P.QI = bf(S * kIq);
   P.QLAT = bf(S * kHeads * kMlaLat), P.OLAT = bf(S * kHeads * kMlaLat), P.V8 = bf(S * kQ), P.A = bf(S * kH);
+  P.QX = bf(S * kMlaAllHeads * kMlaLat), P.PART = bf(S * kMlaAllHeads * kMlaLat);
+  P.LSE = dmalloc<float>(S * kMlaAllHeads), P.LX = dmalloc<float>(S * kMlaAllHeads);
+  b += S * kMlaAllHeads * 8;
   P.R = bf(S * kH), P.HM = bf(S * kH), P.SH = bf(S * kH), P.MO = bf(S * kH), P.G = bf(ND * S * kH), P.UC = bf(ND * S * kH);
   P.pend = bf(S * kH), P.UH = bf(FR * kH / 2);
   P.Q8 = dmalloc<uint8_t>(S * kIq), P.SQ = dmalloc<uint8_t>(S * kShI), P.SQS = dmalloc<uint8_t>(S * kShI);
@@ -240,6 +245,7 @@ Mtp::~Mtp() {
   P.graphs.clear();
   for (void* x : {(void*)P.E, (void*)P.X8, (void*)P.U, (void*)P.XN, (void*)P.QKV, (void*)P.KVN, (void*)P.KR, (void*)P.GT,
                   (void*)P.XL, (void*)P.QA, (void*)P.QC, (void*)P.Q, (void*)P.QI, (void*)P.QLAT, (void*)P.OLAT,
+                  (void*)P.QX, (void*)P.PART, (void*)P.LSE, (void*)P.LX,
                   (void*)P.V8, (void*)P.A, (void*)P.R, (void*)P.HM, (void*)P.SH, (void*)P.MO, (void*)P.G, (void*)P.UC,
                   (void*)P.pend, (void*)P.Q8, (void*)P.SQ, (void*)P.SQS, (void*)P.WTS, (void*)P.WQ, (void*)P.LH,
                   (void*)P.LF, (void*)P.CM, (void*)P.C2, (void*)P.LIST, (void*)P.CNT, (void*)P.TOK, (void*)P.IDS, (void*)P.UH, (void*)P.kvb, (void*)P.kvb8, (void*)P.kvbs,
@@ -260,7 +266,8 @@ Mtp::~Mtp() {
 // ---- load ------------------------------------------------------------------------------------------------------------
 void Mtp::declare(Caches& c) {
   auto& P = *p_;
-  P.k_lat = c.pos_kind("mtp.latent", size_t(kMlaLat) * 2, 1);
+  // latent rows fp8_ds_mla (528 B), split by position as the target's (a 256-token page on rank (t >> 8) & 1)
+  P.k_lat = c.pos_kind("mtp.latent", kMlaRowFp8, 1, 1, 256, P.c.tp);
   P.k_idx = c.pos_kind("mtp.idx", size_t(kIdxKeyBytes) + 4, 1, kIdxPool, kIdxPagePools, P.c.tp);
   P.k_ring = c.state_kind("mtp.ring", kRingBytes, 1);
   P.w_idx = c.workspace("mtp.idx_ws", idx_ws_bytes(1, int(std::min<long>(P.c.max_pos, INT32_MAX)), P.c.tp, false), P.S);
@@ -270,9 +277,19 @@ void Mtp::declare(Caches& c) {
 void Mtp::bind(const Caches& c) {
   auto& P = *p_;
   if (P.k_lat < 0) qlog::fail("mtp", "bind before declare");
-  const PosView lv = c.pos(P.k_lat, 0);
-  if (lv.stride % (kMlaLat * 2)) qlog::fail("mtp", "latent slot stride %lld", lv.stride);
-  P.mc = MlaCache{reinterpret_cast<bf16*>(lv.base), nullptr, 0, 0, long(lv.stride / (kMlaLat * 2))};
+  {  // this rank's latent rows: local token u = ((t >> 9) << 8) | (t & 255) at base + s·stride + u·528 (split 2)
+    const long p0 = 256L * P.c.rank;
+    uint8_t* l0 = c.row_at(P.k_lat, 0, 0, p0);
+    P.mc = MlaCache{};
+    P.mc.kv = l0, P.mc.split = P.c.tp, P.mc.rank = P.c.rank, P.mc.fp8 = true;
+    if (P.S > 1) {
+      const long long st = c.row_at(P.k_lat, 0, 1, p0) - l0;
+      if (st % kMlaRowFp8) qlog::fail("mtp", "latent slot stride %lld", st);
+      P.mc.slot_rows = long(st / kMlaRowFp8);
+    } else {
+      P.mc.slot_rows = long(P.c.max_pos / P.c.tp + 512);
+    }
+  }
   // the indexer pool: IdxCache addresses slot s's local page j at pool + (s·slot_pages + j)·kIdxPage — the paged kind
   // keeps each slot's local pages contiguous (core/cache) at a slot stride the pool rounds to 2 MiB chunks
   const int r = P.c.rank, tp = P.c.tp;
@@ -516,10 +533,35 @@ void Mtp::Impl::back(int B, bool sel, int bucket) {
 static void layer_rest(Mtp::Impl& P, int k, int B, const bf16* u, const int* ur) {
   cudaStream_t s = P.st();
   if (P.kv8) dhead::absorb8(P.Q, kQ, P.kvb8, P.kvbs, B, P.QLAT, s);
-  else mla_absorb(P.Q, kQ, P.kvb, B, P.QLAT, kMlaDec, s);
+  else mla_absorb(P.Q, kQ, P.kvb, kMlaHeads, B, P.QLAT, kMlaDec, s);
   MTP_CHK(s, "mtp.absorb");
-  mla_attn(P.QLAT, P.LIST, kIdxLd, P.CNT, P.at<int>(I_LSLOT), B, P.mc, P.OLAT, nullptr, P.mla_ws, kMlaDec, s);
-  MTP_CHK(s, "mtp.attn");
+  if (P.c.tp == 2) {  // position split (as the target): all 64 heads over this rank's tokens, the exchange, the merge
+    const long h = long(kHeads) * kMlaLat * 2;
+    const AgPiece q{P.QLAT, P.QX, h, 2 * h, 0, h, int(h)};
+    P.sh.comm->gather_rows(&q, 1, B, s, false);
+    MTP_CHK(s, "mtp.q_ag");
+    MlaOut out;
+    out.part = P.PART, out.part_bf16 = true, out.lse = P.LSE;
+    mla_attn(P.QX, kMlaAllHeads, P.LIST, kIdxLd, P.CNT, P.at<int>(I_LSLOT), B, P.mc, out, P.mla_ws, kMlaDec, s);
+    MTP_CHK(s, "mtp.attn");
+    const int r = P.c.rank, pr = 1 - r;
+    const AgPiece x[2] = {AgPiece{P.PART + size_t(pr) * kHeads * kMlaLat, P.QX, 2 * h, 2 * h, 0, h, int(h)},
+                          AgPiece{P.LSE + pr * kHeads, P.LX, kMlaAllHeads * 4, kMlaAllHeads * 4, 0, kHeads * 4,
+                                  kHeads * 4}};
+    P.sh.comm->gather_rows(x, 2, B, s, false);
+    MTP_CHK(s, "mtp.part_ag");
+    const bf16* own = P.PART + size_t(r) * kHeads * kMlaLat;
+    const bf16* peer = P.QX + size_t(pr) * kHeads * kMlaLat;
+    const float *lo = P.LSE + r * kHeads, *lp = P.LX + pr * kHeads;
+    mla_merge(r ? peer : own, r ? lp : lo, r ? own : peer, r ? lo : lp, long(kMlaAllHeads) * kMlaLat, kMlaAllHeads,
+              true, B, P.OLAT, nullptr, s);
+    MTP_CHK(s, "mtp.merge");
+  } else {
+    MlaOut out;
+    out.o = P.OLAT;
+    mla_attn(P.QLAT, kMlaHeads, P.LIST, kIdxLd, P.CNT, P.at<int>(I_LSLOT), B, P.mc, out, P.mla_ws, kMlaDec, s);
+    MTP_CHK(s, "mtp.attn");
+  }
   if (P.kv8) dhead::vup8(P.OLAT, P.kvb8, P.kvbs, B, P.V8, kQ, s);
   else mla_vup(P.OLAT, P.kvb, B, P.V8, kQ, kMlaDec, s);
   MTP_CHK(s, "mtp.vup");

@@ -33,8 +33,9 @@ FusedMoE; docs/model.md):
   indexer          replicated (wq_b, wk, weights_proj, k_norm, kpool gate / ape); the selection splits by position
   routed experts   intermediate halved: gate/up out (1024 of 2048 rows), down in (1024 of 2048 columns). csf
                    planes are read whole on both ranks (tp rep), decoded to E4M3 [rows, K/16] at load
-                   (engine/src/model/csf.h) and this rank's half kept (by lin); input_scale skipped (A4 only, not used:
-                   W4A16 everywhere)
+                   (engine/src/model/csf.h) and this rank's half kept (by lin); input_scale replicated (fp32 scalars:
+                   W4A4 reduces them to one gate/up and one down scale a layer, kernels/moe); the MTP experts' skipped
+                   (W4A16)
   shared expert    like a routed one (FP8 [128,128] blocks: 1024 = 8 blocks a rank)
   dense (0–2)      intermediate 12288 → 6144 a rank
   router, mHC, norms, MTP eh_proj / enorm / hnorm / shared_head.norm: replicated
@@ -204,8 +205,8 @@ ALIGN = {"nvfp4_csf": (32, 16), "nvfp4_w4a16": (32, 16), "mxfp8": (1, 32), "fp8_
 def format_tp(r, lin, weights):
     """tp of one part of a linear split `lin`, with the format's checks (each half whole blocks)."""
     kind, fmt, d = r["kind"], r["fmt"], r["dims"]
-    if kind == "input_scale":
-        return "skip"
+    if kind == "input_scale":  # the decoder experts' NVFP4 activation scale (W4A4: one per expert and projection)
+        return "rep" if fmt == "nvfp4_csf" else "skip"
     if lin == "rep" or kind == "scale_2" or kind.startswith("csf_"):
         return "rep"
     w = weights.get(r["name"].rsplit(".", 2 if kind.startswith("csf_") else 1)[0] + ".weight")

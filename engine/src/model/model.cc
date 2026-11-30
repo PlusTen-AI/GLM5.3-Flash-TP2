@@ -10,9 +10,15 @@
 //     (~50 µs a DSA layer at 250 GB/s, estimate) — a column split would add an all-gather of q (32 × 128 bf16 a row) per
 //     layer, i.e. one more collective (~8 µs) for ~25 µs of bytes: not worth its complexity before measurement.
 //   · lm_head logits fp32 (lossless; the reference's bf16 logits are a rounding of these).
-//   · caches: MLA latent rows 1 KiB (page 2048 rows = a 2 MiB chunk), indexer pooled keys 132 B per 4 tokens in 64-pool
-//     pages alternating ranks (position split), the indexer ring a state blob (8 KiB a slot a layer), KDA S + conv
-//     blobs with record-mode verify rows (core/cache.h: commit stores keep, the next verify replays it).
+//   · caches (boss 11-30: KV FP8, split by position): MLA latent rows fp8_ds_mla (528 B: 512 e4m3 + 4 fp32 scales) only on
+//     the owner of their 256-token page (rank (t >> 8) & 1, the indexer's pages), indexer pooled keys 132 B per 4 tokens
+//     in the same pages, the indexer ring a state blob (8 KiB a slot a layer), KDA S + conv blobs with record-mode
+//     verify rows (core/cache.h: commit stores keep, the next verify replays it). 3,366 B a token a rank with the
+//     drafter's layer.
+//   · MLA under the split: each rank attends all 64 heads over the selected tokens it owns → bf16 partial (o / l) + lse
+//     → the peer's 32 heads' half sent to it (an all-gather of half pieces, 32 KiB a row) → the exact fp32 merge of this
+//     rank's heads. The absorbed q of all 64 heads: decode kind = own heads + a q_lat all-gather (32 KiB a row; fewer
+//     bytes than the other half of q_b + W_UK); prefill = q_b / kv_b whole (P602: at 128K 2984 → 2841 ms a chunk).
 #include "model/model.h"
 
 #include <algorithm>
@@ -43,6 +49,14 @@ T* dmalloc(size_t n) {
   return static_cast<T*>(p);
 }
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
+double mem_avail_gib() {
+  std::ifstream f("/proc/meminfo");
+  std::string k, unit;
+  long v = 0;
+  while (f >> k >> v >> unit)
+    if (k == "MemAvailable:") return double(v) / (1 << 20);
+  return 0.0;
+}
 // idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
 // bound only sizes the grid / workspace)
 int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1) << 14, cap)); }
@@ -73,7 +87,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // ---- caches
   if (patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
   cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank);
-  k_mla_ = cache_->pos_kind("mla", size_t(kMlaLat) * 2, kDsaLayers, 1, 2048);
+  // MLA latent rows fp8_ds_mla (528 B), split by position as the indexer's pages: a 256-token page on rank (t >> 8) & 1
+  k_mla_ = cache_->pos_kind("mla", kMlaRowFp8, kDsaLayers, 1, 256, 2);
   k_idx_ = cache_->pos_kind("idx", size_t(kIdxKeyBytes) + 4, kDsaLayers, kIdxPool, kIdxPagePools, 2);
   k_ring_ = cache_->state_kind("ring", size_t(kIdxRing) * 2 * kIdxDim * 2, kDsaLayers);
   k_kda_ = cache_->state_kind("kda", kda_state_bytes(), kKdaLayers, 0, kda_rec_row_bytes(), kKdaRecRows);
@@ -81,6 +96,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (c_.mtp) {  // the drafter: its caches with the target's, its layer 45
     MtpCfg mc;
     mc.rank = c_.rank, mc.tp = 2, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.ndraft = c_.ndraft;
+    // the checkpoint's own forms (boss 11-30): the target's MXFP8 lm_head, kv_b MXFP8 as stored, W4A16 experts
+    mc.head = patch::on(patch::mtp_nvfp4_head) ? kMtpHeadNvfp4 : kMtpHeadTarget;
+    mc.kvb_fp8 = true;
     MtpShared sh;
     sh.embed = emb_, sh.vocab_off = c_.rank * kVocabHalf, sh.vocab_rows = kVocabHalf, sh.vocab = kVocab;
     sh.lm_head = &lm_, sh.comm = pc_.get(), sh.s = s_;
@@ -98,8 +116,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     idx_ws_bytes_ = std::max(dec, pf);
     k_idxws_ = cache_->workspace("idx_select", idx_ws_bytes_, 1, 1);
   }
-  if (pool_) {  // the slots' whole contexts (tests; the server's kv_pool_init sizes it by free memory)
-    const size_t want = cache_->need(c_.ctx) * c_.slots + 16;
+  if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room; kv_pool_init sizes it by the
+                // free memory (the server)
+    size_t want = cache_->need(c_.ctx) * c_.slots + 16;
+    if (double(want) * 2 / 1024 > mem_avail_gib() - 20.0)
+      want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 16;
     if (!pool_->resize(want)) qlog::fail("kv pool", "%zu chunks", want);
   }
   cache_->ready(s_);
@@ -107,6 +128,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 #if GLM53F_MTP
   if (mtp_) mtp_->bind(*cache_);
 #endif
+  hold_ = dmalloc<bf16>(size_t(c_.slots) * kHidden);
+  hold_pos_.assign(c_.slots, -1);
   cache_->flush = [this](const std::vector<int>& sl, cudaStream_t) { flush_kda(sl); };
   {  // the KDA state / record tables [layer][slot]
     const int S = c_.slots;
@@ -149,7 +172,8 @@ Engine::~Engine() {
   si_.destroy();
   for (auto& w : L_) {
     if (!w) continue;
-    for (GemmLin* g : {&w->qkv, &w->o, &w->qkva, &w->qb, &w->dso, &w->gu, &w->down}) gemm_free(*g);
+    for (GemmLin* g : {&w->qkv, &w->o, &w->qkva, &w->qb, &w->qbf, &w->dso, &w->gu, &w->down}) gemm_free(*g);
+    if (w->kvbf) cudaFree(w->kvbf), w->kvb = nullptr;
     for (Lin* l : {&w->b, &w->fa, &w->fb, &w->ga, &w->gb, &w->iwq, &w->iwk, &w->igate}) lin_free(*l);
     mhc::release(w->mix_attn), mhc::release(w->mix_ffn);
     if (w->experts) moe::moe_free(w->experts);
@@ -160,7 +184,7 @@ Engine::~Engine() {
   gemm_free(lm_);
   for (auto& g : gws_) gemm_ws_free(g);
   if (msc_) moe::moe_scratch_free(msc_);
-  for (void* p : {(void*)emb_, (void*)norm_w_, mla_ws_, (void*)d_kst_tbl_, (void*)d_krec_tbl_, (void*)d_fst_,
+  for (void* p : {(void*)emb_, (void*)norm_w_, (void*)hold_, mla_ws_, (void*)d_kst_tbl_, (void*)d_krec_tbl_, (void*)d_fst_,
                   (void*)d_frec_, (void*)d_fn_})
     if (p) cudaFree(p);
   if (b_) {
@@ -169,7 +193,8 @@ Engine::~Engine() {
                     (void*)b.FA, (void*)b.GA, (void*)b.GF, (void*)b.GZ, (void*)b.CORE, (void*)b.AQ, (void*)b.AQS,
                     (void*)b.SQ, (void*)b.SQS, (void*)b.SH, (void*)b.QKA, (void*)b.QC, (void*)b.KVN, (void*)b.QB,
                     (void*)b.QI, (void*)b.KR, (void*)b.IG, (void*)b.IW, (void*)b.WQ, (void*)b.Q8, (void*)b.CAND,
-                    (void*)b.CAND2, (void*)b.IDX, (void*)b.CNT, (void*)b.QLAT, (void*)b.OLAT, (void*)b.V, (void*)b.HN,
+                    (void*)b.CAND2, (void*)b.IDX, (void*)b.CNT, (void*)b.QLAT, (void*)b.OLAT, (void*)b.V, (void*)b.HN, (void*)b.QX,
+                    (void*)b.PART, (void*)b.LSE, (void*)b.LX,
                     (void*)b.HR, (void*)b.LOGH, (void*)b.LOG, (void*)b.IDS_T, (void*)b.WTS_T})
       if (p) cudaFree(p);
   }
@@ -191,11 +216,13 @@ void Engine::alloc_buffers() {
   b.AQ = dmalloc<uint8_t>(MR * 6144), b.AQS = dmalloc<uint8_t>(MR * 192);
   b.SQ = dmalloc<uint8_t>(MR * 1024), b.SQS = dmalloc<uint8_t>(MR * 32), b.SH = dmalloc<bf16>(MR * H);
   b.QKA = dmalloc<bf16>(MR * 2048), b.QC = dmalloc<bf16>(MR * 1536), b.KVN = dmalloc<bf16>(MR * 512);
-  b.QB = dmalloc<bf16>(MR * 8192), b.QI = dmalloc<bf16>(MR * 4096), b.KR = dmalloc<bf16>(MR * 128);
+  b.QB = dmalloc<bf16>(MR * 16384), b.QI = dmalloc<bf16>(MR * 4096), b.KR = dmalloc<bf16>(MR * 128);
   b.IG = dmalloc<bf16>(MR * 128), b.IW = dmalloc<float>(MR * 32), b.WQ = dmalloc<float>(MR * 32);
   b.Q8 = dmalloc<uint8_t>(MR * 4096), b.CAND = dmalloc<IdxCand>(MR * kIdxList), b.CAND2 = dmalloc<IdxCand>(MR * 2 * kIdxList);
   b.IDX = dmalloc<int>(MR * kIdxLd), b.CNT = dmalloc<int>(MR);
   b.QLAT = dmalloc<bf16>(MR * 32 * 512), b.OLAT = dmalloc<bf16>(MR * 32 * 512), b.V = dmalloc<bf16>(MR * 8192);
+  b.QX = dmalloc<bf16>(MR * 64 * 512), b.PART = dmalloc<bf16>(MR * 64 * 512);
+  b.LSE = dmalloc<float>(MR * 64), b.LX = dmalloc<float>(MR * 64);
   b.HN = dmalloc<bf16>(MR * H), b.HR = dmalloc<bf16>(LR * H);
   b.LOGH = dmalloc<float>(LR * kVocabHalf), b.LOG = dmalloc<float>(LR * kVocab);
   b.IDS_T = dmalloc<int>(MR * 8), b.WTS_T = dmalloc<float>(MR * 8);
@@ -215,9 +242,19 @@ void Engine::alloc_buffers() {
 }
 
 MlaCache Engine::mla_cache(int l) const {
-  const PosView v = cache_->pos(k_mla_, l);
+  // this rank's rows: local token u = ((t >> 9) << 8) | (t & 255) of slot s at base + s·stride + u·528 (core/cache: a
+  // split kind's local pages contiguous a slot, the slot stride a whole number of pages)
+  const long p_own = 256L * c_.rank;
+  uint8_t* b0 = cache_->row_at(k_mla_, l, 0, p_own);
   MlaCache m;
-  m.kv = reinterpret_cast<bf16*>(v.base), m.slot_rows = long(v.stride / (kMlaLat * 2));
+  m.kv = b0, m.split = 2, m.rank = c_.rank, m.fp8 = true;
+  if (c_.slots > 1) {
+    const long long st = cache_->row_at(k_mla_, l, 1, p_own) - b0;
+    if (st % kMlaRowFp8) qlog::fail("model", "latent cache stride %lld not whole rows", st);
+    m.slot_rows = long(st / kMlaRowFp8);
+  } else {
+    m.slot_rows = long((c_.ctx + kSlack) / 2 + 512);
+  }
   return m;
 }
 IdxCache Engine::idx_cache(int l) const {
@@ -272,6 +309,22 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (!fl.empty()) flush_kda(fl);
   }
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
+#if GLM53F_MTP
+  if (mtp_) {  // a slot's held row (the last of its previous plain / prefill step) gets its next token: this step's first
+    std::vector<MtpRows> rws;
+    for (int b = 0; b < B; b++) {
+      const int sl = slot[b];
+      if (verify || hold_pos_[sl] < 0 || hold_pos_[sl] != pos[ss[b]] - 1) continue;
+      MtpRows r;
+      r.slot = sl, r.pos0 = int(hold_pos_[sl]), r.n = 1, r.row = sl, r.next = {ids[ss[b]]};
+      rws.push_back(r);
+      hold_pos_[sl] = -1;
+    }
+    if (!rws.empty()) mtp_->feed(hold_, kHidden, rws, false);
+    if (verify)
+      for (int sl : slot) hold_pos_[sl] = -1;
+  }
+#endif
   // the step's host arrays
   M_ = M, B_ = B, prefill_ = prefill, verify_ = verify;
   ids_ = ids, pos_ = pos, slot_ = slot, ss_ = ss;
@@ -303,13 +356,18 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   } else {
     for (int b = 0; b < B; b++) hist_[slot[b]] = end[b];
 #if GLM53F_MTP
-    if (mtp_) {  // the drafter's caches for these rows (the last row's next token: next_after or −1 → held)
+    if (mtp_) {  // the drafter's caches for these rows; a last row with no next token yet is held (drafter + hold_)
       std::vector<MtpRows> rws(B);
       for (int b = 0; b < B; b++) {
         MtpRows& r = rws[b];
         r.slot = slot[b], r.pos0 = pos[ss[b]], r.n = ss[b + 1] - ss[b], r.row = ss[b];
         r.next.assign(ids.begin() + ss[b] + 1, ids.begin() + ss[b + 1]);
-        r.next.push_back(b < int(next_after.size()) ? next_after[b] : -1);
+        const int nx = b < int(next_after.size()) ? next_after[b] : -1;
+        r.next.push_back(nx);
+        hold_pos_[slot[b]] = nx < 0 ? end[b] - 1 : -1;
+        if (nx < 0)
+          CUDA_CHECK(cudaMemcpyAsync(hold_ + size_t(slot[b]) * kHidden, HN_ + size_t(ss[b + 1] - 1) * kHidden,
+                                     kHidden * 2, cudaMemcpyDeviceToDevice, s_));
       }
       mtp_->feed(HN_, kHidden, rws, prefill);
     }
@@ -439,7 +497,7 @@ void Engine::reset(int slot) {
   if (slot < 0 || slot >= c_.slots) qlog::fail("reset", "slot %d", slot);
   CUDA_CHECK(cudaStreamSynchronize(s_));
   cache_->reset(slot, s_);
-  hist_[slot] = 0;
+  hist_[slot] = 0, hold_pos_[slot] = -1;
 #if GLM53F_MTP
   if (mtp_) mtp_->reset(slot);
 #endif
@@ -449,7 +507,7 @@ void Engine::reset(int slot) {
 void Engine::set_history(int slot, long n) {
   if (slot < 0 || slot >= c_.slots || n < 0 || n > c_.ctx) qlog::fail("history", "slot %d at %ld", slot, n);
   if (cache_->rec_pending(k_kda_, slot)) flush_kda({slot});
-  hist_[slot] = n;
+  hist_[slot] = n, hold_pos_[slot] = -1;
 }
 
 SpecTarget Engine::target() {
@@ -484,7 +542,10 @@ SpecTarget Engine::target() {
 
 void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   mrows_.assign(q.size(), MtpRows{});
-  for (size_t b = 0; b < q.size(); b++) mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
+  for (size_t b = 0; b < q.size(); b++) {
+    mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
+    hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
+  }
 #if GLM53F_MTP
   if (mtp_ && spec) {
     mtp_->draft(q, HN_, kHidden, mrows_, *spec);
@@ -497,7 +558,7 @@ void Engine::draft_held(const std::vector<SpecSeq*>& q) {
 bool Engine::ckpt_save(int slot, int k) { return cache_->ckpt_save(slot, k, hist_.at(slot), s_); }
 long Engine::ckpt_restore(int slot, int k) {
   const long q = cache_->ckpt_restore(slot, k, hist_.at(slot), s_);
-  hist_[slot] = q;
+  hist_[slot] = q, hold_pos_[slot] = -1;
 #if GLM53F_MTP
   if (mtp_) mtp_->rewind(slot, q);
 #endif
@@ -505,7 +566,7 @@ long Engine::ckpt_restore(int slot, int k) {
 }
 bool Engine::ckpt_copy(int dst, int src, int k) {
   if (!cache_->ckpt_copy(dst, src, k, hist_.at(src), s_)) return false;
-  hist_[dst] = cache_->ckpt_pos(src, k);
+  hist_[dst] = cache_->ckpt_pos(src, k), hold_pos_[dst] = -1;
 #if GLM53F_MTP
   if (mtp_) mtp_->reset(dst), mtp_->rewind(dst, hist_[dst]);
 #endif
@@ -514,16 +575,7 @@ bool Engine::ckpt_copy(int dst, int src, int k) {
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (!pool_) return 0;
-  auto avail = [] {
-    std::ifstream f("/proc/meminfo");
-    std::string k;
-    long v = 0;
-    std::string unit;
-    while (f >> k >> v >> unit)
-      if (k == "MemAvailable:") return double(v) / (1 << 20);
-    return 0.0;
-  };
-  float a = float(avail()), both[2] = {a, a};
+  float a = float(mem_avail_gib()), both[2] = {a, a};
   float* d = dmalloc<float>(3);
   CUDA_CHECK(cudaMemcpy(d + 2, &a, 4, cudaMemcpyHostToDevice));
   comm_->all_gather_f32(d + 2, d, 1, s_);

@@ -19,15 +19,16 @@ INIT_CALLS = ()     # (the drafter is made at init: its caches are declared with
 
 # MODEL: memory per rank (the start check in main.py; tests/mem_report.py groups the weights by MEM_GROUPS).
 # GLM-5.3-Flash (engine/src/model/model.cc, load_plan.md; estimates until mem_report re-measures them):
-#   weights 86.8 (experts 79.7 with the decoded E4M3 scales) + drafter 2.1 (layer 45, W4A16 experts, NVFP4 head copy)
+#   weights 86.8 (experts 79.7 with the decoded E4M3 scales) + drafter 1.9 (layer 45 as stored: W4A16 experts, MXFP8
+#   kv_b, the target's lm_head; P601 adds a 0.17 NVFP4 head copy)
 #   + at a 4096-row chunk: activations ~330 KB a row (1.3) + MoE scratch 82 KB a row (0.33) + the indexer's select
 #   workspace (fixed, ≤ 1.0) + GEMM / mHC / MLA workspaces (0.1) + CUDA context, graphs, RDMA staging (1.4)
 ENGINE_GIB = 93.0
 CHUNK_GIB = 1.7     # ~425 KB a row: activations, MoE scratch, mHC partials, GEMM act-quant
-# growing caches a token a rank: MLA latent rows bf16 512 × 11 layers, replicated (the attention splits heads: both
-# ranks attend every token) 11,264 B + indexer pooled keys 132 B per 4 tokens × 11 layers, split by position (half a
-# rank) 181.5 B + the drafter's layer (latent 1,024 + pooled keys 16.5)
-TOKEN_BYTES = 12486.0
+# growing caches a token a rank, split by position (a 256-token page on rank (t / 256) % 2, the indexer's pages; boss 11-30):
+# MLA latent rows FP8 (upstream SM120 fp8_ds_mla, kv_lora 512 / rope 0: 512 e4m3 + 4 fp32 scales = 528 B) × 11 layers
+# / 2 = 2,904 + indexer pooled keys 132 B per 4 tokens × 11 / 2 = 181.5 + the drafter's layer (528 + 33) / 2 = 280.5
+TOKEN_BYTES = 3366.0
 # fixed a slot a rank: KDA S + conv (2,170,880 B) and the verify records (16 × 73,728 B) × 34 layers + the indexer
 # rings (8 KiB) × 12 layers
 SLOT_BYTES = 34 * (2170880 + 16 * 73728) + 12 * 8192
