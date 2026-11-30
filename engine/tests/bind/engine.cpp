@@ -32,6 +32,12 @@ SpecTarget g_tg;
 std::map<int, SpecSeq> g_sq;     // per slot
 std::vector<PenSeen> g_pen;      // per slot; cnt == nullptr until pen_begin
 const float* g_last_verify = nullptr;
+int g_dcap = 0;  // tests (drafter_use): the MTP's drafts kept a round below its init count (its chain runs that many)
+void dcap(const std::vector<SpecSeq*>& q) {
+  if (g_dcap > 0)
+    for (SpecSeq* x : q)
+      if (int(x->drafts.size()) > g_dcap) x->drafts.resize(g_dcap);
+}
 int g_last_verify_rows = 0;
 
 template <typename T>
@@ -205,6 +211,11 @@ void draft_init() {
     g_last_verify = lg, g_last_verify_rows = int(ids.size());
     return lg;
   };
+  auto dr = g_tg.draft;
+  g_tg.draft = [dr](const std::vector<SpecSeq*>& q) {
+    dr(q);
+    dcap(q);
+  };
 }
 std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) {
   std::vector<SpecSeq*> v;
@@ -234,7 +245,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   float* row = const_cast<float*>(g_e->step_logits()) + size_t(lrow) * kVocab;
   const int tok = g_spec->first(r, row);
   r.src_ok = true;
-  if (draft) g_e->draft_held({&r});
+  if (draft) g_e->draft_held({&r}), dcap({&r});
   return tok;
 }
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
@@ -257,8 +268,15 @@ void drafter_use(const std::string& d, int ndraft) {
   g_sq.clear();
   const int k = drafter_of(d);
   g_e->use_drafter(k);
-  if (k == kDraftDflash) g_e->dflash()->set_ndraft(ndraft);
-  else if (ndraft != g_e->cfg().ndraft) qlog::fail("drafter_use", "mtp drafts %d (init %d)", ndraft, g_e->cfg().ndraft);
+  g_dcap = 0;
+  if (k == kDraftDflash) {
+    g_e->dflash()->set_ndraft(ndraft);
+  } else {  // fewer than its init count: the chain's first ndraft steps (Mtp::t_nd), the rest dropped before the verify
+    if (ndraft < 1 || ndraft > g_e->cfg().ndraft)
+      qlog::fail("drafter_use", "mtp drafts %d (init %d)", ndraft, g_e->cfg().ndraft);
+    g_e->mtp()->t_nd(ndraft);
+    if (ndraft < g_e->cfg().ndraft) g_dcap = ndraft;
+  }
   draft_init();
 }
 torch::Tensor dev_bf16(const bf16* p, long rows, long cols) {
