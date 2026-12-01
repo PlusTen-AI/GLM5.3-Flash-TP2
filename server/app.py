@@ -4,8 +4,10 @@ reasoning_content / content / tool_calls deltas; `stream_options.include_usage` 
 prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read again — a slot's history continued, or a
 prefix checkpoint restored). A dropped client cancels its request. Parameters the engine does not implement (logprobs,
 n > 1, guided decoding) are refused with 400 rather than silently ignored. Image / video parts are fetched, decoded and
-preprocessed (server/media.py) in worker threads, off the event loop: the other requests' streams go on meanwhile."""
+preprocessed (server/media.py) in worker threads, off the event loop: the other requests' streams go on meanwhile;
+a prompt's template render and tokenization run in one prep thread, also off the event loop."""
 import asyncio
+import functools
 import hmac
 import json
 import time
@@ -92,6 +94,12 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     think_cfg = think_cfg or {}
     app = FastAPI()
     media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
+    prep = ThreadPoolExecutor(1, thread_name_prefix="prep")  # render + tokenize: first come, first through
+
+    async def off(fn, *a, **kw):
+        """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
+        of the GIL while it runs)"""
+        return await asyncio.get_running_loop().run_in_executor(prep, functools.partial(fn, *a, **kw))
 
     async def parse(raw):
         return json.loads(raw) if len(raw) < BIG_BODY else await asyncio.to_thread(json.loads, raw)
@@ -100,7 +108,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         """chat.encode_chat(rd); a render with image / video parts is fetched, decoded and preprocessed there
         (server/media.py), in the media threads — the event loop keeps serving the other requests meanwhile."""
         if not getattr(rd, "media", ()):
-            return chat.encode_chat(rd)
+            return await off(chat.encode_chat, rd)
         return await asyncio.get_running_loop().run_in_executor(media_pool, chat.encode_chat, rd)
 
     def err(code, msg, param=None):
@@ -313,11 +321,12 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             b = await parse(await req.body())
             if "messages" in b:
                 thinking, level = thinking_mode(b)
-                rd = chat.render(normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking, level,
-                                 b.get("chat_template_kwargs"), add_generation_prompt=b.get("add_generation_prompt", True))
+                rd = await off(chat.render, normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking,
+                               level, b.get("chat_template_kwargs"),
+                               add_generation_prompt=b.get("add_generation_prompt", True))
                 ids = await encode(rd)
             else:
-                ids = chat.encode(str(b["prompt"]))
+                ids = await off(chat.encode, str(b["prompt"]))
         except (TemplateError, ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
         strs = [chat.tok.id_to_token(i) for i in ids] if b.get("return_token_strs") else None
@@ -349,7 +358,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
             tc, named = tool_choice(b, tl)
             kw = dict(b.get("chat_template_kwargs") or {})
             one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
-            rd = chat.render(normalize_messages(b["messages"]), tl, thinking, level, kw)
+            rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)
             thinking = rd.reasoning  # the reply starts inside <think> (not when continuing a raw last assistant turn)
             th.append(time.time())
             prompt = await encode(rd)
@@ -490,7 +499,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
         b = await req.json()
         try:
             p = b["prompt"]
-            prompt = list(p) if isinstance(p, list) and all(isinstance(x, int) for x in p) else chat.encode(str(p))
+            given = isinstance(p, list) and all(isinstance(x, int) for x in p)  # token ids already
+            prompt = list(p) if given else await off(chat.encode, str(p))
             r, q = submit(prompt, b, "completion")
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))

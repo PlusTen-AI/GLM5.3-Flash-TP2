@@ -203,7 +203,7 @@ from scheduler import Scheduler, VerifyCost  # noqa: E402
 eng = load_engine(0)
 eng.init(a.model, a.table, 0, head, sv["slots"], sv["context"], max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS,
          cl["nccl_port"], KV_POOL, bool(BLOCK), max(1, BLOCK), getattr(model, "DRAFTER", "mtp"))
-chat = Chat(a.model)
+chat = Chat(a.model, bool(sv["plain_specials"]))
 m = link.Mirror(eng, sock)
 for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
     t0 = time.time()
