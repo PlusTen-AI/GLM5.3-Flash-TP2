@@ -19,13 +19,21 @@
 // Prefix checkpoints (P146, server ckpt_*): a checkpoint at history position q holds what is not one row per position —
 // every state blob's live page and every pooled kind's open row (q % ratio ≠ 0: the row holding positions ⌊q/ratio⌋·ratio
 // … q − 1, rewritten later by the continuation; a paged kind: that row's whole page, whatever its layout; a split kind
-// counts it on both ranks, its owner copies it) — in pool chunks; restore puts them back and gives back the positional
-// chunks past q (+ slack) and the slot's checkpoints past q; copy gives an empty slot another slot's checkpoint (its
-// rows below q copied). Same rows, same bytes: the same bits as reading the prompt from 0.
+// counts it on both ranks, its owner copies it) — in pool chunks. The checkpoints live in one set of buffers all slots
+// share (server.checkpoints; which slot holds which is the server's choice, least recently used first): a buffer holds
+// one checkpoint of one slot (its holder). restore puts one back into its holder and gives back the positional chunks
+// past q (+ slack) and the holder's checkpoints past q; share gives an emptied slot another slot's checkpoint — the
+// positional chunks below q are the holder's own memory mapped again (KvPool::share, a prefix cache's shared blocks:
+// nothing read or copied), only the chunks q's rows fall in are copied. Same rows, same bytes: the same bits as reading
+// the prompt from 0. Shared chunks are never written: every write at positions ≥ q lands at or past span(q)'s lo, a
+// slot's shares end below it, and a restore to a point below a shared chunk first makes the chunks it rewrites its own
+// (copies of the ones that hold positions below q; the later ones given back).
 // Pool accounting (server kvguard): need(tokens) — chunks one sequence of that many positions maps; held(slot) — its
-// positional chunks; ckpt_need(q) / ckpt_held(slot) — a checkpoint's. reserve() throws KvFull ("KV pool full: …")
-// before anything changed when the pool has too few. Without a pool (P125 off) the positional arrays are allocated
-// whole at ready() and checkpoints are off.
+// positional chunks (shared ones too); sole(slot) — the ones no other slot maps (what reset gives back); ckpt_need(q) /
+// ckpt_held(slot) — a checkpoint's; share_maps(q) / share_copies(q) — what a share at q maps without new memory / copies
+// (a restore below a shared point copies at most that). reserve() throws KvFull ("KV pool full: …") before anything
+// changed when the pool has too few. The same counts on both ranks (split kinds count pages as bytes() does). Without
+// a pool (P125 off) the positional arrays are allocated whole at ready() and checkpoints are off.
 // Unmapping synchronises the streams given to streams() first (no queued kernel still reads the chunks).
 #pragma once
 #include <cuda_runtime.h>
@@ -115,12 +123,14 @@ class Caches {
   bool pooled() const { return pool_ != nullptr; }
   size_t need(long tokens) const;
   size_t held(int slot) const;
+  size_t sole(int slot) const;
   size_t free_chunks() const { return pool_ ? pool_->free_chunks() : 0; }
   size_t total_chunks() const { return pool_ ? pool_->total_chunks() : 0; }
   long cover(int slot) const { return cover_.at(slot); }  // positions mapped
   // positions < end[b] of slot[b] mapped (+ slack); KvFull before anything changed when the pool has too few
   void reserve(const std::vector<int>& slot, const std::vector<long>& end, cudaStream_t s);
-  // the slot starts over: positional chunks back, states zeroed (live page 0, no records), its checkpoints dropped
+  // the slot starts over: positional chunks back (shared ones stay with the other slots), states zeroed (live page 0,
+  // no records), its checkpoints dropped
   void reset(int slot, cudaStream_t s);
 
   // speculative rows: per slot the rows kept of its last verify (≥ 1: the state after row keep − 1 becomes live;
@@ -132,16 +142,27 @@ class Caches {
   // record kinds: replay the pending records of these slots now (the model's; before a checkpoint is taken)
   std::function<void(const std::vector<int>& slots, cudaStream_t s)> flush;
 
-  // P146 prefix checkpoints (needs the pool and the patch)
+  // P146 prefix checkpoints (needs the pool and the patch): n buffers all slots share
   bool ckpt_on() const;
-  void ckpt_init(int per_slot, cudaStream_t s);
+  void ckpt_init(int n, cudaStream_t s);  // every buffer emptied (the count is fixed by the first call)
+  int ckpt_buffers() const { return int(ck_.size()); }
   size_t ckpt_need(long q) const;
-  size_t ckpt_held(int slot) const;
-  bool ckpt_save(int slot, int k, long q, cudaStream_t s);           // false: the pool has too few chunks
-  long ckpt_restore(int slot, int k, long hist, cudaStream_t s);     // → q, the slot's new history
-  bool ckpt_copy(int dst, int src, int k, long src_hist, cudaStream_t s);  // false: too few chunks (nothing changed)
-  void ckpt_drop(int slot, int k);
-  long ckpt_pos(int slot, int k) const { return ck_.at(slot).at(k).pos; }
+  size_t ckpt_held(int slot) const;       // chunks of the slot's checkpoints
+  size_t ckpt_chunks(int id) const;       // chunks buffer id has mapped
+  // slot's state at history q into buffer id, over whatever it held (its chunks kept when they hold this one; else given
+  // back first) → false: the pool has too few chunks (the buffer is then empty)
+  bool ckpt_save(int slot, int id, long q, cudaStream_t s);
+  // slot back to its checkpoint in buffer id → q, the slot's new history; −1: going back below a shared chunk needs
+  // copies the pool has no chunks for (nothing changed)
+  long ckpt_restore(int slot, int id, long hist, cudaStream_t s);
+  // empty slot dst (reset) continues from another slot's checkpoint in buffer id (its holder's history src_hist) → q;
+  // −1: the pool has too few chunks for the copies (nothing changed)
+  long ckpt_share(int dst, int id, long src_hist, cudaStream_t s);
+  void ckpt_drop(int id);
+  long ckpt_pos(int id) const { return ck_.at(id).pos; }    // −1: empty
+  int ckpt_slot(int id) const { return ck_.at(id).slot; }   // its holder (−1: empty)
+  size_t share_maps(long q) const;
+  size_t share_copies(long q) const;
 
  private:
   struct Kind {
@@ -167,8 +188,9 @@ class Caches {
     uint8_t* p = nullptr;
   };
   struct Ck {
-    int id = -1;
+    int id = -1;  // its pool array (address range; −1: nothing to keep, every kind positional)
     long pos = -1;
+    int slot = -1;
   };
   int S_;
   long max_pos_, slack_;
@@ -178,7 +200,7 @@ class Caches {
   bool ready_ = false;
   std::vector<Kind> k_;
   std::vector<long> cover_;
-  std::vector<std::vector<Ck>> ck_;
+  std::vector<Ck> ck_;
   size_t ck_max_ = 0;
   std::vector<cudaStream_t> st_;
   long covered(long tokens) const { return std::min(max_pos_ + slack_, tokens + slack_); }
@@ -187,6 +209,11 @@ class Caches {
   uint8_t* base(const Kind& k, int layer) const;
   uint8_t* open_at(const Kind& k, int layer, int slot, long q) const;  // the open row's (page's) bytes; null: the peer's
   size_t ckpt_bytes(long q) const;
+  // a positional kind's bytes (this rank's array) at point q: [0, lo) holds positions < q only and no write at a
+  // position ≥ q touches it; [lo, hi) holds positions < q and is written later; past hi only positions ≥ q — the same
+  // on both ranks (a split kind: ⌊g0 / 2⌋ local pages below q's page g0, ⌈pages / 2⌉ up to hi, as bytes() counts)
+  void span(const Kind& k, long q, size_t& lo, size_t& hi) const;
+  void ck_free(Ck& e);  // the buffer empty, its chunks back
   void sync();
   void move(int slot, long q, uint8_t* ck, bool save, cudaStream_t s);
   void upload(Kind& k, cudaStream_t s);

@@ -5,6 +5,9 @@
 // lin_split_pf (p670_lin_parts.cuh) runs the K-split shapes the base prefill kernel does not take (split > 5, before: 64-row
 // passes of the decode kernel) as one tiled launch whose split sums are folded in registers in split order, same bits.
 // Formats: MXFP8 (W8A16: bf16 activations, weights dequantized exactly e4m3·2^(s−127), fp32 accumulate) and bf16.
+// Note: a checkpoint layer labelled MXFP8 is W8A8 (activations MXFP8 too, docs/new-engine.md §1) — this W8A16 path
+// widens it; a new engine runs such layers on a W8A8 format kernel (kernels/gemm) and keeps this one for bf16 weights
+// (and the 12-bit copies), or for a weight-only (W8A16) label.
 // Patch P013 lin_pack12 (p013_pack12.cuh): a bf16 Lin may also hold a lossless 12-bit copy (pack12 at upload) that the
 // decode kernel reads instead (M ≤ 64, same MMA operands → same bits, 25 % fewer bytes); M > 64 reads the bf16 copy.
 // Patches P097 lm12_only / P098 lin12_prefill (p098_lin12_prefill.cuh): a Lin uploaded with kPack12Only keeps only the

@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.4 — 2026-12-02
+- server: prefix checkpoints in one pool all slots share (128, least recently used out; never a slot's newest), kept also at the start of a prompt's last message and 1,024 tokens before its end — the same document with another question, or an edited last message, reads ~1K tokens again instead of up to 8K; a free slot takes over a busy slot's checkpoint with the caches below it mapped again (no copy, no second read)
+- server: /metrics' num_drafts counts the drafts each sequence verified from the engine's own count (spec_verified), not a Python copy of its rule
+
 ## 0.1.3 — 2026-12-01
 - server: `server.plain_specials` takes effect (the chat front was built without it; the default, true, was unaffected); a prompt's template render and tokenization (chat, /tokenize, /v1/completions) run in a prep thread, off the event loop, so the other requests' streams go on meanwhile
 

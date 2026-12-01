@@ -5,9 +5,12 @@ or forced tokens), call (an engine call that may meet a full pool) and poll (eve
 Pool (engine kv_*): the slots' growing caches share one pool of 2 MiB chunks taken at start (kv_pool_init: the room left
 on the node with less of it after the warm-up, less server.memory_free_gib, at most server.kv_pool_gib), mapped as a
 sequence grows. A request is placed only when the pool can hold its prompt + min(max_tokens, server.output_reserve) on
-top of what the running requests may still map within their reservations; idle slots (whose caches a later prompt could
-continue) give theirs back first, least recently used first, then the busy slots' prefix checkpoints (P146; a checkpoint
-is taken only when the pool has its chunks beyond those reservations); else it waits (first come, first served). A request no
+top of what the running requests may still map within their reservations; the prefix checkpoints (P146, the buffers
+all slots share; one is taken only when the pool has its chunks beyond those reservations) and the idle slots (whose
+caches a later prompt could continue; an emptied slot's checkpoints go with it) give theirs back first, least recently
+used first (a checkpoint by its last save / restore / share, a slot by its last request; a slot whose caches are all
+shared with another frees nothing alone: after the others); else it waits (first come, first served). Chunks two slots
+map (a prefix taken over with ckpt_share) count once: a slot gives back only the ones no other slot maps. A request no
 pool could ever hold is refused (vLLM's 400: the HTTP front's max_model_len is what one request can have; here too, for
 a prompt that reached the scheduler some other way). A reply that grows past its reservation takes another
 output_reserve tokens' worth as it goes and ends with finish "length" only when the pool has none left. The engine
@@ -59,32 +62,34 @@ class KvGuard:
         return sum(max(0, self.need(x.kv_tok) - self.eng.kv_held(x.slot.i)) for x in sched.running
                    if x.slot is not None and getattr(x, "kv_tok", 0))
 
-    def room(self, sched, need, keep, extra=0, src=None):
-        """`need` chunks free beyond the running requests' promises (+ `extra` about to come back): idle slots other than
-        `keep` give theirs back, least recently used first, then (P146) the busy slots' checkpoints but `src`'s (the slot
-        a request is about to copy one from), the lowest first → whether it fits"""
+    def room(self, sched, need, keep, extra=0, avoid=()):
+        """`need` chunks free beyond the running requests' promises (+ `extra` about to come back): (P146) the
+        checkpoints but `avoid` (the placed slot's own, a takeover's source) and the idle slots but `keep` give theirs
+        back, least recently used first → whether it fits"""
         while self.eng.kv_free() + extra - self.promised(sched) < need:
-            idle = [s for s in sched.slots if s.req is None and s is not keep and
-                    (self.eng.kv_held(s.i) > 0 or s.ck)]
-            if idle:
-                sched._reset(min(idle, key=lambda x: x.used))
-                continue
-            ck = [(p, s.i, k) for s in sched.slots if s.req is not None and s is not src for k, (p, _) in s.ck.items()]
-            if not ck:
+            c = [(t, 0, k) for k, t in sched.ck_t.items() if k not in avoid]
+            c += [(s.used + (0 if self.eng.kv_sole(s.i) or s.ck else 1e12), 1, s.i) for s in sched.slots
+                  if s.req is None and s is not keep and (self.eng.kv_held(s.i) > 0 or s.ck)]
+            if not c:
                 return False
-            _, i, k = min(ck)
-            sched._ck_drop(sched.slots[i], k)
+            _, kind, x = min(c)
+            if kind:
+                sched._reset(sched.slots[x])
+            else:
+                sched._ck_drop(sched.ck_of[x], x)
         return True
 
     def ckpt_room(self, sched, need):
         """P146: a checkpoint's `need` chunks free beyond the running requests' promises (nothing given back for it)"""
         return not self.pool or self.eng.kv_free() - self.promised(sched) >= need
 
-    def admit(self, sched, r, s, keep, src=None):
+    def admit(self, sched, r, s, keep, src=None, ck=None):
         """Before r takes slot s, which keeps the first `keep` positions of its history (all: continuing it; fewer: P146,
-        restoring a checkpoint there — the caches above it and the checkpoints above it come back; 0: the slot starts
-        over, everything comes back; src: the busy slot whose checkpoint it then copies): False = wait (memory low, or
-        no room yet); None = refused (r ended with an error); True = placed, r.kv_tok = its reservation."""
+        restoring its checkpoint there — the caches above it and the checkpoints above it come back, going back below a
+        prefix shared with another slot copies the chunks it rewrites; 0: the slot starts over, everything comes back;
+        src: the busy slot whose checkpoint `ck` at `keep` it then takes over — s starts over and maps src's chunks below
+        it): False = wait (memory low, or no room yet); None = refused (r ended with an error); True = placed, r.kv_tok
+        = its reservation."""
         if self.low:
             return False
         if not self.pool:
@@ -97,15 +102,21 @@ class KvGuard:
             sched._push(r, [], "error")
             return None
         T = min(self.cap, L + min(r.max_tokens, self.reserve)) + SLACK
-        mapped = self.eng.kv_held(s.i)
-        if not keep:
-            held = 0
+        mapped, sole = self.eng.kv_held(s.i), self.eng.kv_sole(s.i)
+        cks = sum(n for p, n in s.ck.values() if src is not None or not keep or p > keep)  # its checkpoints that go
+        if src is not None:  # P146 takeover: s starts over, then maps src's chunks below keep (no new memory)
+            held, extra = self.eng.kv_shared(keep), sole + cks
+        elif not keep:
+            held, extra = 0, sole + cks
         elif keep >= len(s.hist):
-            held = mapped
-        else:  # P146: the caches above the checkpoint (+ slack) come back
+            held, extra = mapped, 0
+        else:  # P146: the caches above the checkpoint (+ slack) come back — the ones no other slot maps
             held = min(mapped, self.need(keep))
-        extra = mapped - held + sum(n for p, n in s.ck.values() if not keep or p > keep)  # what comes back
-        if not self.room(sched, max(0, self.need(T) - held), s, extra, src):
+            extra = min(mapped - held, sole) + cks
+            if sole < mapped:  # a prefix shared with another slot: going back below it copies what it rewrites
+                held = max(0, held - self.eng.kv_copies(keep))
+        # (s's own checkpoints stay: the ones that go are counted in extra, the one restored is needed; a takeover's too)
+        if not self.room(sched, max(0, self.need(T) - held), s, extra, set(s.ck) | {ck}):
             return False
         r.kv_tok = T
         return True

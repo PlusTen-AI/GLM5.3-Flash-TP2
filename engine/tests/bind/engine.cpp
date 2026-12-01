@@ -428,6 +428,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         nogil());
   m.def("spec_logits", []() { return rows_out(g_last_verify, g_last_verify_rows); }, nogil());
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
+  // the drafts each sequence of the last spec_round / spec_copy verified (its order; /metrics' num_drafts)
+  m.def("spec_verified", []() { return g_spec ? g_spec->verified : std::vector<int>{}; });
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
   m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // (the MTP has no confidence head: empty)
   // tests (test_dflash.py's P684 checks): P684 spec_adapt's rule (core/spec.h SpecRule; both ranks): th = [t2, t3, …]
@@ -458,12 +460,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1, py::arg("draft_next") = true, nogil());
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
-  m.def("ckpt_save", [](int s, int k) { return g_e->ckpt_save(s, k); }, nogil());
-  m.def("ckpt_restore", [](int s, int k) { g_sq.erase(s); return g_e->ckpt_restore(s, k); }, nogil());
-  m.def("ckpt_copy", [](int d, int s, int k) { g_sq.erase(d); return g_e->ckpt_copy(d, s, k); }, nogil());
-  m.def("ckpt_drop", [](int s, int k) { g_e->ckpt_drop(s, k); }, nogil());
-  m.def("ckpt_pos", [](int s, int k) { return g_e->ckpt_pos(s, k); });
+  m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());
+  m.def("ckpt_restore", [](int s, int id) {
+    const long q = g_e->ckpt_restore(s, id);
+    if (q >= 0) g_sq.erase(s);
+    return q;
+  }, nogil());
+  m.def("ckpt_share", [](int d, int id) { g_sq.erase(d); return g_e->ckpt_share(d, id); }, nogil());
+  m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
+  m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
+  m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });
   m.def("ckpt_need", [](long q) { return g_e->ckpt_need(q); });
+  m.def("ckpt_chunks", [](int id) { return g_e->ckpt_chunks(id); });
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
   m.def("vision_init", &vision_init, nogil());
   m.def("vision_encode", &vision_encode, nogil());
@@ -492,6 +500,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("kv_on", []() { return g_e->caches().pooled(); });
   m.def("kv_need", [](long t) { return g_e->kv_need(t); });
   m.def("kv_held", [](int s) { return g_e->kv_held(s); });
+  m.def("kv_sole", [](int s) { return g_e->kv_sole(s); });
+  m.def("kv_shared", [](long q) { return g_e->kv_shared(q); });
+  m.def("kv_copies", [](long q) { return g_e->kv_copies(q); });
   m.def("kv_free", []() { return g_e->kv_free(); });
   m.def("kv_total", []() { return g_e->kv_total(); });
 }

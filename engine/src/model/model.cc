@@ -663,9 +663,10 @@ void Engine::use_drafter(int d) {
   active_ = d;
 }
 
-bool Engine::ckpt_save(int slot, int k) { return cache_->ckpt_save(slot, k, hist_.at(slot), s_); }
-long Engine::ckpt_restore(int slot, int k) {
-  const long q = cache_->ckpt_restore(slot, k, hist_.at(slot), s_);
+bool Engine::ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+long Engine::ckpt_restore(int slot, int id) {
+  const long q = cache_->ckpt_restore(slot, id, hist_.at(slot), s_);
+  if (q < 0) return q;
   hist_[slot] = q, hold_pos_[slot] = -1;
   drop_mrows(slot);
 #if GLM53F_MTP
@@ -673,14 +674,18 @@ long Engine::ckpt_restore(int slot, int k) {
 #endif
   return q;
 }
-bool Engine::ckpt_copy(int dst, int src, int k) {
-  if (!cache_->ckpt_copy(dst, src, k, hist_.at(src), s_)) return false;
-  hist_[dst] = cache_->ckpt_pos(src, k), hold_pos_[dst] = -1;
+long Engine::ckpt_share(int dst, int id) {
+  const int src = cache_->ckpt_slot(id);
+  if (src < 0 || src >= c_.slots || src == dst) qlog::fail("ckpt", "share to slot %d from buffer %d (slot %d)", dst, id, src);
+  if (hist_.at(dst)) qlog::fail("ckpt", "share: slot %d holds %ld positions (reset it first)", dst, hist_[dst]);
+  const long q = cache_->ckpt_share(dst, id, hist_.at(src), s_);
+  if (q < 0) return q;
+  hist_[dst] = q, hold_pos_[dst] = -1;
   drop_mrows(dst);
 #if GLM53F_MTP
-  if (mtp_) mtp_->reset(dst), mtp_->rewind(dst, hist_[dst]);
+  if (mtp_) mtp_->reset(dst), mtp_->rewind(dst, q);
 #endif
-  return true;
+  return q;
 }
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {

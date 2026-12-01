@@ -226,7 +226,7 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_en
                   checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
                   prefill_marks=bool(sv["prefill_marks"]), copy=COPY and eng.patch_on("copy_draft"),
                   copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
-                  prob_drafts=bool(getattr(model, "PROB_DRAFTS", False)),
+                  prob_drafts=bool(getattr(model, "PROB_DRAFTS", False)), msg_start=chat.msg_start,
                   vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and eng.patch_on("verify_cost")
                   else None)
 front.app = build(chat, sched, sv["served_name"], kv.max_tokens(), S["thinking"], int(sv["max_tokens"]))

@@ -262,6 +262,7 @@ class Chat:
         self.calls_end = a[hr.CALLS_END] if hr.CALLS_END else None
         self.call, self.call_end = a[hr.CALL], a[hr.CALL_END]
         self.markers = set(self.ids.values())
+        self.msg_start = {a[s] for s in hr.MSG_STARTS}  # tokens that open a message (P146's last-message checkpoint)
         with open(os.path.join(model_dir, "generation_config.json")) as f:
             gc = json.load(f)
         eos = gc.get("eos_token_id", [])

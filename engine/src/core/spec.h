@@ -107,6 +107,7 @@ class Spec {
   // a copy round of one sequence: then the drafts unless every copied token and then `follow` (≥ 0) came out
   std::vector<int> copy(const SpecTarget& t, SpecSeq& q, const std::vector<int>& copy, int follow, bool draft_next);
   SpecStats stats;
+  std::vector<int> verified;  // the last round's (or copy round's) verified drafts per sequence, in its order
 
   // prob drafts: per slot how its current drafts were drawn (prob: from q with these parameters), their q rows
   struct QDraw {
