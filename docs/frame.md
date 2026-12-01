@@ -62,14 +62,21 @@ step's host arrays and picks the mode; `forward` becomes `prog.run(prog.plan(M, 
 - Views kernels receive: `PosView::at(slot, pos)` (each slot's rows contiguous: base + slot·stride), `PageView`
   (`page(s, g)`, `at(s, pos)`, `own(pos)`), host `row_at(kind, layer, slot, pos)`, `StateView` (`page`, device `cur(s)`
   = the live page, `after(s, j)` = the page of the state after verify row j), `RecView`.
-- P125: `need(tokens)`, `held(slot)`, `free_chunks()`, `total_chunks()`, `reserve(slots, ends)` (KvFull "KV pool
-  full: …" before anything changed), `reset(slot)` (chunks back, states zeroed, its checkpoints dropped).
+- P125: `need(tokens)`, `held(slot)`, `sole(slot)` (the chunks no other slot maps), `free_chunks()`, `total_chunks()`,
+  `reserve(slots, ends)` (KvFull "KV pool full: …" before anything changed), `reset(slot)` (chunks back — shared ones
+  stay with the other slot —, states zeroed, its checkpoints dropped).
 - Speculative rows: `commit(slots, keep)` — page kinds flip the live page to the state after the kept rows (no copy;
   keep 0 = rollback), record kinds store keep for the model's replay (`flush` hook before a checkpoint).
-- P146: `ckpt_init(n)`, `ckpt_need(q)`, `ckpt_save(slot, k, q)` (the live state pages + the pooled kinds' open rows — a
-  paged kind's whole open page, counted on both ranks, copied by its owner),
-  `ckpt_restore(slot, k, hist)` → q (chunks past q and the slot's later checkpoints back), `ckpt_copy(dst, src, k,
-  hist)` (rows below q copied), `ckpt_drop` — the server's ckpt_* calls one to one.
+- P146: `ckpt_init(n)` (n buffers all slots share; the server picks which, least recently used first),
+  `ckpt_need(q)`, `ckpt_save(slot, id, q)` (the live state pages + the pooled kinds' open rows — a paged kind's whole
+  open page, counted on both ranks, copied by its owner; a buffer still mapped for the new bytes is overwritten in
+  stream order, its chunks kept: no unmap / map / access a save), `ckpt_restore(slot, id, hist)` → q (chunks past q and
+  the slot's later checkpoints back; below a prefix shared with another slot the chunks it rewrites become its own
+  copies first; −1 when the pool has no chunks for them), `ckpt_share(dst, id, hist)` → q (an emptied slot takes
+  another slot's checkpoint: the positional chunks below q are the holder's mapped again — `KvPool::share`, no copy —
+  the ones q's rows fall in copied; −1: no chunks for those), `ckpt_drop(id)`, `ckpt_pos(id)` / `ckpt_slot(id)`,
+  `share_maps(q)` / `share_copies(q)` (the server's accounting) — the server's ckpt_* calls one to one. Shared chunks
+  are never written: every write at a position ≥ q lands past what a share at q maps.
 
 ## The model's Engine (model/model.{h,cc})
 - `step(ids, pos, slot, seq_start, all_logits, rows)`: validates rows, builds the step's small host arrays, decides the

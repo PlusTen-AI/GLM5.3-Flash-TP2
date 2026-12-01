@@ -106,16 +106,20 @@ class Engine {
   SpecTarget target();
   // the first drafts after a prompt (spec_begin): from each slot's held last prompt row (MtpRows n = 0)
   void draft_held(const std::vector<SpecSeq*>& q);
-  // P146 prefix checkpoints (core/cache.h; the drafter's caches are kinds of the same Caches): save at the slot's
-  // history; restore → the slot's history (the drafter rewound); copy: dst continues from src's checkpoint
+  // P146 prefix checkpoints (core/cache.h; the drafter's caches are kinds of the same Caches) in n buffers all slots
+  // share: save the slot's state at its history into buffer id; restore → the slot's history (the drafter rewound; −1:
+  // no chunks for the copies, nothing changed); share: an emptied slot dst continues from another slot's checkpoint
+  // (the caches below it mapped again) → its history, −1 as restore
   bool ckpt_on() const { return cache_->ckpt_on(); }
   void ckpt_init(int n) { cache_->ckpt_init(n, s_); }
-  bool ckpt_save(int slot, int k);
-  long ckpt_restore(int slot, int k);
-  bool ckpt_copy(int dst, int src, int k);
-  void ckpt_drop(int slot, int k) { cache_->ckpt_drop(slot, k); }
-  long ckpt_pos(int slot, int k) const { return cache_->ckpt_pos(slot, k); }
+  bool ckpt_save(int slot, int id);
+  long ckpt_restore(int slot, int id);
+  long ckpt_share(int dst, int id);
+  void ckpt_drop(int id) { cache_->ckpt_drop(id); }
+  long ckpt_pos(int id) const { return cache_->ckpt_pos(id); }
+  int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
+  size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
 
   // ---- the drafter (model/mtp.h): what it reads from the target ---------------------------------------------------
   // h = the final-norm rows of the last step [M][4096] bf16 (every row of the step); after a prefill / plain step the
@@ -168,6 +172,9 @@ class Engine {
   size_t kv_total() const { return cache_->total_chunks(); }
   size_t kv_held(int slot) const { return cache_->held(slot); }
   size_t kv_need(long tokens) const { return cache_->need(tokens); }
+  size_t kv_sole(int slot) const { return cache_->sole(slot); }          // chunks only this slot maps
+  size_t kv_shared(long q) const { return cache_->share_maps(q); }     // chunks a share at q maps from the holder
+  size_t kv_copies(long q) const { return cache_->share_copies(q); }   // chunks it copies
 
   // the op table (layer.cc) needs these
   struct Bufs;

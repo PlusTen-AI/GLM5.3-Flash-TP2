@@ -110,8 +110,9 @@ and its verify records, ~38 MiB.
   (`server/kvguard.py`).
 - What only moves forward: each KDA layer's state S and short-conv history, and each DSA layer's ring of the last raw
   indexer keys (the open pool's members) with the open pool row. P146 prefix checkpoints copy exactly those, one size
-  for any history; a prompt that leaves a slot's history part-way restores the longest checkpoint at or below the
-  common prefix.
+  for any history, in buffers all slots share (least recently used first); a prompt that leaves a slot's history
+  part-way restores the longest checkpoint at or below the common prefix, and a free slot takes over a busy slot's
+  checkpoint with the caches below it shared (the same memory mapped twice).
 - Rollback after a verify: positional rows need nothing — the next step rewrites every rejected position before
   reading it. The KDA state is not written per draft: a verify keeps per-row records (up to 16 rows a sequence), the
   commit stores how many rows were kept, and the state's next use replays them first — bitwise plain decoding's state.

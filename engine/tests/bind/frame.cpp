@@ -187,7 +187,7 @@ struct Toy {
     ks = cache->state_kind("state", H * 2, NLAY / 2, kSpec);
     cache->ready(s);
     cache->streams({s});
-    cache->ckpt_init(1, s);
+    cache->ckpt_init(SLOTS, s);  // (buffer sl: slot sl's)
     build();
     prog.init(pc.get(), s, {16, 16, 8, 3, 230});
     CUDA_CHECK(cudaStreamSynchronize(s));
@@ -466,7 +466,7 @@ struct Toy {
       set_step({sl}, {int(h[sl])}, false, {int(h[sl]) - 1});
       prog.exec(prog.plan(M, PMode{}));
       hist[sl] = h[sl];
-      if (!cache->ckpt_save(sl, 0, hist[sl], s)) qlog::fail("toy", "checkpoint of slot %d", sl);
+      if (!cache->ckpt_save(sl, sl, hist[sl], s)) qlog::fail("toy", "checkpoint of slot %d", sl);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
   }
@@ -499,7 +499,7 @@ struct Toy {
 
   py::dict run(const std::string& n, bool derived) {
     const Case k = kase(n);
-    for (int sl : k.slots) hist[sl] = cache->ckpt_restore(sl, 0, hist[sl], s);
+    for (int sl : k.slots) hist[sl] = cache->ckpt_restore(sl, sl, hist[sl], s);
     set_step(k.slots, k.rows, k.verify, k.lrows);
     const PMode m = mode(n, derived);
     const auto& P = prog.plan(M, m);

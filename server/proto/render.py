@@ -39,6 +39,8 @@ GRAMMAR = ("<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")  # a call's
 KNOWN_ROLES = ("system", "user", "assistant", "tool")  # roles the template compares against (it prints no other role)
 KWARGS = ("clear_thinking",)  # client chat_template_kwargs passed through (the template's default: false — every
                               # turn keeps its reasoning, so a next turn continues the slot's history)
+MSG_STARTS = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")  # the role markers that open a message: the
+# scheduler keeps a prefix checkpoint at the start of a prompt's last message (P146)
 
 # noncharacters: never assigned, so text that has them is rare — the pair is still checked per request
 _MARKS = [chr(c) for c in range(0xFDD0, 0xFDF0)] + [chr((p << 16) | 0xFFFE) for p in range(1, 17)] + \

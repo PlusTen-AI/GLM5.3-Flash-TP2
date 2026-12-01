@@ -191,6 +191,7 @@ std::vector<std::vector<int>> Spec::round(const SpecTarget& tg, const std::vecto
     out[b] = t;
     stats.verified += kv[b], stats.accepted += nacc[b], stats.emitted += kp;
   }
+  verified = kv;
   if (tg.emitted)
     for (const auto& t : out) tg.emitted(t);
   tg.commit(seqs, p0, nr, keep);
@@ -264,6 +265,7 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   const int kp = q.cap > 0 ? std::min<int>(q.cap, int(t.size())) : int(t.size());
   t.resize(kp);
   stats.verified += k, stats.accepted += nacc, stats.emitted += kp;
+  verified.assign(1, k);
   if (tg.emitted) tg.emitted(t);
   tg.commit({&q}, {q.pos}, {M}, {kp});
   if (pen && kp > 1) {

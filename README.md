@@ -23,7 +23,7 @@ two-rail RDMA between them. No quality is traded for speed.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 0.1.3 │
+│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 0.1.4 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            47.1 tok/s │
 │   code · JSON · counting (8K context)                            │    45.0 · 50.3 · 67.8 │
@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 0.1.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 0.1.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -262,11 +262,14 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
   `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
-- **Prefix checkpoints**: before every prompt's last row and every 8,192 prefill tokens a slot keeps what cannot step back
-  (the 34 KDA layers' recurrent state and short-conv history, the indexer's ring of the last raw keys: ~70 MiB a
-  node) in the pool. A prompt that leaves the
-  history part-way (an agent that drops the last reply's reasoning, an edited earlier message) restores the longest
-  one at or below the common prefix instead of reading it again; the same prompt sent again runs only its last row.
+- **Prefix checkpoints**: before every prompt's last row, at the start of its last message, 1,024 tokens before its end
+  and every 8,192 prefill tokens the state that cannot step back (the 34 KDA layers' recurrent state and short-conv
+  history, the indexer's ring of the last raw keys: ~70 MiB a node) is kept in the pool — 128 checkpoints all slots
+  share, least recently used first out. A prompt that leaves the history part-way (an agent that drops the last
+  reply's reasoning, an edited message, the same document with another question) restores the longest one at or below
+  the common prefix instead of reading it again; the same prompt sent again runs only its last row. A free slot takes
+  over a busy slot's checkpoint (the same long context sent again while it is still being answered) with the caches
+  below it shared: nothing read or stored twice.
 - While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
 
 ## Settings
@@ -285,7 +288,7 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
 | `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
-| `server.checkpoints`, `server.checkpoint_every` | `8`, `8192` | Prefix checkpoints a slot keeps, and how often a prefill takes one |
+| `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
 | `decode.draft` | `true` | Speculative decoding with the checkpoint's MTP layer (`false`: plain decoding, the drafter not loaded) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `16`, `8` | Copy drafts for a request decoding alone |
 | `thinking.budget_low` / `_high` / `_max` | `0`, `0`, `0` | Thinking-token budget per template level (0 = none); a request's `thinking_budget` wins |

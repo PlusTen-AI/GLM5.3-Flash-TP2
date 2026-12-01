@@ -74,13 +74,18 @@ output_reserve = 32768
 # "low memory"); running ones go on.
 memory_floor_gib = 4
 # Prefix checkpoints (patches.prefix_ckpt, needs the KV pool): a prompt that leaves a slot's history part-way (the
-# client did not send the last reply's reasoning back, an agent rewrote an earlier message) restores the slot's longest
-# checkpoint at or below the common prefix and reads only the rest, instead of reading from 0 — the same output. A
-# slot takes one at every prompt's end and after a prefill chunk checkpoint_every tokens past its last one, at most
-# `checkpoints` (then the one adding the fewest tokens over the one below it goes); each ~70.4 MiB of the KV pool (a
-# sequence's KDA state; the positional rows stay shared), taken only when the pool has it beyond the running requests'
-# reservations. 0 = none (every such prompt reads from 0).
-checkpoints = 8
+# client did not send the last reply's reasoning back, an agent rewrote an earlier message or the last one, the same
+# document with another question) restores the longest checkpoint at or below the common prefix and reads only the
+# rest, instead of reading from 0 — the same output. While a prompt is read its state is kept before its last row (that
+# row then runs as a step of its own: the same prompt sent again reads one row), at the start of its last message,
+# 1,024 tokens before its end and after a prefill chunk checkpoint_every tokens past the slot's last one. All slots
+# share `checkpoints` of them, kept by recency (a new one is saved over the least recently used — never a slot's
+# newest); each ~70.4 MiB of the KV pool (a sequence's KDA state; the positional rows stay where they are), taken only
+# when the pool has it beyond the running requests' reservations, and given back (least recently used first, with the
+# idle slots) when a request needs the room. A checkpoint a busy slot holds also starts another request with the same
+# text on a free slot: the caches below it are shared, not read or stored again. 0 = none (every such prompt reads
+# from 0).
+checkpoints = 128
 checkpoint_every = 8192
 # Measurement: wait for every prefill chunk and log one [prefill] line a request — the time to first token a cold
 # prompt of 8K / 32K / 128K / 256K / 512K / its own length would take (one long read gives the whole curve).
