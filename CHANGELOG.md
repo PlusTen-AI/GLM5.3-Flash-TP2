@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.3 — 2026-12-01
+- server: `server.plain_specials` takes effect (the chat front was built without it; the default, true, was unaffected); a prompt's template render and tokenization (chat, /tokenize, /v1/completions) run in a prep thread, off the event loop, so the other requests' streams go on meanwhile
+
 ## 0.1.2 — 2026-12-01
 - server: `server.kv_pool_gib` caps the KV pool again (it went to the binding's unused third argument; the default 0, no cap, was unaffected)
 
