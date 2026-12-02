@@ -16,3 +16,8 @@ common = ""
 # chat frame and server_check are common, the model's part is in its hooks (docs/iface.md §2).
 overrides = [
 ]
+# common files this engine's repo does not have (tools/export.sh leaves them out): the expert library's EXL3 policy
+# (no EXL3 weights here)
+omit = [
+  "engine/src/kernels/expert/fmt_exl3.cuh",
+]

@@ -64,6 +64,7 @@
 #include <cstdint>
 
 #include "core/common.h"
+#include "kernels/expert/expert.h"
 
 namespace glm53f::moe {
 
@@ -82,7 +83,7 @@ enum Kind : int { kDec = 0, kPrefill = 1 };
 enum Fmt : int { kW4A16 = 0, kW4A4 = 1 };
 
 // fmt_nvfp4 expert block of one expert on this rank (bytes): gate/up 64 pairs × 32 super-chunks of 2304 B, then down
-// 128 pairs × 8 super-chunks (fmt_nvfp4.cuh has the layout)
+// 128 pairs × 8 super-chunks (kernels/expert/fmt_nvfp4.cuh Pairs has the layout)
 constexpr size_t kUpBytes = size_t(64) * 32 * 2304;   // 4,718,592
 constexpr size_t kDnBytes = size_t(128) * 8 * 2304;   // 2,359,296
 constexpr size_t kExpertBytes = kUpBytes + kDnBytes;  // 7,077,888
@@ -92,7 +93,7 @@ struct MoeW;        // one layer's experts + router on this rank (opaque, moe.cu
 struct MoeScratch;  // per-stream scratch (opaque): calls sharing one must be stream-ordered
 
 // 2.04 GB experts + router, contents undefined until packed. kW4A4 with P1200 moe_scale4 on (read here): the experts in
-// the compressed-scale layout (fmt_nvfp4_a4.cuh cs: 1.94 GB + the escape pool; −4.7 % of the expert bytes) — every
+// the compressed-scale layout (kernels/expert/fmt_nvfp4_a4.cuh cs: 1.94 GB + the escape pool; −4.7 % of the expert bytes) — every
 // kernel reads the same scale bytes from it, same bits.
 MoeW* moe_alloc(Fmt fmt);
 // device bytes of the experts (+ the P1200 escape pool; escaped = its 256-B blocks), after moe_set_input_scales
@@ -103,11 +104,7 @@ void moe_free(MoeW* w);
 //   gate / up  [1024 rows (this rank's inter rows)] × 2048 B (4096 k), scales [1024] × 256
 //   down       [4096 rows] × 512 B (this rank's 1024 k), scales [4096] × 64
 // g_* = weight_scale_2 (fp32). Packed on the stream (device kernel).
-struct ExpertSrc {
-  const uint8_t *gate, *gate_s, *up, *up_s, *down, *down_s;
-  int ld_gate, ld_gate_s, ld_up, ld_up_s, ld_down, ld_down_s;
-  float g_gate, g_up, g_down;
-};
+using ExpertSrc = expert::ExpertSrc;  // kernels/expert/expert.h
 void moe_pack_expert(MoeW* w, int e, const ExpertSrc& src, cudaStream_t s);
 // kW4A4: the checkpoint's activation input_scale (host fp32): gate_up_in [288][2] (gate, up), down_in [288]. Reduced
 // as upstream on GB10 (FlashInfer CUTLASS): gate/up G1 = 1 / max over experts and gate/up, down G2 = 1 / max over

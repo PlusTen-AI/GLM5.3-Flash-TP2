@@ -132,7 +132,7 @@ def ref_out_a4(W, x, ids, w, shared):
     """official op, W4A4: x and h quantized (ref_quant), products e2m1·e4m3 exact, sums fp32, out = acc · α"""
     M = x.shape[0]
     a1 = torch.tensor(W["a1"], dtype=torch.float32)
-    xq, xs = ref_quant(x.float(), gs1)
+    xq, xs = ref_quant(x.float(), 1.0 / a1.item())  # gs1 = 1 / input_scale (main's gs1)
     xv = xq * xs.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
     y = torch.zeros(M, K, H, device=x.device)
     gl = W["glob"]

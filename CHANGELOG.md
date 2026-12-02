@@ -2,6 +2,15 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.0 — 2026-12-02
+- the common layer under it, the same bits: the MoE W4A4 / W4A16 format code (NVFP4 policies, the pair chain, P1200's scale layout) in the common expert library (`engine/src/kernels/expert/`), the same instructions as 1.1.0's kernels; the weights loader's rules as functions (two new rules for other engines); four prefill GEMM kernels of the library changed only in instruction order
+- P900 `tune` (new, on): kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`, written by `tools/tune.py`: only candidates bitwise equal to the rule's choice, a row only where one measured > 3 % faster twice; other shapes and P900 off keep the rule) — 20 rows here: MXFP8 / FP8-block prefill tiles at 129–512 rows (kda.qkv 512 rows 494.6 → 366.8 µs), decode token tiles at 9–96 rows (dsa.q_b 48 rows 70.8 → 62.5 µs), two linears' prefill tiles (mtp.eh 8192 rows 3947 → 3479 µs)
+- P773 `lin_pdl_async` (new, off here): another decode-linear PDL order of the common layer; 72 patches, 67 on
+- fix (common communication): an all-gather over NCCL or the ring (P076 `rdma_gather` off, or more than two nodes) grew its scratch by free + malloc while a captured CUDA graph still held the old buffer, so replaying that graph wrote freed memory; a grown scratch is now a new buffer and the old one stays until close. The default path (P076 on, two nodes) uses no scratch: unchanged
+- the same output: patch_check's golden stages are bitwise 1.1.0's (14 of 14); the same speed (prefill 8192 rows 2233.7 → 2222.0 ms, a drafting round c=1 70.79 → 70.60 ms, c=4 107.26 → 107.41 ms); a server check passed (smoke, tools, thinking and its budgets)
+- tools: patch_screen also measures verify steps at 128K (W4), 8192-row chunks at 128K (W5) and drafting rounds of 1 / 4 sequences (W6); `tools/tp2.sh` removes a stopped build's or run's containers on both nodes — on GLM all 58 patches screened, no default changed; step_prof's group profile (`--steps`, `--verify`, `--prefill-at`, `--nsys`) — GLM's usage unchanged
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.0 — 2026-12-02
 - kernels moved into the common layer's library (`engine/src/kernels/`: gemm, moe_common, latent, idxsel, mhc, delta): one skeleton per family with this engine's policies (accumulation order, rounding, split rules) as constants — the same kernels and the same bits; each family was compared bit for bit with the old kernel on random inputs and timed (no slowdown)
 - the same output: patch_check's golden stages are bitwise 1.0.0's (14 of 14)

@@ -15,7 +15,7 @@
 //                                 base + code misses; sorted and unique inside a block
 // Checked bit for bit against the official decoder (vLLM tests/quantization/csf_fixtures.py decode_planes) on the
 // checkpoint's own planes (layer 10 expert 0 gate / up / down: whole planes, both ranks' halves, odd rectangles;
-// session 1). With P1200 the decoded scales are re-encoded at load into kernels/moe's compressed layout (fmt_nvfp4_a4.cuh
+// session 1). With P1200 the decoded scales are re-encoded at load into the compressed layout (kernels/expert/fmt_nvfp4_a4.cuh
 // cs) — the kernels read them compressed; 72 checkpoint planes (layers 3 / 22 / 44): 0.29 % of the scales outside a
 // row's 16-code window, 0.31 % of the super-chunks escaped whole.
 #pragma once
