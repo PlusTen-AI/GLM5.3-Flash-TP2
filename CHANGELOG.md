@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.1 — 2026-12-02
+- fix (start / stop): a rank stopped in the middle of its engine build left the build's lock file (`.work/cache/ext/<module>/lock`), and the next start's build on that node waited for it forever (the ranks then waited for each other at the bootstrap); `./start.sh start` and `./stop.sh` now remove such a lock once the server's container is gone, with one `[build]` line
+
 ## 1.2.0 — 2026-12-02
 - the common layer under it, the same bits: the MoE W4A4 / W4A16 format code (NVFP4 policies, the pair chain, P1200's scale layout) in the common expert library (`engine/src/kernels/expert/`), the same instructions as 1.1.0's kernels; the weights loader's rules as functions (two new rules for other engines); four prefill GEMM kernels of the library changed only in instruction order
 - P900 `tune` (new, on): kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`, written by `tools/tune.py`: only candidates bitwise equal to the rule's choice, a row only where one measured > 3 % faster twice; other shapes and P900 off keep the rule) — 20 rows here: MXFP8 / FP8-block prefill tiles at 129–512 rows (kda.qkv 512 rows 494.6 → 366.8 µs), decode token tiles at 9–96 rows (dsa.q_b 48 rows 70.8 → 62.5 µs), two linears' prefill tiles (mtp.eh 8192 rows 3947 → 3479 µs)
