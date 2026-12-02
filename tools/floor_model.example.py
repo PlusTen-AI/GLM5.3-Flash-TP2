@@ -9,7 +9,8 @@ Hooks floor.py reads:
   DRAFT_ROWS                    rows a sequence of the draft's main pass (default rows of draft uses)
   PARTS, DRAFT_STAGE            step_prof part name → stage (verify lines); the stage of every drafting part
   uses(row)                     a table row → list of uses (below)
-  distinct_experts(m, B, E, k)  optional: expected distinct experts a layer for B sequences of m rows
+  distinct_experts(m, B, E, k)  optional: expected distinct experts a layer for B sequences of m rows (below: the
+                                measured DISTINCT table, else independent uniform routing)
   extra(step, M, B, ctx)        cache / attention / collective terms a rank, beyond the table's weights
 A use: dict(step "verify" | "draft" (default verify), stage, kind "w" weight read once a pass (default) | "x" routed
 expert (needs expert=(layer, id)) | "g" gathered rows (per_token rows a token), reps (times the pass reads it, default
@@ -54,9 +55,30 @@ def uses(r):
     raise SystemExit(f"[floor] {r['name']}: block {b} has no use")
 
 
+# Measured distinct experts a layer (mean over the MoE layers) by the pass's rows T = m · B, on real text of the decode
+# kind (thinking + code) at the shapes profiled (e.g. B sequences × DRAFTS + 1 rows): count the routed ids the engine's
+# MoE plan holds (a test binding) or the reference dump's top-k ids. Independent uniform routing overstates it — real
+# routing overlaps (one engine: ~1.5× the measured experts at 24 rows, so a floor above the measured step). Empty: the
+# uniform estimate.
+DISTINCT = {}  # placeholder: {1: 8.0, 6: 40.0, 24: 120.0, 64: 200.0}
+
+
+def _uniform(T, E, k):
+    return E * (1 - (1 - k / E) ** T)
+
+
 def distinct_experts(m, B, E, k):
-    """placeholder: every row an independent uniform token (an upper estimate; real routing overlaps)"""
-    return E * (1 - (1 - k / E) ** (m * B))
+    """DISTINCT, linear between its points; outside them the uniform curve scaled to the nearest point"""
+    T = m * B
+    if not DISTINCT:
+        return _uniform(T, E, k)
+    xs = sorted(DISTINCT)
+    if T <= xs[0] or T >= xs[-1]:
+        x = xs[0] if T <= xs[0] else xs[-1]
+        return min(E, DISTINCT[x] * _uniform(T, E, k) / _uniform(x, E, k))
+    lo = max(x for x in xs if x <= T)
+    hi = min(x for x in xs if x >= T)
+    return DISTINCT[lo] if hi == lo else DISTINCT[lo] + (DISTINCT[hi] - DISTINCT[lo]) * (T - lo) / (hi - lo)
 
 
 def extra(step, M, B, ctx):

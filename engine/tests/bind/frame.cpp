@@ -33,7 +33,7 @@
 #include "kernels/misc/misc.h"
 #include "model/patches.h"
 
-using namespace glm53f;
+using namespace PLUS_NS;
 
 namespace {
 
@@ -182,7 +182,7 @@ struct Toy {
     // caches: positional rows (A layers' kv), pooled rows (one per 4 tokens), a state blob with verify pages
     pool = std::make_unique<KvPool>(160);
     cache = std::make_unique<Caches>(SLOTS, kMaxPos, kSlack, pool.get(), rank);
-    kc = cache->pos_kind("rows", H * 2, NLAY / 2, 1, 2048);         // paged: 2048 rows a page (MLA's choice)
+    kc = cache->pos_kind("rows", H * 2, NLAY / 2, 1, 2048);         // paged: 2048 rows a page
     kp = cache->pos_kind("pool4", H * 2, NLAY / 2, 4, 64, 2);       // pooled, 64-entry pages split between the ranks
     ks = cache->state_kind("state", H * 2, NLAY / 2, kSpec);
     cache->ready(s);

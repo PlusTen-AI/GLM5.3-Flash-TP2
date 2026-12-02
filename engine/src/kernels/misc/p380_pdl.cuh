@@ -11,7 +11,7 @@
 #include "core/common.h"
 #include "model/patches.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 namespace p380 {
 
 constexpr int kMaxM = 64;
@@ -32,4 +32,4 @@ inline void launch(void (*k)(P...), dim3 grid, dim3 block, size_t smem, cudaStre
 }
 
 }  // namespace p380
-}  // namespace glm53f
+}  // namespace PLUS_NS

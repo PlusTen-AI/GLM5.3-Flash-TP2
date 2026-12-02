@@ -3,14 +3,14 @@
 
 #include <algorithm>
 #include <cmath>
-
 #include <cstdlib>
 
 #include "core/log.h"
+#include "core/names.h"
 #include "core/step.h"          // parse_list
 #include "kernels/misc/misc.h"  // onehot_rows
 
-namespace glm53f {
+namespace PLUS_NS {
 
 namespace {
 // zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
@@ -36,7 +36,7 @@ Spec::Spec(int slots, int rows, int ndraft, int vocab, cudaStream_t s)
   a_ctr_ = dmalloc<uint64_t>(LR), a_pen_ = dmalloc<PenSeq>(LR);
   qd.assign(S_, QDraw{});
   for (auto& e : ev_) CUDA_CHECK(cudaEventCreate(&e));
-  if (const char* e = std::getenv("G53_SPEC_TH"); e && *e) {  // P684's thresholds t2, t3, … (rule.th[2 …])
+  if (const char* e = std::getenv(PLUS_ENV("SPEC_TH")); e && *e) {  // P684's thresholds t2, t3, … (rule.th[2 …])
     double t[kSpecRuleMax - 1];
     for (int i = 0; i < kSpecRuleMax - 1; i++) t[i] = rule.th[i + 2];
     parse_list(e, t, kSpecRuleMax - 1);
@@ -287,4 +287,4 @@ std::vector<int> Spec::copy(const SpecTarget& tg, SpecSeq& q, const std::vector<
   return t;
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

@@ -1,8 +1,12 @@
-// engine.cpp — binding of the whole engine (engine/src): init, step (logits copied out), fill, verify / commit, reset,
-// taps — and the server's calls: run (a step whose last row of each sequence is sampled on the GPU: penalties,
-// temperature, min_p, top-k, top-p; kernels/sample), penalty state per slot, the speculative round loop (core/spec with
-// the model's target; the drafter model/mtp when the build has it). Built by tests/ext.py (family "engine": every
-// source under src/). Every rank makes the same calls (tools/tp2.sh runs both; the server mirrors rank 0's).
+// engine.cpp — binding of the whole engine (engine/src), iface 1 (docs/iface.md): init(cfg), step (logits copied
+// out), fill, verify / commit, reset, taps — and the server's calls: run (a step whose last row of each sequence is
+// sampled on the GPU: penalties, temperature, min_p, top-k, top-p; kernels/sample), penalty state per slot, the
+// speculative round loop (core/spec with the model's target; the drafter model/mtp when the build has it). Built by
+// tests/ext.py (family "engine": every source under src/). Every rank makes the same calls (tools/tp2.sh runs both;
+// the server mirrors rank 0's).
+// Kinds → kernels (docs/iface.md §1.3), GLM: fill (PROMPT, INJECT) → the prefill kernels; step / run LAST and INJECT →
+// the prefill kernels when one sequence of more than 16 rows, else decode; step PROMPT (tests) → prefill; DECODE →
+// decode; VERIFY → decode with the KDA verify records (commit() keeps a prefix).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -21,6 +25,7 @@
 #include "model/model.h"
 #include "model/patches.h"
 #include "model/vision.h"
+#include "iface_bind.h"
 
 using namespace glm53f;
 
@@ -96,18 +101,26 @@ int drafter_of(const std::string& d) {
   qlog::fail("init", "drafter %s (mtp | dflash | both)", d.c_str());
   return 0;
 }
-void init(const std::string& model, const std::string& table, int rank, const std::string& head_ip, int slots,
-          long ctx, int max_rows, int logit_rows, int port, bool pool_warm, bool mtp, int ndraft,
-          const std::string& drafter, const std::string& draft_dir) {
-  (void)pool_warm;  // (the pool is sized by kv_pool_init after the warm-up)
+// iface 1 init(cfg) → facts. cfg.draft: {kind (server/model.py DRAFTER), n (drafts a round)} — the drafter is made here
+// (its caches are declared with the target's); None: no drafter. cfg.extra: draft_dir (the DFlash2 checkpoint). The
+// pool (cfg.pool) is sized by kv_pool_init after the warm-up: nothing to do here.
+int g_ndraft_facts = 0;
+py::dict init(const py::dict& cfg) {
+  const ifb::Cfg k = ifb::read_cfg(cfg);
+  if (k.world != 2) qlog::fail("init", "world %d: GLM-5.3-Flash's engine runs on 2 ranks (server/model.py WORLDS)", k.world);
   EngineCfg c;
-  c.model_dir = model, c.table = table, c.rank = rank, c.head_ip = head_ip, c.slots = slots, c.ctx = ctx;
-  c.max_rows = max_rows, c.logit_rows = std::max(logit_rows, slots), c.port = port, c.mtp = mtp;
-  c.ndraft = ndraft;  // drafts a round (server/model.py DRAFTS; the drafter and core/spec are sized by it)
-  c.drafter = drafter_of(drafter), c.draft_dir = draft_dir;  // server/model.py DRAFTER
-  g_e = std::make_unique<Engine>(c);
-  samp_init(g_e->cfg().logit_rows);
-  g_pen.assign(slots, PenSeen{nullptr, nullptr, nullptr});
+  c.model_dir = k.model, c.table = k.table, c.rank = k.rank, c.head_ip = k.head_ip, c.slots = k.slots, c.ctx = k.ctx;
+  c.max_rows = k.max_rows, c.logit_rows = std::max(k.logit_rows, k.slots), c.port = k.port, c.mtp = k.draft;
+  c.ndraft = k.draft ? k.draft_n : 1;  // drafts a round (server/model.py DRAFTS; the drafter and core/spec are sized by it)
+  c.drafter = drafter_of(k.draft ? k.draft_kind : std::string("mtp")), c.draft_dir = k.get("draft_dir");
+  {
+    py::gil_scoped_release nogil;
+    g_e = std::make_unique<Engine>(c);
+    samp_init(g_e->cfg().logit_rows);
+    g_pen.assign(k.slots, PenSeen{nullptr, nullptr, nullptr});
+  }
+  g_ndraft_facts = !k.draft ? 0 : g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
+  return ifb::facts(k.world, kVocab, kMaxSeqRows, g_ndraft_facts);
 }
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
@@ -118,31 +131,38 @@ void engine_close() {
   g_e.reset();
 }
 
-// prefill: the step's kind (−1: a prompt chunk when it is one sequence of more than 16 rows); verify: decode kind
-torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
-                   const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, int prefill, bool verify,
+// the kind table above: the prefill kernels for this step?
+bool prefill_of(int kind, size_t B, size_t M) {
+  return kind == kPrompt || ((kind == kLast || kind == kInject) && B == 1 && M > 16);
+}
+torch::Tensor step(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                   const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows,
                    const std::vector<int>& next) {
-  const bool pf = prefill < 0 ? (slot.size() == 1 && ids.size() > 16 && !verify) : prefill != 0;
+  ifb::check_kind(kind, ifb::kStepKinds, "step");
   g_e->next_after = next;
-  const float* lg = g_e->step(ids, pos, slot, ss, all_logits, rows, pf, verify);
+  const float* lg = g_e->step(ids, pos, slot, ss, all_logits, rows, prefill_of(kind, slot.size(), ids.size()),
+                              kind == kVerify);
   return rows_out(lg, g_e->logit_rows_last());
 }
-void fill(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+void fill(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
           const std::vector<int>& ss, const std::vector<int>& next) {
+  ifb::check_kind(kind, ifb::kFillKinds, "fill");
   g_e->next_after = next;
   g_e->step(ids, pos, slot, ss, false, {}, true, false);
   CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
 }
 
-std::vector<int> run(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss, const std::vector<double>& temp, const std::vector<int>& top_k,
                      const std::vector<double>& top_p, const std::vector<double>& min_p,
                      const std::vector<int64_t>& seed, const std::vector<int64_t>& ctr, const std::vector<double>& rep,
-                     const std::vector<double>& freq, const std::vector<double>& pres, bool prefill) {
+                     const std::vector<double>& freq, const std::vector<double>& pres) {
+  ifb::check_kind(kind, ifb::kRunKinds, "run");
   const int B = int(slot.size());
   if (B > g_s.cap) qlog::fail("run", "%d sequences > %d", B, g_s.cap);
   cudaStream_t s = g_e->stream();
-  float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, prefill, false));
+  float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, prefill_of(kind, slot.size(), ids.size()),
+                                           false));
   std::vector<float> t(B), tp(B), mp(B);
   std::vector<uint64_t> sd(B), ct(B);
   std::vector<PenSeq> pq(B);
@@ -197,7 +217,7 @@ void pen_add(int slot, const std::vector<int>& toks) {
 }
 
 // ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
-void draft_init() {
+void draft_make() {
   const EngineCfg& c = g_e->cfg();
   // core/spec's q rows are [slots][drafts a round][vocab] of the drafter that drafts
   const int nd = g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
@@ -229,7 +249,7 @@ std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) {
 // the first token from logit row lrow of the last step (the slot's prompt end), then the drafts
 int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p, double rep,
                double freq, double pres, bool draft) {
-  if (!g_spec) draft_init();
+  if (!g_spec) draft_make();
   SpecSeq q;
   q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k, q.top_p = float(top_p);
   q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
@@ -249,7 +269,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   return tok;
 }
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
-  if (!g_spec) draft_init();
+  if (!g_spec) draft_make();
   auto v = seqs_of(slots);
   for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps.empty() ? 0 : caps.at(i);
   return g_spec->round(g_tg, v, draft_next, false, 0.f);
@@ -277,7 +297,22 @@ void drafter_use(const std::string& d, int ndraft) {
     g_e->mtp()->t_nd(ndraft);
     if (ndraft < g_e->cfg().ndraft) g_dcap = ndraft;
   }
-  draft_init();
+  draft_make();
+}
+// iface 1 draft_init(kind, args) → facts: kind must be the drafter init made (cfg.draft.kind); GLM takes no args (P684's
+// thresholds: XX_SPEC_TH, core/spec)
+py::dict draft_init(const std::string& kind, const py::dict& args) {
+  if (!g_e->cfg().mtp) qlog::fail("draft_init", "no drafter: init's cfg.draft was None");
+  if (drafter_of(kind) != g_e->cfg().drafter)
+    qlog::fail("draft_init", "drafter %s, init made %s", kind.c_str(), g_e->cfg().drafter == kDraftDflash ? "dflash" : "mtp");
+  if (py::len(args)) qlog::fail("draft_init", "GLM's drafter takes no args (%d given)", int(py::len(args)));
+  {
+    py::gil_scoped_release nogil;
+    draft_make();
+  }
+  py::dict f;
+  f["drafts"] = g_ndraft_facts;
+  return f;
 }
 torch::Tensor dev_bf16(const bf16* p, long rows, long cols) {
   auto out = torch::empty({rows, cols}, torch::dtype(torch::kBFloat16).device(torch::kCUDA));
@@ -359,9 +394,9 @@ py::dict taps() {
   }
   return d;
 }
-std::vector<double> mem_free() {  // [rank 0, rank 1] MemFree GiB (both ranks call it)
+std::vector<double> mem_free() {  // MemFree GiB of every rank (every rank calls it)
   const auto h = g_e->mem_free_gib();
-  return {h[0], h[1]};
+  return std::vector<double>(h.begin(), h.end());
 }
 std::vector<std::tuple<std::string, int, double, long>> prof() {
   std::vector<std::tuple<std::string, int, double, long>> out;
@@ -372,9 +407,7 @@ std::vector<std::tuple<std::string, int, double, long>> prof() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using nogil = py::call_guard<py::gil_scoped_release>;
-  m.def("init", &init, py::arg("model"), py::arg("table"), py::arg("rank"), py::arg("head_ip"), py::arg("slots"),
-        py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false,
-        py::arg("mtp") = true, py::arg("ndraft") = 5, py::arg("drafter") = "mtp", py::arg("draft_dir") = "", nogil());
+  m.def("init", &init, py::arg("cfg"));  // (reads the dict with the GIL, releases it around the load)
   m.def("drafter_use", &drafter_use, nogil());
   m.def("drafter", []() { return g_e->drafter() == kDraftDflash ? std::string("dflash") : std::string("mtp"); });
   m.def("dfl_t", &dfl_t, py::arg("what"), py::arg("B") = 1, py::arg("N") = 7, py::arg("rows") = 0, nogil());
@@ -390,25 +423,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return std::vector<double>{d ? double(d->weight_bytes()) : 0.0, d ? double(d->work_bytes()) : 0.0};
   });
   m.def("close", &engine_close, nogil());
-  m.def("step", &step, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("all_logits"),
-        py::arg("rows") = std::vector<int>{}, py::arg("prefill") = -1, py::arg("verify") = false,
-        py::arg("next") = std::vector<int>{}, nogil());
-  m.def("fill", &fill, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
+  m.def("step", &step, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
+        py::arg("all_logits"), py::arg("rows") = std::vector<int>{}, py::arg("next") = std::vector<int>{}, nogil());
+  m.def("fill", &fill, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("next") = std::vector<int>{}, nogil());
   m.def("verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss) {
     return rows_out(g_e->step(ids, pos, slot, ss, true, {}, false, true), g_e->logit_rows_last());
   }, nogil());
   m.def("commit", [](const std::vector<int>& slots, const std::vector<int>& keep) { g_e->commit(slots, keep); }, nogil());
-  m.def("run", &run, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("temp"),
-        py::arg("top_k"), py::arg("top_p"), py::arg("min_p"), py::arg("seed"), py::arg("ctr"), py::arg("rep"),
-        py::arg("freq"), py::arg("pres"), py::arg("prefill") = false, nogil());
+  m.def("run", &run, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
+        py::arg("temp"), py::arg("top_k"), py::arg("top_p"), py::arg("min_p"), py::arg("seed"), py::arg("ctr"),
+        py::arg("rep"), py::arg("freq"), py::arg("pres"), nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
   m.def("reset", [](int s) { g_sq.erase(s), g_e->reset(s); }, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
-  m.def("draft_init", &draft_init, nogil());
+  m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));  // (releases the GIL around the drafter's set-up)
   m.def("spec_begin", &spec_begin, py::arg("slot"), py::arg("temp"), py::arg("seed"), py::arg("lrow") = 0,
         py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,
         py::arg("freq") = 0.0, py::arg("pres") = 0.0, py::arg("draft") = true, nogil());
@@ -423,7 +455,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // tests (test_dflash.py's P684 checks): P684 spec_adapt's rule (core/spec.h SpecRule; both ranks): th = [t2, t3, …]
   // (empty: keep), fixed drafts and solo sequences (≤ 0: keep) → the rule now as [fixed, solo, t2, t3, …]
   m.def("spec_rule", [](const std::vector<double>& th, int fixed, int solo) {
-    if (!g_spec) draft_init();
+    if (!g_spec) draft_make();
     SpecRule& r = g_spec->rule;
     for (size_t i = 0; i < th.size() && i + 2 <= size_t(kSpecRuleMax); i++) r.th[i + 2] = float(th[i]);
     if (fixed > 0) r.fixed = fixed;
@@ -437,11 +469,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     q.last = tok, q.drafts.clear(), q.conf.clear(), q.qp.clear(), q.src_ok = false;
   }, py::arg("slot"), py::arg("token"));
   m.def("spec_draft", [](const std::vector<int>& slots) {
-    if (!g_spec) draft_init();
+    if (!g_spec) draft_make();
     g_tg.draft(seqs_of(slots));
   }, nogil());
   m.def("spec_copy", [](int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
-    if (!g_spec) draft_init();
+    if (!g_spec) draft_make();
     auto v = seqs_of({slot});
     v[0]->cap = cap;
     return g_spec->copy(g_tg, *v[0], copy, follow, draft_next);

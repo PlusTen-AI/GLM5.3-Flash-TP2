@@ -4,7 +4,7 @@
 #pragma once
 #include "core/common.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 // out[i] = bf16(bf16(silu(g[i])) · u[i]), silu(x) = x / (1 + expf(−x)) in fp32 (vLLM SiluAndMul, no clamp)
 void silu_mul(const bf16* g, const bf16* u, size_t n, bf16* out, cudaStream_t s);
@@ -40,4 +40,4 @@ struct L2pfList {
 };
 void l2_prefetch(const L2Range* rs, int n, size_t budget, long long delay_ns, double gbps, cudaStream_t s);
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

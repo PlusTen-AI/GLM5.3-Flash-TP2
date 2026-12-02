@@ -1,18 +1,19 @@
-"""The checkpoint's chat_template.jinja run as Hugging Face runs it (transformers' chat-template environment: sandboxed
-jinja2, trim_blocks / lstrip_blocks, loopcontrols, its own tojson without HTML escaping, raise_exception), with every
-client string marked so the tokenizer can tell the template's own text from the client's.
+"""The checkpoint's chat_template.jinja (beside this file, the model's copy) run as Hugging Face runs it (transformers'
+chat-template environment: sandboxed jinja2, trim_blocks / lstrip_blocks, loopcontrols, its own tojson without HTML
+escaping, raise_exception), with every client string marked so the tokenizer can tell the template's own text from the
+client's. The template's markers and its own steps on a message are the model's (server/chat_model.py: THINK …
+MSG_STARTS, prepare_message); the rest is common.
 
 Marking: before rendering, each non-empty string the template can print that came from the client (message content,
 reasoning, roles the template does not know, tool-call names / argument keys and values, tool names / descriptions /
 parameter schemas, keys included) is wrapped as O + text + C, where O / C are two Unicode noncharacters that occur in
 no client string of the request (chosen per request, so any text is allowed). The template compares, tests for
-emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes) — and does two things more to
-an assistant message's content, which _prepare does first, on the plain string, exactly as the template does them
-(so the template's own steps then find nothing left to do): without a reasoning_content string, a content holding
-</think> gives its reasoning (content.split('</think>')[0].split('<think>')[-1]) and its rest (split('</think>')[-1]);
-the content is stripped (content.strip()). So the rendered text is the plain one with each client string marked in
-place. Splitting at the marks gives the spans: template text, where the added tokens are the template's markers, and
-client text, which is never matched against the added tokens."""
+emptiness and concatenates client strings (json.dumps keeps the marks inside the quotes); whatever more it does to a
+client string (MODEL: e.g. splitting an assistant content at its think-end marker, strip()) chat_model.prepare_message
+does first, on the plain string, exactly as the template does it (so the template's own steps then find nothing left
+to do). So the rendered text is the plain one with each client string marked in place. Splitting at the marks gives the
+spans: template text, where the added tokens are the template's markers, and client text, which is never matched
+against the added tokens."""
 from __future__ import annotations
 
 import json
@@ -24,23 +25,15 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+import chat_model as M  # MODEL: the template's markers and message steps (server/chat_model.py)
+
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_template.jinja")
 
-# The template's marker texts (its added tokens, none of them special) the server uses — the thinking block and the
-# tool-call block (chat.py's streaming parser and tool_choice forcing). GLM writes each call as
-# <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>, with no block marker around the calls.
-THINK = "<think>"
-THINK_END = "</think>"
-CALLS = ""        # opens a block of tool calls (none here: CALL only)
-CALLS_END = ""
-CALL = "<tool_call>"     # opens one call
-CALL_END = "</tool_call>"  # closes one call (the one-call stop token)
-GRAMMAR = ("<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")  # a call's body (chat.Parser._parse reads its text)
-KNOWN_ROLES = ("system", "user", "assistant", "tool")  # roles the template compares against (it prints no other role)
-KWARGS = ("clear_thinking",)  # client chat_template_kwargs passed through (the template's default: false — every
-                              # turn keeps its reasoning, so a next turn continues the slot's history)
-MSG_STARTS = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")  # the role markers that open a message: the
-# scheduler keeps a prefix checkpoint at the start of a prompt's last message (P146)
+# the template's marker texts (its added tokens) the server uses — the thinking block and the tool-call block (chat.py's
+# streaming parser and tool_choice forcing), the call body's grammar, the roles it knows, the chat_template_kwargs it
+# takes, the role markers that open a message (P146's last-message checkpoint): chat_model.py
+THINK, THINK_END, CALLS, CALLS_END, CALL, CALL_END = M.THINK, M.THINK_END, M.CALLS, M.CALLS_END, M.CALL, M.CALL_END
+GRAMMAR, KNOWN_ROLES, KWARGS, MSG_STARTS = M.GRAMMAR, M.KNOWN_ROLES, M.KWARGS, M.MSG_STARTS
 
 # noncharacters: never assigned, so text that has them is rare — the pair is still checked per request
 _MARKS = [chr(c) for c in range(0xFDD0, 0xFDF0)] + [chr((p << 16) | 0xFFFE) for p in range(1, 17)] + \
@@ -109,21 +102,6 @@ def _pick_marks(*trees):
     raise TemplateError("the request uses every reserved marker character")
 
 
-def _prepare(m):
-    """The template's own steps on an assistant message's content (its {% if m.reasoning_content is string %} /
-    {% elif '</think>' in content %} split and content.strip()), done before marking: a marked string would hide its
-    whitespace from strip() and its </think> split would cut through the marks."""
-    c = m.get("content")
-    if m["role"] != "assistant" or not isinstance(c, str):
-        return m
-    m = dict(m)
-    if not isinstance(m.get("reasoning_content"), str) and THINK_END in c:
-        m["reasoning_content"] = c.split(THINK_END)[0].split(THINK)[-1]
-        c = c.split(THINK_END)[-1]
-    m["content"] = c.strip()
-    return m
-
-
 class _Marker:
     def __init__(self, o, c):
         self.o, self.c = o, c
@@ -141,7 +119,7 @@ class _Marker:
         return x
 
     def message(self, m):
-        m = _prepare(m)
+        m = M.prepare_message(m)
         out = dict(m)
         if m["role"] not in KNOWN_ROLES:
             out["role"] = self.s(m["role"])
@@ -196,7 +174,7 @@ def _opens_thinking(spans):
 
 def render(template, messages, tools=None, tvars=None, kwargs=None, add_generation_prompt=True, plain=True):
     """messages / tools: already normalised as vLLM hands them to the template (chat.normalize_*). tvars: the template
-    variables of the thinking decision (chat.Chat.template_vars, MODEL:). plain: mark client text (False: one template
+    variables of the thinking decision (chat_model.template_vars, MODEL:). plain: mark client text (False: one template
     span — a plain tokenizer's view)."""
     kw = {k: v for k, v in (kwargs or {}).items() if k in KWARGS}
     if plain:

@@ -1,8 +1,8 @@
 // p670_lin_parts.cuh — P670 lin_split_pf: the large-M path (M > 128) for bf16 linears with K splits the base prefill
-// kernels do not take (split > 5: the base runs them as 64-row passes of the decode kernel — the GLM small projections
-// kda b / f_a / g_a and indexer wk / gate, K 4096 split 8, measured 1.7 ms a call at 8192 rows, ~0.2 % of the MMA rate),
-// and for several same-input Lins as one launch (lin_forward_parts: kda b ‖ f_a ‖ g_a, indexer wk ‖ gate — the input
-// read once). Included by linear.cu inside its anonymous namespace (Fmt, mma, cp_commit / cp_wait, big::cpz).
+// kernels do not take (split > 5: the base runs them as 64-row passes of the decode kernel — e.g. small gate
+// projections with K 4096 split 8: 1.7 ms a call at 8192 rows, ~0.2 % of the MMA rate), and for several same-input
+// Lins as one launch (lin_forward_parts: e.g. a block's small projections of one x — the input read once). Included by
+// linear.cu inside its anonymous namespace (Fmt, mma, cp_commit / cp_wait, big::cpz).
 //
 // Bitwise contract: every output equals lin_kernel's (the decode kernel) for its own Lin. The parts' 16-row weight
 // tiles are laid side by side (part q's tiles from t0[q]); each MMA is the decode kernel's instruction with identical
@@ -212,7 +212,7 @@ void forward(const Lin* const* Ls, int n, const bf16* x, bf16* const* ys, const 
     else kernel<WN, 3, false><<<a.MT * a.NT, C::NTH, C::SMEM, s>>>(a);
     CUDA_CHECK(cudaGetLastError());
   };
-  // 128 weight rows a CTA when the tiles fill them, else 64 (no padded tiles: b ‖ f_a ‖ g_a = 20 tiles)
+  // 128 weight rows a CTA when the tiles fill them, else 64 (no padded tiles: e.g. 20 tiles)
   if (tiles % 8 == 0) go(std::integral_constant<int, 4>{});
   else go(std::integral_constant<int, 2>{});
 }

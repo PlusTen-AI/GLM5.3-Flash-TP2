@@ -1,0 +1,18 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+short = "glm53f"                    # C++ namespace, metric prefix glm53f_, extension and temp names
+env = "G53"                         # environment G53_<SECTION>_<KEY>, G53_PATCHES, …; patches.def entries G53_PATCH(…)
+project = "glm-5.3-flash"           # docker label project=…, the nodes' work folder
+served = "zai-org/GLM-5.3-Flash"    # the official Hugging Face name served in the API
+ckpt = "GLM-5.3-Flash-FP4-Local"    # the checkpoint folder (/models/<ckpt> in the containers)
+image = "glm53f-plus"               # image name: glm53f-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
+container = "glm53f-tp2-plus"       # the server's container (the development server: glm53f-tp2-plus-dev)
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
+common = ""
+# model files that replace a common file of the same path (each with its reason). None since iface 1: the tests, the
+# chat frame and server_check are common, the model's part is in its hooks (docs/iface.md §2).
+overrides = [
+]

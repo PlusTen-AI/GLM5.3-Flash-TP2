@@ -19,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace glm53f {
+namespace PLUS_NS {
 
 class KvPool {
  public:
@@ -74,4 +74,4 @@ class KvPool {
   void map(CUdeviceptr at, CUmemGenericAllocationHandle h, bool access);
 };
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

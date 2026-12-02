@@ -1,6 +1,6 @@
-// p114_lin_pair.cuh — the decode linear (M ≤ 32) for small grids: P114 lin_pair, P115 lin_small and P165 lin_small2. Included by
-// linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit, cp_wait, mma, p013). The base lin_kernel stays
-// and runs whenever both switches are off or a call is not covered here.
+// p114_lin_pair.cuh — the decode linear (M ≤ 32; P193: ≤ 64) for small grids: P114 lin_pair, P115 lin_small, P165
+// lin_small2 and P193 lin_small64. Included by linear.cu inside its anonymous namespace (Fmt, cp16, cp16z, cp_commit,
+// cp_wait, mma, p013). The base lin_kernel stays and runs whenever both switches are off or a call is not covered here.
 //
 //   · P114 lin_pair: the P078 column halves of the router (r0h, r1h) and of the compressor (cvh, cgh) — two views
 //     of one Lin, same K and split — as one launch (lin_forward_f32_pair): the parts' row blocks side by side in one
@@ -16,9 +16,12 @@
 //     compressor at 17–32 rows, 64 tiles × 2 splits: 128 one-warp CTAs for 96 slots) as two-warp CTAs (64) instead of
 //     lin_kernel's 4-warp ones (32 CTAs: 16 SMs idle).
 //   · all: the weights are requested first, the P013 row bases / exception list (dependent loads) after them.
-//   · P671 lin_parts: up to kParts Lins of one K and split, each with its own input (lin_forward_parts: kda b ‖ f_a ‖
-//     g_a on x, f_b ‖ g_b on f_a / g_a, indexer wk ‖ gate) as one launch — the parts' row blocks side by side, each
-//     warp staging its own part's x; up to two waves of lin_kernel's CTAs.
+//   · P671 lin_parts: up to kParts Lins of one K and split, each with its own input (lin_forward_parts: e.g. a block's
+//     small projections of one x, then their second stages on the first stages' outputs) as one launch — the parts'
+//     row blocks side by side, each warp staging its own part's x; up to two waves of lin_kernel's CTAs.
+//   · P193 lin_small64: the same kernels (P115 / P165 and P114's pairs; not P671's parts) up to 64 rows (≤ 8 n8 tiles of
+//     rows, verify / draft steps of 5–8 sequences) instead of lin_kernel there — the same per-warp chains (an MMA column
+//     is one row's chain). Off: ≤ 32 rows, as before.
 //
 // Bitwise: per warp the base's work — one 16-row tile of one K split, the same shared-memory staging of weights and x
 // pieces, the same unpacking (P013) and MMAs in the same order into one fp32 accumulator; the split partials summed in
@@ -250,7 +253,7 @@ void set_smem(std::integer_sequence<int, I...>) {
   (set_smem1<FMT, I + 1, false, CK>(), ...);
 }
 void init() {
-  constexpr auto nts = std::make_integer_sequence<int, 4>{};
+  constexpr auto nts = std::make_integer_sequence<int, 8>{};  // NT 1 … 8 (P193: up to 64 rows)
   set_smem<kPack12, 4>(nts), set_smem<kPack12, 2>(nts), set_smem<WMat::BF16, 2>(nts);
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
@@ -282,10 +285,13 @@ inline int warps_of(const Lin* const* Ls, int n) {
   return 4;
 }
 
-// may these Lins (same x) run here as one launch at M rows? same format route, K, split; ≤ 32 rows; one wave of
-// lin_kernel's CTAs (2 an SM)
+// rows takes() allows: 32, or 64 with P193 lin_small64
+inline int max_rows() { return patch::on(patch::lin_small64) ? 64 : 32; }
+
+// may these Lins (same x) run here as one launch at M rows? same format route, K, split; ≤ max_rows() rows; one wave
+// of lin_kernel's CTAs (2 an SM)
 inline bool takes(const Lin* const* Ls, int n, int M) {
-  if (M < 1 || M > 32 || n < 1 || n > kParts) return false;
+  if (M < 1 || M > max_rows() || n < 1 || n > kParts) return false;
   const int f = fmt_of(*Ls[0]);
   if (f < 0) return false;
   for (int i = 0; i < n; i++) {
@@ -296,7 +302,7 @@ inline bool takes(const Lin* const* Ls, int n, int M) {
 }
 
 // P671: Lins of one K and split, each with its own input, as one launch at M ≤ 32 rows — up to two waves of
-// lin_kernel's CTAs (f_b ‖ g_b: 2 × 64 CTAs)
+// lin_kernel's CTAs (e.g. two parts of 64 CTAs each)
 inline bool takes_parts(const Lin* const* Ls, int n, int M) {
   if (M < 1 || M > 32 || n < 1 || n > kParts) return false;
   const int f = fmt_of(*Ls[0]);
@@ -337,7 +343,11 @@ void forward_parts_x(const Lin* const* Ls, void* const* ys, const int* ldy, cons
     case 1: return go(std::integral_constant<int, 1>{});
     case 2: return go(std::integral_constant<int, 2>{});
     case 3: return go(std::integral_constant<int, 3>{});
-    default: return go(std::integral_constant<int, 4>{});
+    case 4: return go(std::integral_constant<int, 4>{});
+    case 5: return go(std::integral_constant<int, 5>{});  // 33 … 64 rows: P193 lin_small64 (takes())
+    case 6: return go(std::integral_constant<int, 6>{});
+    case 7: return go(std::integral_constant<int, 7>{});
+    default: return go(std::integral_constant<int, 8>{});
   }
 }
 

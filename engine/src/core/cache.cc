@@ -7,15 +7,15 @@
 #include "core/log.h"
 #include "model/patches.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 namespace {
 constexpr size_t kAlign = 256;
 size_t up(size_t n, size_t a) { return (n + a - 1) / a * a; }
 }  // namespace
 
-Caches::Caches(int slots, long max_pos, long slack, KvPool* pool, int rank)
-    : S_(slots), max_pos_(max_pos), slack_(slack), pool_(pool), rank_(rank), cover_(slots, 0) {
+Caches::Caches(int slots, long max_pos, long slack, KvPool* pool, int rank, int world)
+    : S_(slots), max_pos_(max_pos), slack_(slack), pool_(pool), rank_(rank), world_(world), cover_(slots, 0) {
   if (slots < 1 || max_pos < 1 || slack < 0) qlog::fail("cache", "%d slots, %ld positions, slack %ld", slots, max_pos, slack);
 }
 
@@ -33,8 +33,8 @@ Caches::~Caches() {
 }
 
 int Caches::pos_kind(const std::string& name, size_t row_bytes, int layers, int ratio, int page_rows, int split) {
-  if (ready_ || !row_bytes || layers < 1 || ratio < 1 || page_rows < 0 || split < 1 || split > 2 ||
-      (split == 2 && !page_rows) || (page_rows && (size_t(page_rows) * row_bytes) % 16))
+  if (ready_ || !row_bytes || layers < 1 || ratio < 1 || page_rows < 0 || (split != 1 && split != world_) ||
+      (split > 1 && !page_rows) || (page_rows && (size_t(page_rows) * row_bytes) % 16))
     qlog::fail("cache", "pos kind %s", name.c_str());
   Kind k{name, false, row_bytes, layers, ratio};
   k.page_rows = page_rows, k.split = split;
@@ -69,7 +69,7 @@ int Caches::state_kind(const std::string& name, size_t bytes, int layers, int sp
 size_t Caches::bytes(const Kind& k, long tokens) const {  // this rank's bytes of a slot holding `tokens` positions
   const long e = (covered(tokens) + k.ratio - 1) / k.ratio;
   if (!k.page_rows) return size_t(e) * k.row;
-  const long g = (e + k.page_rows - 1) / k.page_rows;  // pages; split: ⌈g / 2⌉ on both ranks (the same pool counts)
+  const long g = (e + k.page_rows - 1) / k.page_rows;  // pages; split: ⌈g / split⌉ on every rank (the same pool counts)
   return size_t((g + k.split - 1) / k.split) * k.page_rows * k.row;
 }
 uint8_t* Caches::base(const Kind& k, int layer) const {
@@ -506,4 +506,4 @@ void Caches::ckpt_drop(int id) {
   ck_free(e);
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

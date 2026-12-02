@@ -5,7 +5,7 @@
 
 #include "core/log.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 namespace {
 constexpr int kProfLines = 8192;
@@ -54,4 +54,4 @@ std::vector<ProfLine> prof_take() {
   return out;
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

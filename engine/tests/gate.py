@@ -27,6 +27,7 @@ from safetensors.torch import load_file
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(os.path.dirname(HERE)), "server")]
 import ext  # noqa: E402
+import iface  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--ref", default="/work/dumps/ref")
@@ -53,7 +54,7 @@ ids, gen = meta["prompt_ids"], meta["generated_ids"]
 T, NP = len(ids), len(meta["passes"])
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s")
-E.init(a.model, a.table, a.rank, a.head_ip, 1, 4096, 256, 64, a.port, False, False)  # (the target alone)
+E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 1, 4096, 256, 64))  # (the target alone: no drafter)
 say(f"[gate] loaded · {time.time() - t0:.0f} s")
 
 
@@ -83,7 +84,7 @@ for p in range(NP):
     layered = str(p) in a.layers_passes.split(",")
     E.set_taps(layered)
     t = time.time()
-    lg = E.step(step_ids, step_pos, [0], [0, len(step_ids)], True, [], 1 if p == 0 else 0)
+    lg = E.step(iface.PROMPT if p == 0 else iface.DECODE, step_ids, step_pos, [0], [0, len(step_ids)], True, [])
     torch.cuda.synchronize()
     dt = time.time() - t
     tk = int(lg[-1].argmax())
@@ -143,7 +144,7 @@ E.reset(0)
 lgD = []
 for t in range(T):
     E.set_taps(t == T - 1)
-    lgD.append(E.step([ids[t]], [t], [0], [0, 1], True, [], 0)[0].clone())
+    lgD.append(E.step(iface.DECODE, [ids[t]], [t], [0], [0, 1], True, [])[0].clone())
 lgD = torch.stack(lgD)
 if R0:
     D = load_file(os.path.join(a.ref, meta["passes"][0]), device="cuda")

@@ -2,13 +2,13 @@
 caches after the request ends so the next request can continue from them (prefix reuse): when the slot's history
 (the tokens its caches hold) is a prefix of the new prompt, only the rest is read. The history is the prompt plus every
 reply token but the last (the last one is never run). What a slot holds beyond its positional rows only moves forward
-(here: the KDA layers' recurrent state S and short-conv window, the indexer's open kpool group of ≤ 3 tokens, the
-MTP's carried hidden row — what the caches hold that is not one row per position), so a prompt that leaves the history part-way (the client did not send the last reply's
+(MODEL: e.g. sliding-window rings, a sparse indexer's open group — whatever the model's caches hold that is not one
+row per position), so a prompt that leaves the history part-way (the client did not send the last reply's
 reasoning back, an agent rewrote an earlier message) needs a checkpoint (P146 prefix_ckpt, engine ckpt_*): a copy of
 that state at one point of a slot's history. Checkpoints come from one set of server.checkpoints buffers all slots
 share, kept by recency as a prefix cache is. A prompt's read takes one before its last row (at len − 1, the last row
 then a step of its own: the same prompt sent again restores there and runs that one row), at the start of its last
-message (chat.msg_start: the template's role markers, render.MSG_STARTS — an edited or replaced last message),
+message (MODEL: chat.msg_start, the tokens that open a message in the template — an edited or replaced last message),
 CKPT_TAIL tokens before its end (the same text with another question at the end) and after a prefill chunk at least
 server.checkpoint_every tokens past the slot's last one (a prompt that leaves the text further back). A planned point
 inside a chunk ends that fill there (a prompt's rows give the same bits however the prompt is split over fill steps —
@@ -43,7 +43,7 @@ a speculative round over every decoding sequence — the drafts for each (made a
 verified in one target step, and each sequence emits the tokens the target accepts plus the target's own next one
 (engine spec_round; the request's own sampling: greedy, or temperature / top_k / top_p / min_p with speculative
 acceptance, penalties, its seed). The drafter reads the target's state at the row that produced the anchor (the
-round's last token; for the MTP drafter: that row's final hidden state and the anchor's embedding), so drafts always follow a target step of the same
+round's last token; MODEL: what the drafter reads is the engine's), so drafts always follow a target step of the same
 sequence: a prompt's last chunk runs as a plain step whose last row gives the first token and the
 first drafts (spec_begin; forced tool-call tokens likewise, _inject). A round verifies every draft (fixed depth), at most
 cap − 1 of them. Every rule above holds token for token because a round
@@ -56,16 +56,13 @@ the forced token — whose row the drafts resume from. Greedy requests get plain
 How many drafts a round verifies: every one (the base), or with P230 verify_cost (VerifyCost below) for all its
 sequences together the counts with the most expected emitted tokens per ms of the round — the expected tokens from each
 draft's acceptance estimate (a drafter's confidence head when it has one, calibrated online by the round outcomes;
-without it — the MTP has none — the running acceptance rate of each draft position), the ms from decode.verify_ms / draft_ms. Verifying a prefix of the
+without it the running acceptance rate of each draft position), the ms from decode.verify_ms / draft_ms. Verifying a prefix of the
 drafts is standard speculative verification too: greedy requests keep plain decoding's tokens, sampled ones the same
 distribution; only the rows a round costs and the tokens it yields change. A drafter that draws its drafts from its own
 distribution (server/model.py PROB_DRAFTS, or the prob_draft patch) has a sampling sequence's drafts verified whole,
-the cap cutting only what it emits — P230 then shortens greedy sequences only.
-P684 spec_adapt (engine, with the MTP): in a round of one decoding sequence the drafter itself stops the chain by a
-rule on the drafts already drawn (draft j + 1 only while Π_{i≤j} q_i(d_i) ≥ th[j + 1], core/spec.h SpecRule); rounds of
-several sequences and greedy ones draft a fixed 2. A round's drafts (spec_drafts) are already the ones to verify —
-1 … block a sequence — and the rules above apply to them as they are (a sampling sequence's drawn drafts verified
-whole, the cap cutting what it emits). block (DRAFTS) is then the chain's most (5); the cache reservations take it.
+the cap cutting only what it emits — P230 then shortens greedy sequences only. A drafter that ends its own chain
+(MODEL: e.g. a stopping rule on the drafts already drawn): a round's drafts (spec_drafts) are already the ones to
+verify — 1 … block a sequence — and the rules above apply to them as they are; block (DRAFTS) is the chain's most.
 Copy drafts (decode.copy, P168; copy_draft.py): a round with one decoding request whose reply repeats text its history
 holds verifies the tokens that followed that text there instead (engine spec_copy: up to decode.copy_rows rows, each
 drawn as plain decoding draws it) — under the same caps; rounds shared by several requests are the rounds above. A
@@ -86,16 +83,15 @@ take from this thread. While other requests decode, a prompt's chunk can be read
 rows (each ≥ MIN_PIECE rows, inside the chunk the base reads — past the decode path's rows the prefill kernels give a
 row the same bits for any chunk size, the 11-28 rule), so the running replies wait one piece, not a whole chunk.
 
-Engine calls (the binding, engine/tests/bind/engine.cpp; through link.Mirror on rank 0 so rank 1 replays them —
-positional arguments only; `peek` = rank 0's engine itself for reads that change nothing):
-  reset(slot) · fill(ids, pos, slot, seq_start, next) · step(ids, pos, slot, seq_start, all_logits) · run(ids, pos,
-  slot, seq_start, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, prefill) → tokens · pen_begin(slot, prompt) ·
-  pen_add(slot, toks) · sync(); step also keeps each sequence's last row's draft source
-  (the MTP's input: the row's final hidden state) for spec_begin. fill's next (a non-final prompt chunk: [the token after it]; may be
-  left out): the drafter writes the chunk's last row at once, none held over to the next step, so a checkpoint taken
-  after the chunk holds the drafter's state as that step expects (a binding without a drafter ignores it). run's
-  prefill: the step's kind (a prompt's last chunk of more than PREFILL_ROWS rows runs the prefill kernels, as step's
-  own rule picks them for one sequence; decode steps false).
+Engine calls: iface 1 (docs/iface.md, server/iface.py; the binding engine/tests/bind/engine.cpp) through link.Mirror
+on rank 0 so every other rank replays them — positional arguments only; `peek` = rank 0's engine itself for reads that
+change nothing. Every step names its kind (iface.PROMPT / LAST / INJECT / DECODE): the kernels are the binding's table.
+  reset(slot) · fill(kind, ids, pos, slot, seq_start, next) · step(kind, ids, pos, slot, seq_start, all_logits, rows) ·
+  run(kind, ids, pos, slot, seq_start, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres) → tokens ·
+  pen_begin(slot, prompt) · pen_add(slot, toks) · sync(); step also keeps each sequence's last row's draft source
+  (MODEL: what the drafter reads) for spec_begin. fill's next (a non-final prompt chunk: [the token after it]; else
+  []): the drafter writes the chunk's last row at once, none held over to the next step, so a checkpoint taken
+  after the chunk holds the drafter's state as that step expects (a binding without a drafter ignores it).
   spec_begin(slot, temp, seed, lrow, top_k, top_p, min_p, rep, freq, pres, draft) → the first token, sampled from the
     last step's logits row lrow (counter = its position); draft: the drafts from that row's source at once.
   spec_round(slots, draft_next, caps) → per slot the emitted tokens: verifies min(len(drafts), cap − 1) drafts (0: the
@@ -106,7 +102,7 @@ positional arguments only; `peek` = rank 0's engine itself for reads that change
   spec_draft(slots) — drafts from the kept source (only for an anchor that source's row produced: after spec_copy).
   spec_last(slot, token) — the server put token in place of the last one: last = token, drafts dropped.
   peek.spec_drafts(slot) → the drafts the next round verifies (for the caps); peek.spec_conf(slot) → their confidence
-    logits (a drafter's confidence head, for P230's lengths and draft_gate; optional — the MTP binding has none).
+    logits (a drafter's confidence head, for P230's lengths and draft_gate; optional — a binding without it: none).
   peek.spec_verified() → per sequence of the last spec_round / spec_copy the drafts it verified (the engine's rule:
     the caps, prob drafts whole, a drafter's own stopping rule, draft_gate).
   peek.spec_stats(reset) → the engine's round totals (verified, accepted, rows, ms_verify / ms_draft / ms_accept /
@@ -127,10 +123,29 @@ import sys
 import threading
 import time
 
-import media
+import iface
 import qlog
 import settings
 from copy_draft import MIN_COPY, Copier
+
+try:  # MODEL: server/media.py, a model with image / video inputs (chat.Prompt.media; the tower's rows fed by media.feed)
+    import media
+except ModuleNotFoundError as e:
+    if e.name != "media":
+        raise
+    media = None
+# MODEL (server/media.py, all optional): feed(eng, plan, c0, c1, slot=…) — the chunk's slot as well, for media state
+# that is a slot's (e.g. rotary positions of its rows); idle(eng, budget_s) — the loop's gap: once a loop pass, after its
+# steps, the media side runs pending work for about budget_s (e.g. a vision tower in slices on every rank through
+# engine calls on eng, so replies keep flowing while a picture is encoded; feed finishes what is left) and returns
+# whether work remains (the loop then does not wait for a request); place(eng, slot, plan) — a request took slot (its
+# caches continued, restored, shared or reset; plan: its prompt's media plan, None for a prompt without media), before
+# its first chunk: the slot's media state set — or cleared for a prompt without media (e.g. the rotary positions an
+# earlier prompt's images left there)
+FEED_SLOT = media is not None and "slot" in __import__("inspect").signature(media.feed).parameters
+MEDIA_IDLE = getattr(media, "idle", None) if media is not None else None
+MEDIA_PLACE = getattr(media, "place", None) if media is not None else None
+MEDIA_IDLE_S = 0.25  # the media side's work a loop pass (its gap between steps)
 
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
 GIL_SWITCH_S = 0.0005  # Python's switch interval while the scheduler runs (default 5 ms: a GIL handover to the HTTP
@@ -138,8 +153,6 @@ GIL_SWITCH_S = 0.0005  # Python's switch interval while the scheduler runs (defa
 PUSH_DELAY_S = 0.0002  # the pusher starts this long after a wake-up: the engine call has released the GIL by then
 MIN_PIECE = 512        # server.decode_chunk: a prompt piece has at least this many rows (well above the decode-path
                        # rows, ≤ 128, so a piece runs the prefill kernels as the whole chunk does)
-PREFILL_ROWS = 16      # a prompt's last chunk of more rows than this runs on the prefill kernels in run() (plain
-                       # decoding), as step's own kind rule picks them on the drafting path (MODEL: the binding's rule)
 PLACE_RETRY_S = 0.05   # a request waiting to be placed while nothing runs is tried again this soon
 CKPT_TAIL = 1024       # P146: a checkpoint this many tokens before a prompt's end (the same text, another question)
 CKPT_GAP = 512         # P146: planned checkpoints closer than this to the reuse start, the prompt's last row or another
@@ -354,7 +367,8 @@ def _media_rows(P):
 
 
 def _mlcp(s, P):
-    """the common prefix of slot s's history and P, cut at the first feature run whose media differ"""
+    """the common prefix of slot s's history and P, cut at the first feature run whose media differ (_lcp without
+    media)"""
     c, rk = _lcp(s.hist, P), _media_rows(P)
     for row in set(rk) | set(s.media):
         if row < c and rk.get(row) != s.media.get(row):
@@ -396,9 +410,8 @@ class Scheduler:
         # patch — MODEL: in patches.def when the drafter has it; a name not there is off): a sampling sequence's drafts
         # are verified whole, the cap cutting the emitted tokens only (P230 leaves their caps)
         known = settings.patch_names()
-        eng_po = getattr(self.peek, "patch_on", lambda n: False)
-        self.pdraw = bool(block and (prob_drafts or ("prob_draft" in known and bool(eng_po("prob_draft")))))
-        self.conf = getattr(self.peek, "spec_conf", None) if block else None  # a confidence head's logits (MTP: none)
+        self.pdraw = bool(block and (prob_drafts or settings.patch_on(self.peek, "prob_draft", known)))
+        self.conf = getattr(self.peek, "spec_conf", None) if block else None  # a confidence head's logits (optional)
         self.vstats = getattr(self.peek, "spec_stats", None)
         self.inbox = queue.Queue()
         self.waiting, self.running = [], []
@@ -416,6 +429,13 @@ class Scheduler:
         # when no prefill chunk ran in between), steps counted in that wall total]
         self.rstats = {}
         self._prev = None  # (B, start) of the last decode step, None after a prefill chunk
+        # drafter rounds by (sequences, the most drafts a sequence verified): [rounds, emitted tokens, ms inside the
+        # round, ms from this round's start to the next drafter round's (only when nothing else ran in between: no
+        # prefill chunk, forced tokens or copy round), rounds counted in that wall total] (MODEL: model.metrics)
+        self.kstats = {}
+        self._prevk = None  # ((B, k), start) of the last drafter round, None after anything else
+        self.ck_evicted = 0  # P146: checkpoints saved over or dropped for room (MODEL: model.metrics)
+        self._media_busy = False  # media.idle has work left (MODEL)
         self.draining, self.deadline, self.error = False, None, None
 
     def submit(self, r):
@@ -460,8 +480,9 @@ class Scheduler:
         taken over by the free slot idle longest (emptied first; ckpt_share maps the busy slot's caches below it); else
         that slot starts over (also when the pool has no chunks for a restore's or a share's copies — admitted again
         for that — or, nothing running, cannot hold the request beside the checkpoint it would restore). False: no free
-        slot yet (or no memory: kvguard); None: refused (it got its error). Image / video rows: the common prefix ends
-        at the first feature run whose media differ (their placeholder ids are the same; each slot keeps its runs)."""
+        slot yet (or no memory: kvguard); None: refused (it got its error). Image / video rows (a model with media):
+        the common prefix ends at the first feature run whose media differ (their placeholder ids are the same; each
+        slot keeps its runs)."""
         free = [s for s in self.slots if s.req is None]
         if not free:
             return False
@@ -528,6 +549,8 @@ class Scheduler:
         s.req = r
         r.pf = r.cached
         r.ck_plan = self._ck_plan(r, s)
+        if MEDIA_PLACE is not None:  # MODEL: the slot's media state for this prompt (server/media.py place)
+            MEDIA_PLACE(self.eng, s.i, getattr(P, "media", None))
         if r.penalised:
             self.eng.pen_begin(s.i, r.prompt[:r.n_prompt])
         r.state, r.t_place = "prefill", time.time()
@@ -549,10 +572,13 @@ class Scheduler:
     @staticmethod
     def _ck_at(s, c, L):
         """(position, entry) of slot s's longest checkpoint a prompt of L tokens sharing c with its history can start
-        from (≤ c, < L: the prompt's last row still runs, for its logits), else (0, None)"""
+        from (< L: the prompt's last row still runs, for its logits), else (0, None). Below c, not at it: a drafter
+        that reads the token after a row (an MTP layer's row q − 1 holds the token at q, written with the fill that
+        ended there) restored at c would hold the history's token at c, not the prompt's — only its drafts differ, but
+        a restore below c drafts what the cold read drafts too (the same seeded text)"""
         q, k = 0, None
         for kk, (p, _) in s.ck.items():
-            if q < p <= c and p < L:
+            if q < p < c and p < L:
                 q, k = p, kk
         return q, k
 
@@ -596,6 +622,7 @@ class Scheduler:
                 return
             k = v[1]
             del v[0].ck[k]  # (saved over below: the engine replaces it)
+            self.ck_evicted += 1
         if self.eng.ckpt_save(s.i, k):
             s.ck[k] = (q, self.peek.ckpt_chunks(k))
             self.ck_of[k], self.ck_t[k] = s, time.time()
@@ -670,12 +697,15 @@ class Scheduler:
         n = c1 - c0
         self._flush()
         if getattr(P, "media", None):  # image / video rows of this chunk: the tower's embeddings (server/media.py)
-            media.feed(self.eng, P.media, c0, c1)
+            if FEED_SLOT:
+                media.feed(self.eng, P.media, c0, c1, slot=s.i)
+            else:
+                media.feed(self.eng, P.media, c0, c1)
             s.media.update({k: v for k, v in _media_rows(P).items() if c0 <= k < c1})
         if c1 < len(P):
             # the next token goes with the chunk: the drafter writes its last row now (none held over), so a checkpoint
             # here holds the drafter's state as a later step from it expects (a restore = the cold read, drafts too)
-            self.eng.fill(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], [P[c1]])
+            self.eng.fill(iface.PROMPT, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], [P[c1]])
             if self.marks:  # this chunk finished (rank 0's GPU only; the steps are in lockstep), then its time
                 self.peek.sync()
                 r.marks.append((c1, time.time()))
@@ -692,11 +722,10 @@ class Scheduler:
         if end1:
             self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # draft rounds: a plain step (its logits row gathered), the first token and the first drafts from it
-            self.eng.step(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False)
+            self.eng.step(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [])
             t = self._begin(r)
-        else:  # (the step's kind: a prompt chunk of > PREFILL_ROWS rows on the prefill kernels, as the drafting path)
-            t = self.eng.run(P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]),
-                             n > PREFILL_ROWS)[0]
+        else:  # (the kernels of a LAST step are the binding's table, docs/iface.md §1.3)
+            t = self.eng.run(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
         s.hist += P[c0:c1]
         r.pf = c1
         if self.copy:
@@ -719,7 +748,7 @@ class Scheduler:
             x[3] += 1
         pos = [len(r.slot.hist) for r in rs]
         self._flush()
-        toks = self.eng.run([r.last for r in rs], pos, [r.slot.i for r in rs], list(range(B + 1)),
+        toks = self.eng.run(iface.DECODE, [r.last for r in rs], pos, [r.slot.i for r in rs], list(range(B + 1)),
                             *self._args(rs, [p + 1 for p in pos]))
         x = self.rstats.setdefault(B, [0, 0.0, 0.0, 0])
         x[0] += 1
@@ -811,6 +840,11 @@ class Scheduler:
             x = self.rstats[self._prev[0]]
             x[2] += 1e3 * (t0 - self._prev[1])
             x[3] += 1
+        if self._prevk is not None:
+            y = self.kstats[self._prevk[0]]
+            y[3] += 1e3 * (t0 - self._prevk[1])
+            y[4] += 1
+        self._prevk = None
         if self.copy:
             if B == 1 and self._copy_round(rs[0], t0):
                 return
@@ -838,6 +872,12 @@ class Scheduler:
         x[0] += 1
         x[1] += 1e3 * (time.perf_counter() - t0)
         self._prev = (B, t0)
+        kk = (B, max(nv, default=0))
+        y = self.kstats.setdefault(kk, [0, 0, 0.0, 0.0, 0])
+        y[0] += 1
+        y[1] += sum(len(t) for t in outs)
+        y[2] += 1e3 * (time.perf_counter() - t0)
+        self._prevk = (kk, t0)
         if e0 is not None:  # the engine's GPU-timed round parts by verify rows
             e1 = self.vstats(False)
             de = {k: e1.get(k, 0) - e0.get(k, 0) for k in ("verified", "accepted", "rows", "ms_verify", "ms_draft",
@@ -926,7 +966,7 @@ class Scheduler:
             ids = [r.last] + T
             if r.penalised:  # a spec sequence's last token is counted with its round: here, with the forced ones
                 self.eng.pen_add(s.i, ids)
-            self.eng.step(ids, list(range(p, p + len(ids))), [s.i], [0, len(ids)], False)
+            self.eng.step(iface.INJECT, ids, list(range(p, p + len(ids))), [s.i], [0, len(ids)], False, [])
             s.hist += ids
             t = self._begin(r)
             r.state, r.inj = "decode", None
@@ -936,7 +976,7 @@ class Scheduler:
                 self._forced(r, t)
             return
         ids = [r.last] + T[:-1]
-        self.eng.fill(ids, list(range(p, p + len(ids))), [s.i], [0, len(ids)])
+        self.eng.fill(iface.INJECT, ids, list(range(p, p + len(ids))), [s.i], [0, len(ids)], [])
         s.hist += ids
         if r.penalised:  # forced tokens count as generated ones (the sampled ones were counted when drawn)
             self.eng.pen_add(s.i, T)
@@ -1058,7 +1098,7 @@ class Scheduler:
             try:
                 # idle (nothing runs — requests waiting for memory too): wait for a request, the memory watch's
                 # next read or a drain; else take what came without waiting
-                block = not (self.running or self.draining)
+                block = not (self.running or self.draining or self._media_busy)
                 if block:
                     self._flush(True)
                 while True:  # (kvguard: idle, the loop still wakes for the memory watch)
@@ -1099,12 +1139,12 @@ class Scheduler:
                 r = self._next_prefill(pf)
                 r.t_chunk = time.time()
                 self._kv_call(self._prefill_chunk, r)
-                self._prev = None
+                self._prev = self._prevk = None
             inj = [r for r in self.running if r.state == "inject"]
             # (rows: [last] + T[:-1]; draft rounds [last] + T, then the drafts' block + 1 rows at the next anchor)
             for r in self._kv_grow([(r, len(r.inj) + (2 + self.block if self.block else 0)) for r in inj]):
                 self._kv_call(self._inject, r)
-                self._prev = None
+                self._prev = self._prevk = None
             # (rows: one a sequence; a draft round 1 + its drafts ≤ 1 + block, P168: a copy round ≤ copy_rows — then the
             # next drafts' block + 1 rows at the new anchor, written into the target's cache rows past the history)
             dec = [r for r in self.running if r.state == "decode"]
@@ -1113,6 +1153,11 @@ class Scheduler:
             dec = self._kv_grow([(r, n) for r in dec])
             if dec:
                 self._kv_call(self._spec_round if self.block else self._round, dec)
+            if MEDIA_IDLE is not None:  # MODEL: the media side's gap (server/media.py idle)
+                t0 = time.time()
+                self._media_busy = bool(MEDIA_IDLE(self.eng, MEDIA_IDLE_S))
+                if time.time() - t0 > 1e-3:  # it worked: not a decode interval (round stats)
+                    self._prev = self._prevk = None
 
     # ---- memory (kvguard) ---------------------------------------------------------------------------------------
     def _kv_grow(self, items):

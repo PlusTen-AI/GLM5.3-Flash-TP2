@@ -1,16 +1,17 @@
 // cache.h — the sequence caches by kind, on top of kv_pool (P125) — what every engine wrote by hand for its own caches
-// (kv_ensure / kv_need / reset, P146's ckpt_move, P020's state commit), declared once:
-//   positional rows   bytes per token per layer (MLA latent rows) — or pooled: one row per `ratio` tokens (an indexer's
-//                     compressed keys); one VMM array per (kind, layer, slot), mapped from the pool as a sequence grows
-//                     (+ `slack` positions: kernels may read a tile past a row's own position), unmapped at reset /
-//                     restore; kernels see slot s's rows contiguous at base + s·stride (PosView), or — `page_rows` —
-//                     through a page table (PageView: page g of slot s at table[s·pages + g], fixed at ready: the VMM
-//                     ranges never move), the rows of a page at its base + r·row (or the kernel's own page layout);
-//                     `split` 2: page g lives on rank g % 2 only (the indexer's position split: each rank maps its
-//                     pages, ⌈pages / 2⌉ on both ranks so the pool counts the same on both)
+// (kv_ensure / kv_need / reset, P146's checkpoint copies, a recurrent state's commit), declared once:
+//   positional rows   bytes per token per layer (e.g. latent attention rows) — or pooled: one row per `ratio` tokens
+//                     (e.g. a sparse-attention indexer's compressed keys); one VMM array per (kind, layer, slot), mapped
+//                     from the pool as a sequence grows (+ `slack` positions: kernels may read a tile past a row's own
+//                     position), unmapped at reset / restore; kernels see slot s's rows contiguous at base + s·stride
+//                     (PosView), or — `page_rows` — through a page table (PageView: page g of slot s at
+//                     table[s·pages + g], fixed at ready: the VMM ranges never move), the rows of a page at its
+//                     base + r·row (or the kernel's own page layout); `split` W (= world): page g lives on rank g % W
+//                     only (a position split: each rank maps its pages, ⌈pages / W⌉ on every rank so the pool counts
+//                     the same)
 //   workspaces        fixed buffers reserved at ready() (load), whatever the patch state: bytes a row × rows, one per
-//                     stream that runs the kernel (a 1M-key prefill score workspace, mHC's rows) — before the pool takes
-//                     the room left
+//                     stream that runs the kernel (e.g. a 1M-key prefill score workspace, a residual mixer's rows) —
+//                     before the pool takes the room left
 //   state blobs       fixed bytes per sequence per layer (a linear-attention state S, a short-conv tail), cudaMalloc'd at
 //                     ready(); for speculative rows either `spec_rows` pages more a slot — a verify writes the state
 //                     after its row j into page after(s, j), commit(keep) makes the page after the kept rows live (no
@@ -47,7 +48,7 @@
 
 #include "core/kv_pool.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 struct KvFull : std::runtime_error {
   int slot;
@@ -62,7 +63,7 @@ struct PosView {  // positional (pooled) rows of one layer: slot s, position p �
   __host__ __device__ uint8_t* at(int s, long long p) const { return base + s * stride + (p / ratio) * row; }
 };
 struct PageView {  // paged rows of one layer: slot s, position p → entry e = p / ratio, page g = e / page_rows
-  const uint8_t* const* table = nullptr;  // device [slots][pages]: page g's base (null: the peer's page, split 2)
+  const uint8_t* const* table = nullptr;  // device [slots][pages]: page g's base (null: another rank's page, split)
   int pages = 0, page_rows = 0, row = 0, ratio = 1, split = 1, rank = 0;
   long long page_bytes = 0;
   __host__ __device__ bool own(long long p) const { return ((p / ratio) / page_rows) % split == rank; }
@@ -97,13 +98,13 @@ struct RecView {  // record mode: slot s's record j at base + s·stride + j·byt
 class Caches {
  public:
   // slots, positions a slot holds at most (the context), slack positions mapped past a reservation, the pool (null:
-  // P125 off), this rank (split kinds)
-  Caches(int slots, long max_pos, long slack, KvPool* pool, int rank = 0);
+  // P125 off), this rank and the ranks (split kinds)
+  Caches(int slots, long max_pos, long slack, KvPool* pool, int rank = 0, int world = 2);
   ~Caches();
   Caches(const Caches&) = delete;
   Caches& operator=(const Caches&) = delete;
   // kinds (before ready): → kind id; `layers` = how many layers have it (views by the kind's own layer index)
-  // page_rows: rows a page (0: no page table); split 2: pages alternate between the two ranks
+  // page_rows: rows a page (0: no page table); split = world: pages go round the ranks (1: every rank holds all)
   int pos_kind(const std::string& name, size_t row_bytes, int layers, int ratio = 1, int page_rows = 0, int split = 1);
   int workspace(const std::string& name, size_t bytes_per_row, long rows, int streams = 1);
   int state_kind(const std::string& name, size_t bytes, int layers, int spec_rows = 0, size_t rec_bytes = 0,
@@ -195,7 +196,7 @@ class Caches {
   int S_;
   long max_pos_, slack_;
   KvPool* pool_;
-  int rank_;
+  int rank_, world_;
   std::vector<Ws> ws_;
   bool ready_ = false;
   std::vector<Kind> k_;
@@ -219,4 +220,4 @@ class Caches {
   void upload(Kind& k, cudaStream_t s);
 };
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

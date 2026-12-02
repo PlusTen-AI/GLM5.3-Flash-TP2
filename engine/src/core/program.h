@@ -60,7 +60,7 @@
 #include "core/lanes.h"
 #include "core/step.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 // ---- the collectives a plan issues ---------------------------------------------------------------------------------
 // async: the call queued after s's work so far on the transport's stream, a ticket returned (−1: it ran on s) that
@@ -80,7 +80,7 @@ class CommP final : public PComm {  // the engine's: Comm (P075 tickets, P094 re
  public:
   explicit CommP(Comm& c) : c_(c) {}
   int rank() const override { return c_.rank(); }
-  int world() const override { return 2; }
+  int world() const override { return c_.world(); }
   int all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) override;
   int reduce_scatter(bf16* buf, size_t n, cudaStream_t s, bool async) override;
   int gather_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool async) override;
@@ -109,7 +109,7 @@ struct PColl {
   std::function<int(const PCtx&, AgPiece*)> pieces;          // kGather: the call's pieces (≤ kAgMaxPieces), rows n
   std::function<int(const PCtx&, PComm&, bool async)> custom;  // kCustom: issues it on ctx.s → ticket (−1: ran on s)
   // decode plans: the collective is issued (and prefetched for) only while this returns true when the plan is built
-  // (plans are keyed by the patch state; null: always) — e.g. a gather another op's collective carries (P674)
+  // (plans are keyed by the patch state; null: always) — e.g. a gather whose bytes another op's collective carries
   std::function<bool()> on;
 };
 struct POp {
@@ -180,7 +180,7 @@ class Program {
   std::string describe(const Plan& p) const;  // the plan's actions, one a line
   struct Count { int runs, side_runs, forks, waits, cuts, colls, async, joins, gathers, rs, prefetch, parts; };
   Count count(const Plan& p) const;
-  // graph cut layers: G53_GRAPH_SPLIT "a,b,…" if set, else parts of first, first·grow, … layers
+  // graph cut layers: XX_GRAPH_SPLIT "a,b,…" if set, else parts of first, first·grow, … layers
   std::vector<int> auto_cuts(int first = 2, double grow = 3.0) const;
 
  private:
@@ -214,4 +214,4 @@ class Program {
   std::unique_ptr<Plan> build_lanes(int M, const PMode& m);
 };
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

@@ -5,7 +5,7 @@ verify step (4 sequences × 4 rows, state pages committed) and a prefill chunk (
 lanes; TP2 also sequence parallel + reduce-scatter). Compared: logits, the residual, the cache rows, the pooled rows and
 the live state pages the step wrote. Between runs every slot goes back to its checkpoint (core/cache P146 restore).
   one GPU:  tools/agent.sh frame --gpu python3 engine/tests/test_frame.py
-  TP2:      G53_TREE=frame tools/tp2.sh frame python3 engine/tests/test_frame.py   (adds --rank R --head-ip IP)
+  TP2:      XX_TREE=frame tools/tp2.sh frame python3 engine/tests/test_frame.py   (adds --rank R --head-ip IP)
 --plans: print the derived plans (no GPU work beyond setup) · --build: compile the binding only."""
 import argparse
 import os

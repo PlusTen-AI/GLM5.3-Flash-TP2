@@ -29,6 +29,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ext  # noqa: E402
+import iface  # noqa: E402  (server/, on the path through ext)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("mode", choices=("check", "speed"))
@@ -75,13 +76,14 @@ def prompt_ids(times=1):
 
 def engine(slots, ctx, nd, drafter, lr=64):
     E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(a.model, a.table, a.rank, a.head_ip, slots, ctx, 4096, lr, a.port, True, True, nd, drafter, a.draft)
+    E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, slots, ctx, 4096, lr, True,
+                     {"kind": drafter, "n": nd}, "", {"draft_dir": a.draft}))
     return E
 
 
 def prefill(E, slot, ids):
     E.reset(slot)
-    return E.step(ids, list(range(len(ids))), [slot], [0, len(ids)], False)
+    return E.step(iface.LAST, ids, list(range(len(ids))), [slot], [0, len(ids)], False, [])
 
 
 # ---- the torch reference (upstream vLLM @1b9e16f DFlash2 forward, bf16 operands as there) --------------------------
@@ -288,8 +290,8 @@ def check():
     t1 = int(torch.argmax(lg[0]))
     plain, p = [t1], n
     while len(plain) < T:
-        plain.append(E.run([plain[-1]], [p], [1], [0, 1], [0.0], [0], [1.0], [0.0], [0], [p], [1.0], [0.0], [0.0],
-                           False)[0])
+        plain.append(E.run(iface.DECODE, [plain[-1]], [p], [1], [0, 1], [0.0], [0], [1.0], [0.0], [0], [p], [1.0],
+                           [0.0], [0.0])[0])
         p += 1
     same = spec[:T] == plain[:T]
     k = next((i for i in range(T) if spec[i] != plain[i]), T)
@@ -334,8 +336,8 @@ def checks(E, ids, T, tp, nd):
     lg = prefill(E, 1, ids)
     plain, p = [int(torch.argmax(lg[0]))], len(ids)
     while len(plain) < N:
-        plain.append(E.run([plain[-1]], [p], [1], [0, 1], [0.0], [0], [1.0], [0.0], [0], [p], [1.0], [0.0], [0.0],
-                           False)[0])
+        plain.append(E.run(iface.DECODE, [plain[-1]], [p], [1], [0, 1], [0.0], [0], [1.0], [0.0], [0], [p], [1.0],
+                           [0.0], [0.0])[0])
         p += 1
     same = g[0][:N] == plain[:N]
     say(f"[check] greedy {N} tokens, P684 pieces ({nd} drafts a round) == plain decoding: {same}")

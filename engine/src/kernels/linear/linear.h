@@ -25,7 +25,7 @@
 #include "core/common.h"
 #include "core/weights.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 constexpr int kMaxRows = 8192;   // M limit of lin_forward
 constexpr int kDecodeRows = 64;  // M ≤ this: skinny decode kernel; above: tiled prefill GEMM (same per-row arithmetic)
@@ -44,7 +44,7 @@ struct Lin {
   uint32_t* pk_xo = nullptr;   // device: per tile first exception [npad/16 + 1]
   uint32_t* pk_x = nullptr;    // device: exceptions (kb, lane, slot, exact high byte), sorted per tile
   int pk_nx = 0;               // exceptions in pk_x
-  bool dec12 = false;          // P679: the 12-bit copy is for decode only — M > 64 reads the bf16 copy (not P098)
+  bool dec12 = false;          // the 12-bit copy is for decode only — M > 64 reads the bf16 copy (not P098); set at load
 };
 
 // pack12 modes of lin_upload / lin_make (bf16 only): no 12-bit copy · both copies (P013) · the 12-bit copy only (P097 /
@@ -66,7 +66,8 @@ void lin_free(Lin& L);
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s);    // y bf16 [M, n]
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s);  // y fp32 [M, n] (logits)
 // P114 lin_pair: two Lins on the same x (same K and split, e.g. P078's column halves) as one launch when the patch is
-// on and the shapes allow (M ≤ 32, one wave); otherwise lin_forward_f32(A), then lin_forward_f32(B). Same bits.
+// on and the shapes allow (M ≤ 32, P193 lin_small64: ≤ 64; one wave); otherwise lin_forward_f32(A), then
+// lin_forward_f32(B). Same bits.
 void lin_forward_f32_pair(const Lin& A, const Lin& B, const bf16* x, float* ya, float* yb, int M, cudaStream_t s);
 
 // Several Lins (same K and split; bf16 outputs y_i [M, n_i]) on inputs x_i, e.g. the same-input small projections:
@@ -81,4 +82,4 @@ void lin_p098_tile(int t);
 // Tests only: P114 / P115 warps a CTA (0 = automatic; 1, 2, 4 forced — same bits).
 void lin_p114_warps(int w);
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

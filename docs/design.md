@@ -65,7 +65,10 @@ and its verify records, ~38 MiB.
 
 - **Ranks.** `./start.sh` runs `server/main.py` in the same image on both nodes: rank 0 (head) serves HTTP and runs
   the scheduler, rank 1 (worker) replays rank 0's engine calls. Both load the engine with the same settings, so the
-  TP2 collectives pair up.
+  TP2 collectives pair up. The server calls the engine through a fixed interface ([iface.md](iface.md): `init(cfg)` →
+  the engine's facts; every step names its kind, and the binding's table picks the kernels). The common layer also
+  runs more than two nodes as a ring (`cluster.world` > 2); this model's engine is built for two
+  (`server/model.py` WORLDS).
 - **Command link** (`server/link.py`): one TCP connection over the CX7 address. At start both ranks compare a digest
   of settings, engine switches (`G53_PATCHES`, …) and sources and refuse to run if they differ. Rank 0's engine calls
   go through a mirror that sends each call to rank 1 before running it locally; reads that change nothing (peeks)
@@ -73,15 +76,17 @@ and its verify records, ~38 MiB.
 - **HTTP front** (`server/app.py`): vLLM-shaped API and errors; requests are queued to the scheduler thread, which
   is the only thread that calls the engine. Image and video requests are fetched and prepared in a 2-thread pool,
   off the event loop.
-- **Chat side** (`server/chat.py`, `server/proto/`): the chat template rendered with client text marked (so client
-  text never becomes a control token), effort / thinking decisions, incremental detokenizing, the reasoning /
-  tool-call parser on token ids. The template is the checkpoint's file; its markers are `<think>` / `</think>` and
-  `<tool_call>` name `<arg_key>` k `</arg_key>` `<arg_value>` v `</arg_value>` `</tool_call>`, parsed as vLLM's glm47
-  parsers do, the values typed by the tool's schema.
+- **Chat side** (`server/chat.py`, the common chat front; `server/chat_model.py` and `server/proto/`, GLM's part):
+  the chat template rendered with client text marked (so client text never becomes a control token), effort /
+  thinking decisions, incremental detokenizing, the reasoning / tool-call parser on token ids. The template is the
+  checkpoint's file; its markers are `<think>` / `</think>` and `<tool_call>` name `<arg_key>` k `</arg_key>`
+  `<arg_value>` v `</arg_value>` `</tool_call>`, parsed as vLLM's glm47 parsers do, the values typed by the tool's
+  schema.
 - **Media** (`server/media.py`): images and video to the tower's patch bytes and the prompt's placeholders, by the
   rules of smg's `llm-multimodal` (the frontend vLLM runs for this model); video frames decoded on NVDEC at 2 fps.
-- **Model hooks** (`server/model.py`): what the server needs from the model (limits, memory estimate, the vision
-  tower's init, the drafter and its draft count) — the rest of the server is model-independent.
+- **Model hooks** (`server/model.py`, `serve.model.toml`): what the server needs from the model (limits, memory
+  estimate, the vision tower's init, the drafter and its draft count, the model's setting defaults) — the rest of the
+  server is model-independent, the same in the other engines of the common layer.
 
 ## Scheduler (`server/scheduler.py`)
 
@@ -111,8 +116,9 @@ and its verify records, ~38 MiB.
 - What only moves forward: each KDA layer's state S and short-conv history, and each DSA layer's ring of the last raw
   indexer keys (the open pool's members) with the open pool row. P146 prefix checkpoints copy exactly those, one size
   for any history, in buffers all slots share (least recently used first); a prompt that leaves a slot's history
-  part-way restores the longest checkpoint at or below the common prefix, and a free slot takes over a busy slot's
-  checkpoint with the caches below it shared (the same memory mapped twice).
+  part-way restores the longest checkpoint below the common prefix (not at it: the MTP's row there holds the
+  history's next token, not the prompt's), and a free slot takes over a busy slot's checkpoint with the caches below
+  it shared (the same memory mapped twice).
 - Rollback after a verify: positional rows need nothing — the next step rewrites every rejected position before
   reading it. The KDA state is not written per draft: a verify keeps per-row records (up to 16 rows a sequence), the
   commit stores how many rows were kept, and the state's next use replays them first — bitwise plain decoding's state.

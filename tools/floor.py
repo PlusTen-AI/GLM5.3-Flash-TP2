@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""floor.py — per-stage floor of a decode / verify step and of a drafting pass (TP = 2, per rank), from the loader's
+"""floor.py — per-stage floor of a decode / verify step and of a drafting pass (TP = --world, per rank), from the loader's
 tensor table and a step shape; optionally next to the stages step_prof measured. Stdlib only, no GPU.
 
   python3 tools/floor.py --table /work/cache/table.tsv [--model-block tools/floor_model.py]
-      [--rows 1,4,6] [--seqs 4] [--ctx 8192] [--prof <file with step_prof output>]
+      [--rows 1,4,6] [--seqs 4] [--ctx 8192] [--world 2] [--prof <file with step_prof output>]
       [--bw 273] [--tflops 90] [--link 20] [--lat 8] [--detail]
 
   --rows   verify widths M of one sequence (B = 1), one table each
@@ -51,6 +51,8 @@ ISZ = {"BF16": 2, "F16": 2, "I16": 2, "F32": 4, "I32": 4, "U32": 4, "F64": 8, "I
 FLOAT = {"BF16", "F16", "F32", "F64", "F8_E4M3", "F8_E5M2"}
 
 
+WORLD = 2  # ranks (--world)
+
 def load_block(path):
     spec = importlib.util.spec_from_file_location("floor_model", path)
     m = importlib.util.module_from_spec(spec)
@@ -81,11 +83,11 @@ def rank_bytes(r, rk):
     if tp.startswith("own:"):
         return n if int(tp[4:]) == rk else 0
     if re.fullmatch(r"d\d", tp):
-        return n // 2
+        return n // WORLD
     if tp.startswith("heads:"):
         _, g, fl = tp.split(":")
         g, fl = int(g), [(int(x[:-1]), x[-1]) for x in fl.split(",")]
-        return sum(k * (g if s == "r" else g // 2) for k, s in fl) * (n // d[0])
+        return sum(k * (g if s == "r" else g // WORLD) for k, s in fl) * (n // d[0])
     if tp.startswith("rng:"):
         a = [int(x) for x in tp[4:].split(",")]
         return (a[rk + 1] - a[rk]) * (n // d[0])
@@ -135,7 +137,7 @@ def norm_use(u, step, mb):
 def pass_floor(mb, table, step, M, B, ctx):
     """→ {stage: dict(bytes, flops, calls, link)} of the larger rank, and the per-use detail"""
     per_rank = []
-    for rk in (0, 1):
+    for rk in range(WORLD):
         A = Acc()
         experts = collections.defaultdict(lambda: collections.defaultdict(lambda: [0.0, 0.0, None]))
         for r in table:
@@ -171,7 +173,7 @@ def pass_floor(mb, table, step, M, B, ctx):
         for x in mb.extra(step, M, B, ctx):
             A.add(x["stage"], x.get("what", "extra"), **{k2: x.get(k2, 0.0) for k2 in ("bytes", "flops", "calls", "link")})
         per_rank.append(A)
-    stages = set(per_rank[0].s) | set(per_rank[1].s)
+    stages = set().union(*(A.s for A in per_rank))
     out = {}
     for st in stages:  # the larger rank per stage
         out[st] = max((A.s[st] for A in per_rank), key=lambda v: v["bytes"] + v["link"])
@@ -285,8 +287,11 @@ def main():
     ap.add_argument("--tflops", type=float, default=90.0)
     ap.add_argument("--link", type=float, default=20.0)
     ap.add_argument("--lat", type=float, default=8.0)
+    ap.add_argument("--world", type=int, default=2, help="ranks (the table's TP)")
     ap.add_argument("--detail", action="store_true")
     a = ap.parse_args()
+    global WORLD
+    WORLD = a.world
     mb = load_block(a.model_block)
     table = [r for r in read_table(a.table) if r["tp"] != "skip"]
     print(f"[floor] {getattr(mb, 'NAME', '?')}: {len(table)} tensors from {a.table} · model block {a.model_block}")
