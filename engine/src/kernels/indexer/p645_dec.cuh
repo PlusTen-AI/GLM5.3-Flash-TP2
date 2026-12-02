@@ -1,16 +1,16 @@
-// p645_dec.cuh — P645 idx_dec_hist (with P641, where P640 runs: decode kind, ≥ 12288 local pools): the score pass
-// also counts each row's 11-bit key prefixes (okey >> 21: P641's first level) in shared memory (16-bit counts, ≤ 65280
+// p645_dec.cuh — P2112 idx_dec_hist (with P2109, where P2108 runs: decode kind, ≥ 12288 local pools): the score pass
+// also counts each row's 11-bit key prefixes (okey >> 21: P2109's first level) in shared memory (16-bit counts, ≤ 65280
 // pools a CTA) and adds them to a per-row global histogram (zeroed by k_hzero before), so k_dsel starts from it instead
 // of reading the row's keys once more; k_dsel's passes then load 4 uint4 a thread ahead.
-// The pass is the form it was measured in (the dropped P644's): the counts need shared memory beside the staged rows,
+// The pass is the form it was measured in (a dropped variant's): the counts need shared memory beside the staged rows,
 // so tiles of ≤ 8 rows (CTA x = tile, y = pool range: one range's tiles side by side, a 16-row block reads its pages
 // from DRAM once) and the keys brought in by bulk copies — a producer warp copies the CTA's whole pages (8448 B) into a
 // ring of 4 or 8 buffers (full / empty mbarriers), 8 consumer warps take MMA A fragments from it (16-byte halves
-// swapped on odd g: conflict-free); queries and head weights staged as P640. Included by indexer.cu inside its
-// anonymous namespace after p640 / p641.
+// swapped on odd g: conflict-free); queries and head weights staged as P2108. Included by indexer.cu inside its
+// anonymous namespace after p640 (P2109's k_dsel: kernels/idxsel).
 //
 // Same operands, chains, terms, head-sum tree and keys as k_score / k_sq (bitwise); the histogram counts the keys
-// P641's first pass counts (exact integers) → the same lists. Bulk copies vs plain loads measured 11-30: the same
+// P2109's first pass counts (exact integers) → the same lists. Bulk copies vs plain loads measured 11-30: the same
 // stream rate (one row @1M: 0.13 ms for 17.3 MB, ~95 % of DRAM counting the dirty L2 lines the test's flush leaves).
 #pragma once
 
@@ -49,7 +49,7 @@ __device__ __forceinline__ void bulk(void* dst, const void* src, uint32_t bytes,
                : "memory");
 }
 
-// P645: the rows' global histograms [rows][2048] to zero before the score pass adds to them
+// P2112: the rows' global histograms [rows][2048] to zero before the score pass adds to them
 template <bool PDL = false>
 __global__ void __launch_bounds__(256) k_hzero(int* __restrict__ gh) {
   pdl_enter<PDL>();

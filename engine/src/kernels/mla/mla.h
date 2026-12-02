@@ -45,10 +45,10 @@
 //       fold(A, B): m = max(mA, mB); a = 2^(mA − m), b = 2^(mB − m); l = lA·a + lB·b; o = oA·a + oB·b  (A empty → B)
 //     o_lat = bf16(o / l)  (no keys: 0). A row's bits never depend on M, on the other rows or on the schedule:
 //       M ≤ 23: a row's 32-head CTA cut into G = ⌊48 / M⌋ (≤ chunks) pieces of consecutive chunks, piece 0 folding as
-//               it goes, the others storing chunk partials, a PDL fold kernel continuing the left fold (HY4 P561/P290)
-//       M ≥ 24: one CTA per row folding as it goes (G = 1; HY4 P280).
+//               it goes, the others storing chunk partials, a PDL fold kernel continuing the left fold (HY4 P2026/P2022)
+//       M ≥ 24: one CTA per row folding as it goes (G = 1; HY4 P2021).
 //   kPrefill (prompt chunks): the row's valid entries in list order in tiles of 16 keys, one online softmax over the
-//     whole row (no chunks, no fold; HY4 P520), P rounded against the tile's own max:
+//     whole row (no chunks, no fold; HY4 P2025), P rounded against the tile's own max:
 //       s2 = ((Σ_q0 + Σ_q1) + (Σ_q2 + Σ_q3)) · C            (four chains of 8 k16 steps over dims quarters)
 //       mt = max_tile s2; mn = max(m, mt); ref = mt, or mn when m − mt > 64;  p = 2^(s2 − ref)
 //       l = l·2^(m − mn) + (Σ_tile p)·2^(ref − mn);  m = mn;  o = o·2^(ref' − ref) + bf16(p)·V  (ref' previous tile's)
@@ -162,14 +162,14 @@ void mla_merge(const void* p0, const float* l0, const void* p1, const float* l1,
 void mla_vup(const bf16* o_lat, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s);
 
 // Prefill under the position split, the merge in V space (half the exchanged bytes): W_UV of H heads (32 | 64; kvb:
-// those heads' kv_b rows, e.g. kv_b whole under P602) on x [M][H][512] (a rank's partial o / l, bf16) → o [M][ldo]
+// those heads' kv_b rows, e.g. kv_b whole under P2015) on x [M][H][512] (a rank's partial o / l, bf16) → o [M][ldo]
 // bf16, head h at cols 256h … (the same chain per element as mla_vup) …
 void mla_vup_heads(const bf16* x, int H, const bf16* kvb, int M, bf16* o, long ldo, MlaKind kind, cudaStream_t s);
 // … the peer's 32 heads of it exchanged (16 KiB a row instead of 32), then the exact merge of the two ranks' V
 // partials of this rank's heads: p_r rows [M] at stride ldp_r elements, 32 × 256 bf16 each, l_r as mla_merge; fp32,
 // rank order, mla_merge's formula → o [M][ldo] bf16 (head h at cols 256h …: o_proj's input). The engine's prefill
 // chunks under the position split take this path (layer.cc mla.vuph / mla.merge; kv_b whole on every rank).
-// q (P628, kernels/gemm; nullable): the merged bf16 rows also as o_proj's FP8-block activation — e4m3 q [M][ldq] bytes
+// q (P1017, kernels/gemm; nullable): the merged bf16 rows also as o_proj's FP8-block activation — e4m3 q [M][ldq] bytes
 // + fp32 qs [M][ldqs] words a 128-col group, gemm_act_quant's bytes of the bf16 o; o may then be null (not written).
 void mla_merge_v(const bf16* p0, const float* l0, const bf16* p1, const float* l1, long ldp0, long ldp1, long ldl,
                  int M, bf16* o, long ldo, cudaStream_t s, uint8_t* q = nullptr, float* qs = nullptr, long ldq = 0,

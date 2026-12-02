@@ -6,7 +6,7 @@ formats (shared MXFP8 head, kv_b MXFP8, experts W4A16).
   python3 engine/tests/test_mtp.py check   drafts == base: the reference prompt's 64 final-norm rows fed, then one
                                            draft round of 5 from the held row — both TP2 rank halves on one GPU
                                            (tests/bind/mtp_test.cpp pair mode, eager), greedy and T 1: the patch set
-                                           G53_MTP_CHECK_SET (default: P680–P683 on) against them all off — drafts,
+                                           G53_MTP_CHECK_SET (default: P3000–P752 on) against them all off — drafts,
                                            every step's logits, g and core/spec's q rows bitwise; the greedy drafts
                                            against the reference's too
   python3 engine/tests/test_mtp.py time    ms a draft round at B 1 and 4 for ndraft 5 and 2 (time() below)
@@ -94,7 +94,7 @@ def time():
     """ms a draft round (draft() wall: inputs up, graph replay, drafts down) of rank 0's half — each collective held for
     tools/floor.py's cost (8 µs + bytes / 20 GB/s) with no DRAM traffic, as the RDMA transport leaves the GPU — at B 1
     and 4 (3 step-0 rows a sequence, context 8192), serving sampling (generation_config: T 1.0, top_p 0.95), ndraft 5
-    and 2. Patch sets G53_MTP_SETS ("+a,-b;…", each applied on top of the previous; default: base, then P680 … P683
+    and 2. Patch sets G53_MTP_SETS ("+a,-b;…", each applied on top of the previous; default: base, then P3000 … P752
     added one at a time) side by side in the process: 2 warm-up rounds (eager, capture), 8 timed (replays); every set's
     last round (drafts, draft logits) bitwise against the first set's."""
     from safetensors.torch import load_file

@@ -9,13 +9,13 @@ experts for gate/up and for down), random bf16 rows and router. Decoder format f
           input_scale, bf16 g / u / h / y, FP32 router weights, bf16(routed + shared)) — in bf16 ulps of the term scale
   batch   kDec M = 64 == each row alone (M = 1), bitwise
   chunk   kPrefill M = 4096 == two calls of 2048 rows, bitwise; and its first 64 rows == the kDec call
-  patch   P611: experts packed with compressed scales == expanded scales, bitwise (kDec M 1 / 6 / 24 / 64, kPrefill
-          4096 / 8192, with shared); each runtime patch (P610, P612–P614) on == off, bitwise, on the regimes it changes
-  ms      decode M = 1, mid M = 6 / 24 / 64, prefill M = 4096 / 8192 (median of 5 calls, L2 flushed): base (P610–P614 off,
-          expanded scales) · the regime's runtime patches on (prefill: P610 + P613 + P611, then + P614 = all on;
-          and the down + combine stage alone, before → after P614) vs the floor: bytes = distinct experts × the
-          expert block (expanded / compressed) + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096 + 4096·1024) at
-          the FP4 mma.sync rate (402 TFLOPS, measured on GB10) + router at 101 (bf16); floor = max; kDec: µs to the plan
+  patch   P1200: experts packed with compressed scales == expanded scales, bitwise (kDec M 1 / 6 / 24 / 64, kPrefill
+          4096 / 8192, with shared); each runtime patch (P2707, P2602, P2708) on == off, bitwise, on the regimes it changes
+  ms      decode M = 1, mid M = 6 / 24 / 64, prefill M = 4096 / 8192 (median of 5 calls, L2 flushed): base (P2707, P1200,
+          P2602, P2708 off, expanded scales) · the regime's patches on (decode: P1200; prefill: P2707 + P2602 + P1200, then
+          + P2708 = all on; and the down + combine stage alone, before → after P2708) vs the floor: bytes = distinct
+          experts × the expert block (expanded / compressed) + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096
+          + 4096·1024) at the FP4 mma.sync rate (402 TFLOPS, measured on GB10) + router at 101 (bf16); floor = max; kDec: µs to the plan
 usage: python3 engine/tests/test_moe.py [ref batch chunk patch | patch:<name> | ms | ms:<M,…> [new]]
   (new: the prefill points' newest patch off → on only, everything else on)"""
 import os
@@ -33,8 +33,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 
 
 # this family's patches (patches.def 610–619): name, step kind, M checked
-PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_dec_route", 0, (1, 6, 24, 64)), ("moe_pf_router2", 1, (4096, 8192)),
-           ("moe_pf_hg", 1, (4096, 8192))]
+PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_pf_router2", 1, (4096, 8192)), ("moe_pf_hg", 1, (4096, 8192))]
 
 
 def synth(seed=1):
@@ -45,7 +44,7 @@ def synth(seed=1):
         return torch.randint(0, 256, shape, dtype=torch.uint8, device=dev, generator=g)
 
     def scales(*shape):  # e4m3 bytes like the checkpoint's: a row centre 0x30 … 0x40 ± a few codes (σ 2.2), 0.3 %
-        # zero / subnormal (0x00 … 0x07), 0.2 % far above the row (+18 … +30) — exceptions of P611's 16-code windows
+        # zero / subnormal (0x00 … 0x07), 0.2 % far above the row (+18 … +30) — exceptions of P1200's 16-code windows
         cen = torch.randint(0x30, 0x41, shape[:-1] + (1,), device=dev, generator=g).float()
         v = (cen + torch.round(torch.randn(shape, device=dev, generator=g) * 2.2)).clamp(0, 0x7E)
         u = torch.rand(shape, device=dev, generator=g)
@@ -55,7 +54,7 @@ def synth(seed=1):
 
     W = dict(gate=codes(E, I, H // 2), up=codes(E, I, H // 2), down=codes(E, H, I // 2),
              gate_s=scales(E, I, H // 16), up_s=scales(E, I, H // 16), down_s=scales(E, H, I // 16))
-    # super-chunks with many exceptions (P611 escapes them whole): gate pair 3 k16 blocks 56…63 of expert 5, down pair 2
+    # super-chunks with many exceptions (P1200 escapes them whole): gate pair 3 k16 blocks 56…63 of expert 5, down pair 2
     # blocks 8…15 of expert 9 — random bytes
     W["gate_s"][5, 48:64, 56:64] = torch.randint(0, 0x7F, (16, 8), dtype=torch.uint8, device=dev, generator=g)
     W["down_s"][9, 64:96, 8:16] = torch.randint(0, 0x7F, (32, 8), dtype=torch.uint8, device=dev, generator=g)
@@ -256,7 +255,7 @@ def main(parts):
 
     hx = None
     if (("patch" in parts or any(p_.startswith("patch:moe_scale4") for p_ in parts)) or
-            (any(p_.startswith("ms") for p_ in parts) and "new" not in parts)):  # the expanded-scale experts (P611 off at alloc), for the base side
+            (any(p_.startswith("ms") for p_ in parts) and "new" not in parts)):  # the expanded-scale experts (P1200 off at alloc), for the base side
         m.set_patch("moe_scale4", False)
         hx = make(m, W, 1)
         m.set_patch("moe_scale4", True)
@@ -264,7 +263,7 @@ def main(parts):
 
     only_p = [p_[6:] for p_ in parts if p_.startswith("patch:")]  # patch:<name> = that patch's check only
     if "patch" in parts or only_p:  # this family's patches: on == off (the base), bitwise, on the regimes they change
-        if not only_p or "moe_scale4" in only_p:  # P611 (a load-time layout): expanded (hx) vs compressed (h4) scales
+        if not only_p or "moe_scale4" in only_p:  # P1200 (a load-time layout): expanded (hx) vs compressed (h4) scales
             bx_, (bc, esc) = m.bytes(hx)[0], m.bytes(h4)
             bad = []
             for kind, M in ((0, 1), (0, 6), (0, 24), (0, 64), (1, 4096), (1, 8192)):
@@ -296,7 +295,7 @@ def main(parts):
                   + (" · " + "; ".join(bad) if bad else ""))
         torch.cuda.synchronize()
 
-    if any(p_ == "ms" or p_.startswith("ms:") for p_ in parts):  # one timed run: base (P610–P613 off, expanded scales) | the regime's runtime patches | + P611
+    if any(p_ == "ms" or p_.startswith("ms:") for p_ in parts):  # one timed run: base (P2707, P1200, P2602 off, expanded scales) | the regime's runtime patches (prefill) | + P1200
         bc_, esc = m.bytes(h4)
         ebc = bc_ / E  # mean compressed expert bytes (pool included)
         pts = (("decode", 0, 1), ("mid", 0, 6), ("mid", 0, 24), ("mid", 0, 64), ("prefill", 1, 4096), ("prefill", 1, 8192))
@@ -305,10 +304,11 @@ def main(parts):
             if only and M not in only:
                 continue
             xx = x8[:M].contiguous()
-            pn = ["moe_dec_route"] if kind == 0 else ["moe_pf_t128", "moe_pf_router2"]
+            pn = [] if kind == 0 else ["moe_pf_t128", "moe_pf_router2"]
             nw = [] if kind == 0 else ["moe_pf_hg"]  # the newest patches (off in the first columns)
             res, plan = [], []
-            cols = [("base", hx, False, 0), ("+" + " +".join(pn), hx, True, 0), ("+ moe_scale4", h4, True, 0)]
+            cols = [("base", hx, False, 0)] + ([("+" + " +".join(pn), hx, True, 0)] if pn else [])
+            cols += [("+ moe_scale4", h4, True, 0)]
             cols += [("+ " + nw_, h4, True, i + 1) for i, nw_ in enumerate(nw)]
             if "new" in parts:  # new: only the newest patch, off → on with everything else on (earlier columns: records)
                 if not nw:

@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.0 — 2026-12-02
+- kernels moved into the common layer's library (`engine/src/kernels/`: gemm, moe_common, latent, idxsel, mhc, delta): one skeleton per family with this engine's policies (accumulation order, rounding, split rules) as constants — the same kernels and the same bits; each family was compared bit for bit with the old kernel on random inputs and timed (no slowdown)
+- the same output: patch_check's golden stages are bitwise 1.0.0's (14 of 14)
+- patch numbers follow one list across the engines of this family (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); every patch keeps its name — `G53_PATCHES` and settings are unchanged — and `patches.def` notes the old number (`was P…`); `idx_pf_sel` is now `idx_pf_hist` (the old name is still accepted)
+- removed patches that stayed off because they measured no gain or a loss, or never ran because another patch takes every case first: `rdma_numa`, `ar_graph_seq`, `moe_dec_route`, `gemm_pf_mx`, `kda_pf_ws2` — `G53_PATCHES` naming one of them is an unknown-patch error
+- tools: `engine/tests/patch_screen.py` measures every runtime patch once against the defaults in one load (A/B/A, a re-measure for any change beyond the noise, the output compared bit for bit) and reports it — it writes no defaults
+
 ## 1.0.0 — 2026-12-02
 - the engine and server on a common layer shared, file for file, with the other GB10 engines of this family: a fixed engine interface (iface 1, docs/iface.md — `init(cfg)` returns the engine's facts, which the server checks; every fill / step / run names its kind, PROMPT / LAST / INJECT / DECODE / VERIFY, and the binding's table picks the kernels), the common server (main, scheduler, KV guard, HTTP front, chat front, settings, control) and the model's part in `server/model.py`, `server/chat_model.py` (GLM's reasoning / tool-call parser, before in `server/chat.py`) and `serve.model.toml`
 - the same output: patch_check's golden stages are bitwise 0.1.5's (14 of 14: a long prefill, prefill chunks, decode, 5- and 16-row steps, MTP drafts and their logits, sampled tokens, copy rounds, a checkpoint restore), and a server session passed (smoke, tools, thinking, the same tokens alone / at once / again for sampled and greedy requests, prefix reuse ≥ 99.8 %, `/metrics` the same 38 names)

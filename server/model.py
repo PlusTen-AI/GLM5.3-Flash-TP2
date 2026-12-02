@@ -44,6 +44,25 @@ PROMPTS_FALLBACK = "/work/dumps/ref/meta.json"
 # DFlash2 drafter's dfl.* — and the request's thinking switch (GLM's template thinks)
 DRAFT_PREFIXES = ("mtp.", "dfl.")
 CHAT_THINKING = True
+# tests (engine/tests/patch_screen.py): patches it does not flip in-process — name → why (init: read at the engine's
+# start; load: read when the weights load and the copy it chose is the only one; server: the scheduler's). The rest of
+# patches.def is switched in one process (P013 / P2015: their copies are loaded with the base's, so both paths stay).
+PATCH_FIXED = {
+    "rdma_ar": "init (core/comm: the transport chosen at start)",
+    "ar_staging": "init (core/comm: the RDMA staging sized at start)",
+    "rdma_ce": "init in effect (kernels/comm/rdma_ar ce_ok: off for the process once a stream is captured)",
+    "kv_pool": "init (model.cc: the pool made at start)",
+    "lin12_prefill": "load (the prefill linears' bf16 copy is not uploaded)",
+    "lin12_dec": "load (weights_glm.cc: which projections get a 12-bit copy; P013 switches the reads)",
+    "moe_scale4": "load (kernels/moe: the experts' scales kept compressed only)",
+    "mtp_nvfp4_head": "load (model.cc: the draft head chosen at start)",
+    "dflash_w4": "load (model.cc: the DFlash2 drafter's copies)",
+    "copy_draft": "server (scheduler: copy drafts)",
+    "verify_cost": "server (scheduler: VerifyCost)",
+}
+# tests (patch_screen.py): drafts a sequence in its c 1 / c 4 verify steps — P684's rule: one sequence up to DRAFTS,
+# rounds of ≥ 2 sequences SpecRule::fixed (2)
+SCREEN_DRAFTS = (5, 2)
 
 
 def draft_args(S):
@@ -59,7 +78,7 @@ def init_extra(S):
 # MODEL: memory per rank (the start check in main.py; tests/mem_report.py groups the weights by MEM_GROUPS).
 # GLM-5.3-Flash (engine/src/model/model.cc, load_plan.md; estimates until mem_report re-measures them):
 #   weights 86.8 (experts 79.7 with the decoded E4M3 scales) + drafter 1.9 (layer 45 as stored: W4A16 experts, MXFP8
-#   kv_b, the target's lm_head; P601 adds a 0.17 NVFP4 head copy)
+#   kv_b, the target's lm_head; P801 adds a 0.17 NVFP4 head copy)
 #   + at a 4096-row chunk: activations ~330 KB a row (1.3) + MoE scratch 82 KB a row (0.33) + the indexer's select
 #   workspace (fixed, ≤ 1.0) + GEMM / mHC / MLA workspaces (0.1) + CUDA context, graphs, RDMA staging (1.4)
 ENGINE_GIB = 93.0

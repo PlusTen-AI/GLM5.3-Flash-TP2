@@ -1,12 +1,13 @@
 // gemm_dec.cuh — the dec-kind kernel of the GEMM skeleton (gemm.h): decode (≤ 16 rows) and mid (17–128 rows) are one
-// kernel with different token tiles MT (8 / 16 | 32 / 64), any format policy P (gemm_fmt.cuh). Included by gemm.cu.
-// Ported from ERNIE f8 P030 / P032 / P033 / P034 / P064 / P200 / P220 (the weight stream to registers, the cluster
+// kernel with different token tiles MT (8 / 16 | 32 / 64), any format policy P (gemm_fmt.cuh). Included by
+// gemm_impl.cuh.
+// Ported from ERNIE f8 P1000 / P1002 / P1003 / P1004 / P1006 / P1012 / P1013 (the weight stream to registers, the cluster
 // fold, the programmatic launch, one grid for several weights, the L2 prefetch after the wait, mid token tiles with the
-// weights read from DRAM once) and HY4 P540's mid idea (adjacent CTAs on one weight block), generalized by the policy.
+// weights read from DRAM once) and HY4 P1309's mid idea (adjacent CTAs on one weight block), generalized by the policy.
 //
 // Arithmetic (gemm.h, dec kind): warp = one 16-row weight tile, CTA = 4 tiles = a 64-row block × K split z × MT tokens.
-// The split's 128-k groups in ascending k, each 4 k32 blocks in ascending k: mxfp8 chains them straight into acc (from
-// 0), fp8b into a stage accumulator from 0 a group, then P::promote into acc; the S splits of a block are a thread-block cluster (with the other weights' units of the launch: smax ranks)
+// The split's 128-k groups in ascending k, each 4 k32 blocks in ascending k: mxfp8_a8 / e8b chain them straight into acc
+// (from 0), fp8b into a stage accumulator from 0 a group, then P::promote into acc; the S splits of a block are a thread-block cluster (with the other weights' units of the launch: smax ranks)
 // and their partial tiles are summed in shared memory v = p0, v += p1 … (rank order = split order); the epilogue on v.
 // Nothing depends on MT, H, the launch's other weights or rows: a row's bits are fixed by (format, n, k).
 //
@@ -14,16 +15,16 @@
 //   · weights: 8 k32 blocks a warp in flight in registers from the first instruction (ld.global.nc, L1 bypassed), the
 //     CTA's weight scales by cp.async — all before griddepcontrol.wait (they do not depend on the previous kernel);
 //   · after the wait: launch_dependents, the next 8 blocks a warp prefetched into L2 (bulk), then the activation;
-//   · activation: a cp.async ring of 128-k stages (one group: the stage's fp8b scales beside it), or (WHOLE, fp8b at
-//     M ≤ 8 from bf16) quantized by the CTA itself into shared memory for its whole k range (gemm_act_quant's
-//     arithmetic: the same bytes) — no separate quantization launch;
+//   · activation: a cp.async ring of 128-k stages (one group: the stage's 4 scale bytes a token beside it), or (WHOLE,
+//     at M ≤ 8 from bf16) quantized by the CTA itself into shared memory for its whole k range (gemm_act_quant's
+//     arithmetic, P::Act: the same bytes) — no separate quantization launch;
 //   · mid: H = ⌈M / MT⌉ token tiles of a weight block are adjacent CTAs (blockIdx.y), so the weights come from DRAM
 //     about once and the other tiles read them from L2;
 //   · LATE (chain): the activation's producer is ≥ 2 launches back — no wait before the loads, the wait before the store.
 #pragma once
 #include <cooperative_groups.h>
 
-namespace glm53f {
+namespace PLUS_NS {
 namespace gdec {
 namespace cg = cooperative_groups;
 using namespace gk;
@@ -41,23 +42,23 @@ struct Part {
   int ldy;
   const bf16* e;
   int lde;
-  uint8_t* q;  // P623 (epi kEpiGluQ in the kernel): the group's last CTA quantizes y's rows into q / qs
+  uint8_t* q;  // gluq_dec (epi kEpiGluQ in the kernel): the group's last CTA quantizes y's rows into q / qs
   void* qs;
   int ldq;
 };
 struct Args {
   Part p[kGemmMaxParts];
   int np, k, smax, units, H, M;
-  const uint8_t* x;  // ring source: mxfp8 bf16 rows, fp8b e4m3 rows; row stride ldx bytes
+  const uint8_t* x;  // ring source: e4m3 rows, row stride ldx bytes
   long ldx;
-  const float* xs;  // fp8b: activation scales [M][ldxs]
+  const float* xs;  // activation scales, 4 bytes a token a 128-k group: [M][ldxs]
   int ldxs;
   const bf16* xb;  // WHOLE: the bf16 activation the CTA quantizes (row stride ldxb elements)
   int ldxb;
   int ringb;  // bytes of the ring / whole-range area (≥ the partial tile)
   int pfn;    // k32 blocks a warp prefetched into L2 after the wait
   float lim;
-  int* cnt;   // P623: GluQ group tickets [H][cntld] (zero between calls)
+  int* cnt;   // gluq_dec: GluQ group tickets [H][cntld] (zero between calls)
   int cntld;
 };
 
@@ -93,7 +94,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
   const int klen = a.k / S, kbeg = zl * klen, nkb = klen >> 5, ng = klen >> 7;
   const int KB = a.k >> 5, KG = a.k >> 7;
   uint8_t* ring = sm;
-  uint8_t* wsm = sm + a.ringb;  // weight scales: mxfp8 [4][nkb][16 B], fp8b [4][ng] fp32
+  uint8_t* wsm = sm + a.ringb;  // weight scales: mxfp8_a8 [4][nkb][16 B], fp8b / e8b [4][ng] 4-byte words
   const int wst = P::WSB ? nkb * P::WSB : ng * 4;
 
   // 1. the weight stream and the weight scales, before the wait
@@ -136,10 +137,10 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
     }
   };
   if constexpr (WHOLE) {
-    static_assert(P::kActQ, "WHOLE: the fp8b prologue");
-    // (row, 128-k group) pairs a half-warp each, 8 elements a lane, 4 pairs in flight a half-warp — fp8b: the official
-    // per_token_group_quant_fp8 (16 threads a group, amax from eps, s = amax / 448, q = e4m3(clamp(x / s))); mxfp8_a8:
-    // mx_scale / mx_q a 32-group (4 lanes)
+    static_assert(P::kActQ, "WHOLE: a quantized activation");
+    // (row, 128-k group) pairs a half-warp each, 8 elements a lane, 4 pairs in flight a half-warp — P::Act's rule
+    // (gemm_act.cuh) a G-group (G / 8 lanes: fp8b / e8b 16, mxfp8_a8 4)
+    using A = typename P::Act;
     const int hw = tid >> 4, hl = tid & 15, npair = Mv * ng;
     const unsigned hmask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
     for (int p0 = hw; p0 < npair; p0 += 32) {
@@ -159,7 +160,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         const int r = p / ng, gi = p - r * ng;
         const uint32_t w4[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
         float f[8];
-        float m = P::kActMx ? 0.f : kQEps;
+        float m = A::kM0;
 #pragma unroll
         for (int e = 0; e < 4; e++) {
           f[2 * e] = __uint_as_float(w4[e] << 16), f[2 * e + 1] = __uint_as_float(w4[e] & 0xffff0000u);
@@ -167,21 +168,12 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         }
         uint32_t q0 = 0, q1 = 0;
         uint8_t* d = ring + gi * STB;
-        if constexpr (P::kActMx) {
 #pragma unroll
-          for (int o = 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(hmask, m, o));
-          const uint32_t sb = mx_scale(m);
+        for (int o = A::G / 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(hmask, m, o));
+        const typename A::S sc = A::scale(m);
 #pragma unroll
-          for (int e = 0; e < 4; e++) q0 |= mx_q(f[e], sb) << (8 * e), q1 |= mx_q(f[4 + e], sb) << (8 * e);
-          if ((hl & 3) == 0) d[XB + r * 4 + (hl >> 2)] = uint8_t(sb);
-        } else {
-#pragma unroll
-          for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(hmask, m, o));
-          const float sc = act_scale(m);
-#pragma unroll
-          for (int e = 0; e < 4; e++) q0 |= act_q(f[e], sc) << (8 * e), q1 |= act_q(f[4 + e], sc) << (8 * e);
-          if (hl == 0) *reinterpret_cast<float*>(d + XB + r * 4) = sc;
-        }
+        for (int e = 0; e < 4; e++) q0 |= A::q(f[e], sc) << (8 * e), q1 |= A::q(f[4 + e], sc) << (8 * e);
+        if ((hl & (A::G / 8 - 1)) == 0) A::stage(d + XB + r * 4, hl * 8, sc);
         *reinterpret_cast<uint2*>(d + r * RB + P::xchunk(r, hl >> 1, RB) * 16 + (hl & 1) * 8) = make_uint2(q0, q1);
       }
     }
@@ -232,7 +224,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         const uint4 wa = wr[hh * 4 + i];
         if (kb + kD < nkb) wr[hh * 4 + i] = ldg_stream(wt + (size_t)(kb + kD) * 32);
         uint32_t sc = 0;
-        if constexpr (P::WSB > 0) sc = P::wsc(wsc, kb);
+        if constexpr (P::kWsc) sc = P::wsc(wsc, kb);
         const typename P::AF A = P::a_frag(wa, sc);
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)
@@ -303,8 +295,9 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
   }
   if (clu) cg::this_cluster().sync();  // every rank's partial tile stays until all have read it
   if constexpr (P::kActQ) {
-    if (P_.epi == kEpiGluQ) {  // P623: the group's bf16 SwiGLU rows are in y; its last CTA (ticket) quantizes them
-      constexpr int G = P::kActMx ? 32 : 128, BPG = G / 32, CL = G / 8;  // features, blocks, lanes a group
+    if (P_.epi == kEpiGluQ) {  // gluq_dec: the group's bf16 SwiGLU rows are in y; its last CTA (ticket) quantizes them
+      using A = typename P::Act;
+      constexpr int G = A::G, BPG = G / 32, CL = G / 8;  // features, blocks, lanes a group
       int& last = *reinterpret_cast<int*>(sm);  // (the partial tile is dead: every rank has read it)
       const int grp = blk / BPG;
       int* cp = a.cnt + h * a.cntld + grp;
@@ -324,7 +317,7 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
         uint4 v = make_uint4(0, 0, 0, 0);
         if (ok) v = __ldcg(reinterpret_cast<const uint4*>(yb + (size_t)tok * P_.ldy + grp * G + c * 8));
         const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
-        float f[8], mx = P::kActMx ? 0.f : kQEps;
+        float f[8], mx = A::kM0;
 #pragma unroll
         for (int e = 0; e < 4; e++) {
           f[2 * e] = __uint_as_float(w4[e] << 16), f[2 * e + 1] = __uint_as_float(w4[e] & 0xffff0000u);
@@ -333,17 +326,10 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
 #pragma unroll
         for (int o = CL / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         uint32_t q0 = 0, q1 = 0;
-        if constexpr (P::kActMx) {
-          const uint32_t sb = mx_scale(mx);
+        const typename A::S sc = A::scale(mx);
 #pragma unroll
-          for (int e = 0; e < 4; e++) q0 |= mx_q(f[e], sb) << (8 * e), q1 |= mx_q(f[4 + e], sb) << (8 * e);
-          if (ok && c == 0) reinterpret_cast<uint8_t*>(P_.qs)[(size_t)tok * (P_.ldq >> 5) + grp] = uint8_t(sb);
-        } else {
-          const float sc = act_scale(mx);
-#pragma unroll
-          for (int e = 0; e < 4; e++) q0 |= act_q(f[e], sc) << (8 * e), q1 |= act_q(f[4 + e], sc) << (8 * e);
-          if (ok && c == 0) reinterpret_cast<float*>(P_.qs)[(size_t)tok * (P_.ldq >> 7) + grp] = sc;
-        }
+        for (int e = 0; e < 4; e++) q0 |= A::q(f[e], sc) << (8 * e), q1 |= A::q(f[4 + e], sc) << (8 * e);
+        if (ok && c == 0) A::store(P_.qs, (size_t)tok, P_.ldq, grp * G, sc);
         if (ok) *reinterpret_cast<uint2*>(P_.q + (size_t)tok * P_.ldq + grp * G + c * 8) = make_uint2(q0, q1);
       }
     }
@@ -351,4 +337,4 @@ __global__ void __launch_bounds__(128) k_dec(Args a) {
 }
 
 }  // namespace gdec
-}  // namespace glm53f
+}  // namespace PLUS_NS

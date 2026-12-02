@@ -18,9 +18,9 @@
 //   · MLA under the split: each rank attends all 64 heads over the selected tokens it owns → bf16 partial (o / l) + lse
 //     → the peer's 32 heads' half sent to it (an all-gather of half pieces, 32 KiB a row) → the exact fp32 merge of this
 //     rank's heads. The absorbed q of all 64 heads: decode kind = own heads + a q_lat all-gather (32 KiB a row; fewer
-//     bytes than the other half of q_b + W_UK); prefill = q_b / kv_b whole (P602: at 128K 2984 → 2841 ms a chunk).
+//     bytes than the other half of q_b + W_UK); prefill = q_b / kv_b whole (P2015: at 128K 2984 → 2841 ms a chunk).
 //     (batch 2) Prefill chunks merge in V space: W_UV of all 64 heads on this rank's partial (kv_b whole, always
-//     loaded: +0.17 GiB a rank when P602 is off), the peer's 32 heads exchanged at 16 KiB a row, mla_merge_v → V.
+//     loaded: +0.17 GiB a rank when P2015 is off), the peer's 32 heads exchanged at 16 KiB a row, mla_merge_v → V.
 //   · (session 2) the drafter's kept rows of a verify that no draft() took (a copy round that goes on, a round without
 //     drafting) are fed at the next step, before their hidden rows are overwritten (not at commit: a round's draft()
 //     writes them itself — feeding them there too would run the drafter's front twice a round); held rows are fed at
@@ -141,7 +141,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     dc.rank = c_.rank, dc.tp = 2, dc.slots = c_.slots, dc.ndraft = std::min(c_.ndraft, kDflMaxDraft);
     const char* e = std::getenv("G53_DFLASH_DIR");
     dc.dir = !c_.draft_dir.empty() ? c_.draft_dir : e && *e ? std::string(e) : c_.model_dir + "/../GLM-5.3-Flash-DFlash2";
-    dc.head_nvfp4 = patch::on(patch::mtp_nvfp4_head);  // the draft head form the MTP uses (P601)
+    dc.head_nvfp4 = patch::on(patch::mtp_nvfp4_head);  // the draft head form the MTP uses (P801)
     dc.w4 = patch::on(patch::dflash_w4);
     DflShared sh;
     sh.embed = emb_, sh.vocab_off = c_.rank * kVocabHalf, sh.vocab_rows = kVocabHalf, sh.vocab = kVocab;

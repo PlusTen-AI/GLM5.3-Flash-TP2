@@ -2,8 +2,8 @@
 """test_indexer.py — the indexer family (kernels/indexer: head weights, query rotation, LayerNorm + pooling + ring,
 scores, local selection, rank merge + expand) on random data (no checkpoint needed).
   python3 engine/tests/test_indexer.py            # the three checks
-  python3 engine/tests/test_indexer.py --time     # ms vs floor at 128K and 1M, one run: before (P640–P643) →
-                                                  # + P645 P646 at decode M 1 · verify 3 · c=4 12 (4 × 3) ·
+  python3 engine/tests/test_indexer.py --time     # ms vs floor at 128K and 1M, one run: before (P2108–P2111) →
+                                                  # + P2112 P2113 at decode M 1 · verify 3 · c=4 12 (4 × 3) ·
                                                   # mid 64 (4 × 16) · prefill 4096
 Checks (one each):
   1. exactness: pooled keys (bytes + scales) and the query's e4m3 rows / scales / scaled head weights bit for bit
@@ -11,12 +11,12 @@ Checks (one each):
      Apache-2.0) and its head-weight scaling (common/attention.py); scores vs exact e4m3 dots
      in the fixed head tree (bitwise count, max rel err); the token lists == torch's top-512 of the engine's scores
      by (higher score, lower pool) + the tail, on one rank and on the 2-rank split + merge, dense and sampled paths,
-     with an all-tie row; with this family's patches (P640 score, P641 / P645 decode select, P642 sample once, P643
-     merge, P646 prefill select; their long-context / row-count gates opened) on and off — scores bitwise P640 ==
-     base, every list == the reference in both states, P641 + P645 also with a small member cap (its refinement and
+     with an all-tie row; with this family's patches (P2108 score, P2109 / P2112 decode select, P2110 sample once, P2111
+     merge, P2113 prefill select; their long-context / row-count gates opened) on and off — scores bitwise P2108 ==
+     base, every list == the reference in both states, P2109 + P2112 also with a small member cap (its refinement and
      tie branches).
   2. batch invariance: a mixed decode batch (2 sequences, verify blocks) vs every row alone: lists bitwise
-     (with the patches: P641 + P645's path).
+     (with the patches: P2109 + P2112's path).
   3. prefill chunk split: one chunk vs two (split mid-pool, on the 2-rank cache): pooled cache + ring bitwise, the
      second chunk's lists == the same rows of the one-chunk run."""
 import argparse
@@ -47,7 +47,7 @@ TOP, LD, PAGE = 512, 2056, 8448
 PERM = torch.tensor(m.perm(), device=dev)  # byte position of each dim: natural = mma[..., PERM]
 
 
-MINE = ("idx_score_sq", "idx_dec_sel", "idx_sample_once", "idx_merge2", "idx_dec_hist", "idx_pf_sel")  # P640–P646
+MINE = ("idx_score_sq", "idx_dec_sel", "idx_sample_once", "idx_merge2", "idx_dec_hist", "idx_pf_hist")  # P2108–P2113
 
 
 def patches(on):
@@ -286,7 +286,7 @@ def e4m3f(b):
 
 # ---- checks -------------------------------------------------------------------------------------------------------------
 def checks():
-    m.test_gates(0, 0)  # P640 / P641 / P643 at any length / row count (their defaults gate them on long context)
+    m.test_gates(0, 0)  # P2108 / P2109 / P2111 at any length / row count (their defaults gate them on long context)
     W = rand_w()
     T, T2, split = 24000, 9000, 13001  # sequence A (slot 0), sequence C (slot 1); A's 2-chunk split (mid-pool)
     kraw = [torch.randn(T, 128, device=dev).bfloat16(), torch.randn(T2, 128, device=dev).bfloat16()]
@@ -331,7 +331,7 @@ def checks():
     seqs = seqs_t(sum(([0, p, i, 1] for i, p in enumerate(pos)), []))
     patches(False)
     Lb = m.score(q8, wq, seqs, 0, M, max(pos), one[0][0], one[0][1], 0, 1)
-    Mr = 72  # one sequence's last 72 positions (P640: five tiles of ≤ 16 rows, several rounds a CTA)
+    Mr = 72  # one sequence's last 72 positions (P2108: five tiles of ≤ 16 rows, several rounds a CTA)
     q8r, wqr = m.query(torch.randn(Mr, 32, 128, device=dev).bfloat16(), torch.randn(Mr, 32, device=dev))
     seqr = seqs_t([0, T - Mr, 0, Mr])
     Lbr = m.score(q8r, wqr, seqr, 0, Mr, T - 1, one[0][0], one[0][1], 0, 1)
@@ -344,8 +344,8 @@ def checks():
     for i in range(Mr):
         n = (T - Mr + i + 1) // 4
         Lr[i, n:] = Lbr[i, n:] = 0
-    same("scores P640 == base, 8 rows of 8 sequences, bitwise", L, Lb)
-    same("scores P640 == base, 72 rows of one sequence, bitwise", Lr, Lbr)
+    same("scores P2108 == base, 8 rows of 8 sequences, bitwise", L, Lb)
+    same("scores P2108 == base, 72 rows of one sequence, bitwise", Lr, Lbr)
     recs = global_pools(one, 0, U)
     k8, ks = e4m3f(recs[:, :128].contiguous()), recs[:, 128:].contiguous().view(torch.float32)[:, 0]
     qf = e4m3f(q8[:, :, PERM].contiguous())
@@ -387,7 +387,7 @@ def checks():
                 same(f"{tag}: lists {nm}, prefill {name} == torch top-512 + tail", idx, ridx)
                 same(f"{tag}: counts {nm}, prefill {name}", cnt, rcnt)
         m.force_path(-1, 0)
-        for cap in ((0, 16) if on else (0,)):  # decode kind (P641 when on; cap 16: refinement + tie branches)
+        for cap in ((0, 16) if on else (0,)):  # decode kind (P2109 when on; cap 16: refinement + tie branches)
             m.dsel_cap(cap)
             for cs, nm in ((one, "1 rank"), (two, "2-rank split + merge")):
                 idx, cnt = run_lists(cs, q8, wq, seqs, max(pos), False, ws)
@@ -461,8 +461,8 @@ def rand_cache(slots, pools, rank, nrank):
     return pl, rg
 
 
-NEW = ("idx_dec_hist", "idx_pf_sel")  # this batch (P645–P646)
-STATES = {"before": (), "new": NEW}  # P640–P643 on in both
+NEW = ("idx_dec_hist", "idx_pf_hist")  # this batch (P2112–P2113)
+STATES = {"before": (), "new": NEW}  # P2108–P2111 on in both
 
 
 def state(name):
@@ -475,7 +475,7 @@ def timing():
     W = rand_w()
     ws = torch.zeros(a.ws_mb << 20, dtype=torch.uint8, device=dev)
     print("[time] per rank (rank 0 of 2), ms (median of 5, L2 flushed) vs floor = max(bytes / 273 GB/s, FLOPs / 204 TFLOPS);"
-          " select: before (P640–P643) → +P645 +P646")
+          " select: before (P2108–P2111) → +P2112 +P2113")
     cases = [("decode M 1", 1, 1, False), ("verify M 3", 1, 3, False), ("c=4 M 12 (4 seq × 3)", 4, 3, False),
              ("mid M 64 (4 seq × 16)", 4, 16, False), ("prefill 4096", 1, 4096, True)]
     for ck in (int(c) for c in a.ctx.split(",")):

@@ -10,8 +10,8 @@ position split: partial + lse per rank) → merge → W_UV.
                                               cache of the dequantized rows (bitwise); two-rank split + merge vs full
                                               attention (bf16 and fp32 partials); kDec rows alone == batched (split,
                                               bitwise); prefill 4096 rows == 1000 + 3096 (split, bitwise)
-                                              then check2(): P630 / P633 / P634 / P635 == base bitwise, FP8 Q / P
-                                              prefill (P631) vs its emulation, chunk splits, the prefill V-space merge
+                                              then check2(): P2016 / P2017 / P2018 / P2019 == base bitwise, FP8 Q / P
+                                              prefill (P2028) vs its emulation, chunk splits, the prefill V-space merge
   python3 engine/tests/test_mla.py time       the one ms table vs floor (time_all): M 1, 6, 24 (4 × 6 @8K), 64, prefill 4096
 
 Synthetic inputs (no checkpoint). Lists in the indexer's format (indexer.h idx_merge: rows of 2056 + a count): ≤ 512
@@ -483,9 +483,9 @@ def check_vspace(g):
 
 
 def check2():
-    """the session-2 forms: P630 (prefill, bf16 Q / P) == base bitwise — split 2 both ranks, 4096 rows @128K (and its
+    """the session-2 forms: P2016 (prefill, bf16 Q / P) == base bitwise — split 2 both ranks, 4096 rows @128K (and its
     rows as 1000 + 3096 calls), 4096 rows from position 0 (short rows, rank-1 rows without own keys); FP8 Q / P prefill
-    (P631) vs its torch emulation per rank + 1000 + 3096 bitwise; P633 (kDec) == base bitwise at M 1, 6, 24, 64"""
+    (P2028) vs its torch emulation per rank + 1000 + 3096 bitwise; P2017 (kDec) == base bitwise at M 1, 6, 24, 64"""
     g = torch.Generator(device="cuda").manual_seed(3)
     m = mod()
     kvb64 = weights(g, HA)
@@ -508,10 +508,10 @@ def check2():
                         ql[a:b].contiguous(), l1, s1, c.kr8[0], c.tr[0], 2, 0, PF, ws, BF, True)))
                     same &= bitwise(p1, pb[a:b]) and bitwise(x1, lb[a:b])
         ok &= same
-        print(f"[mla] P630 prefill 4096 rows @{ctx >> 10}K == base (both ranks{', and as 1000 + 3096' if ctx == 131072 else ''}; "
+        print(f"[mla] P2016 prefill 4096 rows @{ctx >> 10}K == base (both ranks{', and as 1000 + 3096' if ctx == 131072 else ''}; "
               f"bitwise, poisoned): {'OK' if same else 'FAIL'}")
         del c
-    # P631: FP8 Q / P prefill (G53_MLA_QP_FP8=1) vs its torch emulation per rank; merged vs fp32 exact (scale)
+    # P2028: FP8 Q / P prefill (G53_MLA_QP_FP8=1) vs its torch emulation per rank; merged vs fp32 exact (scale)
     for M, ctx, picks in ((256, 32768, None), (4096, 4096, [0, 1, 2, 63, 255, 256, 257, 511, 1000, 2047, 2048, 4095])):
         c = Case(M, ctx, 1, g, 64)
         ql = absorb(c.q, kvb64, PF)
@@ -536,7 +536,7 @@ def check2():
         ex = ref_attn(ql[sel], Sel(), fp8_rows_deq(c.kv8))
         good = max(errs) < 1e-3 and ers[0] < 1e-3 and ers[2] < 1e-3 and ers[1] == 0 and ers[3] == 0
         ok &= good
-        print(f"[mla] P631 FP8 Q/P prefill M {M} @{ctx >> 10}K{' (rows ' + str(len(picks)) + ')' if picks else ''}: vs "
+        print(f"[mla] P2028 FP8 Q/P prefill M {M} @{ctx >> 10}K{' (rows ' + str(len(picks)) + ')' if picks else ''}: vs "
               f"emulation part {errs[0]:.2e} / {errs[1]:.2e}, lse {ers[0]:.1e} / {ers[2]:.1e} (inf mismatches "
               f"{int(ers[1])} / {int(ers[3])}) · merged vs fp32 exact {rel(m32[sel], ex):.2e} → {'OK' if good else 'FAIL'}")
         del c
@@ -549,9 +549,9 @@ def check2():
         p1, x1 = attn(ql[a:b].contiguous(), l1, s1, c.kr8[0], c.tr[0], 2, 0, PF, ws, BF, True)
         same &= bitwise(p1, pa[a:b]) and bitwise(x1, la[a:b])
     ok &= same
-    print(f"[mla] P631 prefill 4096 rows @128K == 1000 + 3096 (bitwise): {'OK' if same else 'FAIL'}")
+    print(f"[mla] P2028 prefill 4096 rows @128K == 1000 + 3096 (bitwise): {'OK' if same else 'FAIL'}")
     del c
-    # P634 (cp.async producer) and P635 (with P634: trims) == base bitwise: FP8 Q / P prefill 4096 rows @128K and @4K
+    # P2018 (cp.async producer) and P2019 (with P2018: trims) == base bitwise: FP8 Q / P prefill 4096 rows @128K and @4K
     # (short rows, rank-1 rows without own keys), both ranks, poisoned
     same = True
     for ctx in (131072, 4096):
@@ -565,9 +565,9 @@ def check2():
                 same &= bitwise(pb, pp_) and bitwise(lb, lp)
         del c
     ok &= same
-    print(f"[mla] P634, P634 + P635 FP8 Q/P prefill 4096 rows @128K, @4K == base (both ranks; bitwise, poisoned): "
+    print(f"[mla] P2018, P2018 + P2019 FP8 Q/P prefill 4096 rows @128K, @4K == base (both ranks; bitwise, poisoned): "
           f"{'OK' if same else 'FAIL'}")
-    # P633 (kDec, bf16 Q / P) == base bitwise: M 1 (pieces), 6, 24 (4 × 6), 64 (16 × 4) @8K, both ranks, poisoned ws
+    # P2017 (kDec, bf16 Q / P) == base bitwise: M 1 (pieces), 6, 24 (4 × 6), 64 (16 × 4) @8K, both ranks, poisoned ws
     same = True
     for M, nseq in ((1, 1), (6, 1), (24, 4), (64, 16)):
         c = Case(M, 8192, nseq, g)
@@ -580,7 +580,7 @@ def check2():
             same &= bitwise(pb, pp_) and bitwise(lb, lp)
         del c
     ok &= same
-    print(f"[mla] P633 kDec == base at M 1, 6, 24, 64 @8K (both ranks; bitwise, poisoned): {'OK' if same else 'FAIL'}")
+    print(f"[mla] P2017 kDec == base at M 1, 6, 24, 64 @8K (both ranks; bitwise, poisoned): {'OK' if same else 'FAIL'}")
     ok &= check_vspace(g)
     print(f"[mla] check2 {'OK' if ok else 'FAIL'}")
     return ok
@@ -588,8 +588,8 @@ def check2():
 
 def time_all():
     """the one ms table, rank 0 of the split, fp8 cache: decode / verify M 1, 6 (@128K), M 24 = 4 × 6 (@8K), M 64 =
-    16 × 4 (@128K): absorb32, attn base / P633 / FP8 Q/P, merge, vup32; prefill 4096 @128K: absorb64, attn base / P630
-    (bf16 Q / P), FP8 Q/P (P631) / P634 / P634 + P635, merge, vup32. L2-cold, median of 9; floor = max(bytes / 273 GB/s, FLOPs / 90 TFLOPS)"""
+    16 × 4 (@128K): absorb32, attn base / P2017 / FP8 Q/P, merge, vup32; prefill 4096 @128K: absorb64, attn base / P2016
+    (bf16 Q / P), FP8 Q/P (P2028) / P2018 / P2018 + P2019, merge, vup32. L2-cold, median of 9; floor = max(bytes / 273 GB/s, FLOPs / 90 TFLOPS)"""
     g = torch.Generator(device="cuda").manual_seed(2)
     m = mod()
     kvb64, kvb32 = weights(g, HA), weights(g, H)
@@ -630,19 +630,19 @@ def time_all():
             f_abs = floor_ms(wuk // 2 + M * H * (NOPE + LAT) * 2, 2 * M * H * NOPE * LAT)
             cells.append(("absorb32", timed(lambda: m.absorb(c.q, kvb32, q32, kind)), f_abs))
             cells.append(("attn", timed(f_att, "mla_dec_ws", False), f_attn))
-            cells.append(("attn P633", timed(f_att, "mla_dec_ws", True), f_attn))
+            cells.append(("attn P2017", timed(f_att, "mla_dec_ws", True), f_attn))
             cells.append(("attn FP8", timed(f_att, qp16=False), max(floor_ms(uniq * RB8, 0), f_attn / 2 * 1.5)))
         else:
             t_abs = cold_ms(lambda: m.absorb(c.q, kvb64, q64, kind))
             cells.append(("absorb64", t_abs, floor_ms(wuk + M * HA * (NOPE + LAT) * 2, 2 * M * HA * NOPE * LAT)))
-            for nm, on in (("attn base", False), ("attn P630", True)):
+            for nm, on in (("attn base", False), ("attn P2016", True)):
                 def run():
                     f_att()
                     return cold_ms(f_att)
                 cells.append((nm, bf16_qp(lambda: with_patch("mla_pf_ws", on, run)), f_attn))
             f8 = max(floor_ms(uniq * RB8, 0), f_attn / 2 * 1.5)
-            for nm, cpa, trim in (("attn FP8 P631", False, False), ("attn FP8 P634", True, False),
-                                  ("attn FP8 P634+P635", True, True)):
+            for nm, cpa, trim in (("attn FP8 P2028", False, False), ("attn FP8 P2018", True, False),
+                                  ("attn FP8 P2018+P2019", True, True)):
                 def run():
                     f_att()
                     return cold_ms(f_att)

@@ -1,6 +1,6 @@
-// gemm_pffb.cuh — P627 gemm_pf_fb2: the FP8-block W8A8 prefill GEMM (fmt_fp8b, gemm.h) in P624's form (gemm_pf.cuh
+// gemm_pffb.cuh — P1016 gemm_pf_fb2: the FP8-block W8A8 prefill GEMM (fmt_fp8b, gemm.h) in P1101's form (gemm_pf.cuh
 // k_pfmx: 64-k cp.async stages from pointers fixed at entry, one 16-byte A load a tile a k32 block, the scales in
-// registers, the base's epilogue pf_store). Included by gemm.cu after gemm_pf.cuh.
+// registers, the base's epilogue pf_store). Included by gemm_impl.cuh after gemm_pf.cuh.
 //
 // Arithmetic (gemm.h prefill kind, the base k_pf with fmt_fp8b): every output element is the chain over its 128-k
 // groups in ascending k — a group's 4 k32 blocks ascending into a stage accumulator from 0 (the first MMA with C = 0:
@@ -9,11 +9,11 @@
 // Activation rows staged unpadded, 64 B a stage, 16-B chunk c of row r at c ^ ((r >> 1) & 3) (fmt_fp8b_sw's 64-B rule:
 // the 4-byte B reads of rows g = 0 … 7, t = 0 … 3 hit 32 distinct banks).
 //
-// Two tiles (gemm.cu pf_cfg chooses by shape; the bits are the same). kEpiGluQ (shared gate/up) stays on P621's 256 × 64
-// (these forms at 256 rows measured slower, removed).
+// Two tiles (gemm_impl.cuh pf_cfg chooses by shape; the bits are the same). kEpiGluQ (shared gate/up) stays on P1014's
+// 256 × 64 (these forms at 256 rows measured slower, removed).
 //   k_pffa  (cfg 10) 128 weight rows × 64 tokens, 2 × 2 warps of 64 × 32 (4 m16 × 4 n8), the full stage accumulator
 //           (64 + 64 registers), 4 stages of 64 k (48 KB: 2 CTAs an SM), the promotion at the end of every second stage.
-//   k_pffb  (cfg 12, q_b) 128 × 128 tokens, 2 × 2 warps of 64 × 64 (4 m16 × 8 n8: A used 8 times, B 4 times — P624's
+//   k_pffb  (cfg 12, q_b) 128 × 128 tokens, 2 × 2 warps of 64 × 64 (4 m16 × 8 n8: A used 8 times, B 4 times — P1101's
 //           warp tile). Its full stage accumulator would need 128 + 128 registers, so a warp runs a 128-k group in 4
 //           quarters (2 m16 × 4 n8 each: stage 32 registers), each quarter the group's 4 k32 blocks from 0 then its
 //           promotion — the group stays resident: 3 buffers of 64 k (48 KB: 2 CTAs an SM), group G in stages 2G (F) and
@@ -24,7 +24,7 @@
 //           barrier — before any promotion).
 #pragma once
 
-namespace glm53f {
+namespace PLUS_NS {
 namespace gpf {
 
 namespace pfb {
@@ -358,4 +358,4 @@ __global__ void __launch_bounds__(PfbCfg::NTH, 2) k_pffb(Args a) {
 }
 
 }  // namespace gpf
-}  // namespace glm53f
+}  // namespace PLUS_NS

@@ -13,7 +13,7 @@ namespace {
 constexpr int kT = 256;                 // threads a row
 constexpr int kMaxVec = kH / 8 / kT;    // 16-byte vectors a thread at most (n ≤ 4096)
 
-// P680 mtp_pdl: a kernel's PDL instance lets its dependent launch at once (griddepcontrol.launch_dependents: e.g. the
+// P3000 mtp_pdl: a kernel's PDL instance lets its dependent launch at once (griddepcontrol.launch_dependents: e.g. the
 // next GEMM becomes resident and streams its first weights under this kernel) and waits for its predecessors
 // (griddepcontrol.wait) before it reads anything they write or writes anything — only read-only weights before that.
 // The rest is the base's code: the same bits.

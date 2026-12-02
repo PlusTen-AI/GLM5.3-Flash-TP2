@@ -40,11 +40,11 @@ csf decode: 0.52 ms a whole plane on one thread (measured, A, layer 10 expert 0)
 
 | copy | a rank | status |
 |---|---:|---|
-| csf → in-kernel 4-bit scale records (routed experts, P611 moe_scale4, session 2) | experts 1,898 → 1,809 MiB a layer: −3.7 GiB a rank vs the load-time E4M3 expansion (escapes 0.29 %, whole-chunk fallback 0.31 % over 72 planes) | done 11-30 (P611 on; P611 off = the E4M3 expansion) |
+| csf → in-kernel 4-bit scale records (routed experts, P1200 moe_scale4, session 2) | experts 1,898 → 1,809 MiB a layer: −3.7 GiB a rank vs the load-time E4M3 expansion (escapes 0.29 %, whole-chunk fallback 0.31 % over 72 planes) | done 11-30 (P1200 on; P1200 off = the E4M3 expansion) |
 | 12-bit copies of bf16 linears (base P013 / P098): KDA b/f_a/f_b/g_a/g_b 145 MiB, indexer wq_b/wk/weights_proj 146 MiB, DSA kv_b 176 MiB, MTP eh_proj 64 MiB (0.52 GiB) | −0.13 GiB with P098 (12-bit only, lossless, checked at upload) | planned where the kernel reads them as a Lin (kv_b only if MLA keeps it a Lin; absorbed W_UK/W_UV are bmm operands) |
 | MTP kv_b_proj → bf16 (layer 45 only; the 11 main DSA layers' kv_b is bf16 in the checkpoint): MXFP8 [32768, 512], E8M0 per 32 → bf16(fp32(e4m3) · 2^(s−127)) as upstream's scaled_dequantize, exact (a power-of-two scale on 3 mantissa bits fits bf16), so the same MLA kernels run it | +7.75 MiB (bf16 half 16 MiB replaces the MXFP8 half 8 + 0.25 MiB) | planned (agent mla) |
-| draft lm_head NVFP4 (MTP draft passes only; official `VLLM_MTP_NVFP4_LM_HEAD`, Qwen P006) | +0.17 GiB (151 MiB codes + 19 MiB scales) | planned for the drafter; target head and accept test unchanged |
-| DFlash2 drafter instead of the MTP (model/dflash, EngineCfg::drafter = dflash; incoai/GLM-5.3-Flash-DFlash2 bf16 beside the checkpoint, own loader): layers split by heads / intermediate, fc by output columns, convs / selector codebooks replicated, all bf16 linears 12-bit (P013 / P098, lossless), the NVFP4 head copy | 1.14 GiB (P710 NVFP4 layer copies +0.27) + work 0.11 + the target's aux rows 40 KiB a row of a step (0.31 GiB at 8192 rows) + its ring 21.3 MiB a slot (state kind: 2,176 positions × 2 KiB × 5 layers) — vs the MTP's 2.17 GiB + 0.06 | made 11-30 session 2 (agent dflash); not the default (MTP faster, test_dflash speed) |
+| draft lm_head NVFP4 (MTP draft passes only; official `VLLM_MTP_NVFP4_LM_HEAD`, Qwen P801) | +0.17 GiB (151 MiB codes + 19 MiB scales) | planned for the drafter; target head and accept test unchanged |
+| DFlash2 drafter instead of the MTP (model/dflash, EngineCfg::drafter = dflash; incoai/GLM-5.3-Flash-DFlash2 bf16 beside the checkpoint, own loader): layers split by heads / intermediate, fc by output columns, convs / selector codebooks replicated, all bf16 linears 12-bit (P013 / P098, lossless), the NVFP4 head copy | 1.14 GiB (P3300 NVFP4 layer copies +0.27) + work 0.11 + the target's aux rows 40 KiB a row of a step (0.31 GiB at 8192 rows) + its ring 21.3 MiB a slot (state kind: 2,176 positions × 2 KiB × 5 layers) — vs the MTP's 2.17 GiB + 0.06 | made 11-30 session 2 (agent dflash); not the default (MTP faster, test_dflash speed) |
 | fusions at upload: KDA q‖k‖v (MXFP8) and b‖f_a‖g_a (bf16), DSA q_a‖kv_a (FP8 blocks), expert gate‖up, kernel tile layouts | 0 (re-laid, not copied) | per family agent |
 | vision tower (rank 0) | 0.36 GiB weights as stored (MXFP8 attention via kernels/gemm, NVFP4 MLP / merger re-laid for kernels/vision, bf16 patch embed with K padded 1176 → 1216, downsample re-laid) + workspaces at 32,768 patches a call ≈ 0.6 GiB (residual / norm / q‖k‖v rows 10 KiB a patch, MLP rows 64 MiB, embedding out 64 MiB, the step's staging 64 MiB, MXFP8 act quant) | loaded (rank 1: 0) — the workspaces could alias the prefill activations (the tower runs between steps): −0.5 GiB |
 
@@ -69,7 +69,7 @@ Net with the planned copies: **≈ 86.8 GiB a rank** (rank 0 + the vision tower 
 - S: 32 × 128 × 128 × fp32 = 2 MiB a layer → 68 MiB.
 - Short conv (q, k, v; kernel 4): 3 × 4,096 channels × (3 + drafts) columns × bf16 = 72 KiB a layer at 0 drafts
   (+24 KiB a draft) → 2.4 MiB (+0.8 a draft).
-- ≈ **70.4 MiB a sequence a rank**; verify keeps no per-draft S (replay of the kept rows at commit, Qwen P020);
+- ≈ **70.4 MiB a sequence a rank**; verify keeps no per-draft S (replay of the kept rows at commit, Qwen P2504);
   pending rows ~0.1 MiB. A prefix checkpoint costs the same 70.4 MiB from the pool. 16 slots: 1.10 GiB.
 - Open indexer pool (≤ 3 tokens) and the MTP's carried hidden row: < 1 MiB a sequence.
 

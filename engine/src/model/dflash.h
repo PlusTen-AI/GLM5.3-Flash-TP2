@@ -4,7 +4,7 @@
 // @1b9e16f — model_executor/models/qwen3_dflash.py (context K/V, the layers), qwen3_dflash2.py (two-tap dynamic convs,
 // candidate selector), v1/worker/gpu/spec_decode/dflash/speculator.py (fill-in layout: the anchor row + N mask rows,
 // drafts from the mask rows), dflash2/speculator.py (top-16 candidates, the selector walk). Its drafts only propose — the
-// target verifies (core/spec, unchanged) — so its formats are ours (bf16 as stored; P710 an NVFP4 copy of the layers).
+// target verifies (core/spec, unchanged) — so its formats are ours (bf16 as stored; P3300 an NVFP4 copy of the layers).
 //
 // Context (every target row the sequence keeps, at its position p; models/glm5next common/model.py _aux_hidden_state):
 //   a_l = bf16(mean_j R_j) of the mHC stream entering target layer id_l + 1 (ids 5 14 24 33 42; the target writes them
@@ -15,7 +15,7 @@
 //   per layer: x = RMSNorm(h + res) → conv_a (prepare) → q / k / v (+ head norms, RoPE) → k / v into the ring at the
 //   rows' positions → attention over the ring, keys [p_j − 2047, q.pos + N] (non-causal, window 2048) → o_proj →
 //   conv_a (finish) → RMSNorm(+ res) → conv_m (prepare) → SwiGLU MLP → conv_m (finish); out = RMSNorm(h + res; norm)
-// Drafts: rows 1 … N → the target's lm_head (P601: its NVFP4 copy) → each row's top 16 (ids, logits) → selector:
+// Drafts: rows 1 … N → the target's lm_head (P801: its NVFP4 copy) → each row's top 16 (ids, logits) → selector:
 //   hp = hidden_projection(out), S[t][p][c] = logit_c + Σ_r bf16(pred[prev_p]·hp)·succ[c] (prev of step 0: q.last) →
 //   the walk: step t draws from row S[t][prev] over its 16 candidates (prev = the index drawn at t − 1; greedy: argmax).
 //   A draw is sample_rows on a full-vocabulary row that is −inf off the candidates (the sequence's own temperature /
@@ -55,8 +55,8 @@ struct DflCfg {
   int ndraft = 7;         // drafts a round now (≤ kDflMaxDraft; set_ndraft changes it)
   std::string dir;        // the drafter checkpoint (config.json, model.safetensors)
   int feed_rows = 512;    // context rows a pass
-  bool head_nvfp4 = true; // draft logits from an NVFP4 copy of the lm_head half (P601's form) instead of the MXFP8 head
-  bool w4 = false;        // P710: the layers' linears also as NVFP4 copies, read when the block has ≤ 64 rows
+  bool head_nvfp4 = true; // draft logits from an NVFP4 copy of the lm_head half (P801's form) instead of the MXFP8 head
+  bool w4 = false;        // P3300: the layers' linears also as NVFP4 copies, read when the block has ≤ 64 rows
 };
 struct DflShared {
   const bf16* embed = nullptr;        // this rank's embed_tokens rows [vocab_rows][4096]

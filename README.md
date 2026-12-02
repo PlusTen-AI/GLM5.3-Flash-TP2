@@ -23,7 +23,7 @@ two-rail RDMA between them. No quality is traded for speed.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 1.0.0 │
+│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 1.1.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            47.1 tok/s │
 │   code · JSON · counting (8K context)                            │    45.0 · 50.3 · 67.8 │
@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -333,34 +333,33 @@ NVDEC) and encoded by the vision tower on rank 0 before the prompt's chunks.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 75 numbered patches, one line each, 68 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 70 numbered patches, one line each, 66 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
-V-space merge of the attention partials) pass the reference gate instead.
+V-space merge of the attention partials) pass the reference gate instead. Numbers are one list across the plus engines
+(common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); each renumbered line of patches.def ends
+with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier name `idx_pf_sel`.
 
 | Patches | What they do |
 | --- | --- |
-| 1–19 | Two-rail RDMA all-reduce, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, block verification |
-| 61–79 | Linears as programmatic dependents, prefill in lanes with async all-reduces, RDMA all-gathers |
-| 98–132 | Small-step linears, all-reduce planning, the KV pool, copy-engine staging |
-| 146–168 | Prefix checkpoints, copy drafts |
-| 193 | Small-step linears up to 64 rows (a common-layer kernel) |
-| 201–261 | Step CUDA graphs, verify lengths by cost, prefill lanes and sequence-parallel projections |
-| 350–383 | A paced L2 prefetch under the collectives, decode PDL, split step graphs |
-| 530–531 | Up to 16 sequences a step, more cached step graphs |
-| 600–602 | Decode side streams, the MTP's NVFP4 draft head, the absorbed attention query of all heads in prefill |
-| 610–614 | MoE W4A4: 128-row prefill tiles, the compressed block scales read in the kernels, decode routing, the prefill router with the activation quantization fused, grouped down inputs |
-| 620–628 | MXFP8 and FP8-block prefill GEMM tiles and main loops, the shared expert's SwiGLU quantization inside the decode GEMM, the attention merge writing the output projection's quantized input |
-| 630–635 | Sparse attention over the FP8 cache: warp-specialized prefill and decode kernels, the FP8 Q / P prefill producer |
-| 640–646 | Indexer: long-context decode scores and selection, prefill selection in one pass, the two-rank merge |
-| 651–652 | The mHC boundary in prefill |
-| 660–662 | The KDA prefill core, warp-specialized |
-| 670–679 | Grouped small projections, side chains, the MoE reduce-scatter by lane, one gather a DSA layer, decode PDL, 12-bit small projections |
-| 680–684 | MTP drafting: PDL, L2 prefetch, q rows on a side stream, a two-part graph, the drafts of a round by a stopping rule |
-| 710 | NVFP4 copies of the DFlash2 drafter's layers |
+| 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, the KV pool, prefix checkpoints, copy drafts |
+| 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
+| 670–684 | Grouped small projections, side chains, the MoE reduce-scatter by lane; the drafts of a round by a stopping rule |
+| 750–753 | Decode side streams; the MTP graph in two parts and its L2 prefetch |
+| 770, 772 | 12-bit copies of the small projections; small-step linears up to 64 rows (a common-layer kernel) |
+| 801 | The MTP's NVFP4 draft head |
+| 1014–1017, 1101 | FP8-block and MXFP8 prefill GEMM tiles and main loops, the shared expert's SwiGLU quantization inside the decode GEMM, the attention merge writing the output projection's quantized input |
+| 1200 | MoE W4A4: the compressed block scales read in the kernels |
+| 2015–2019 | Sparse attention: the absorbed query of all heads in prefill, warp-specialized prefill and decode kernels over the FP8 cache, the FP8 Q / P prefill producer |
+| 2108–2113 | Indexer: long-context decode scores and selection, prefill selection in one pass, the two-rank merge |
+| 2407–2409 | mHC: the prefill boundary, the decode rows launched early |
+| 2500, 2502 | The KDA prefill core, warp-specialized |
+| 2602, 2707–2708 | MoE W4A4: the prefill router with the activation quantization fused, 128-row prefill tiles, grouped down inputs |
+| 3000–3001, 3300 | MTP drafting: PDL, q rows on a side stream; NVFP4 copies of the DFlash2 drafter's layers |
+| 4000–4001 | One gather a DSA layer, decode PDL of the glue kernels |
 
-Off by default (measured, not faster here, or a part not in use): 132, 193, 230, 382, 600, 612, 710.
+Off by default (measured, not faster here, or a part not in use): 230, 750, 772, 3300.
 
 ## Layout
 

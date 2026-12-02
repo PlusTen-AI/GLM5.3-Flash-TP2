@@ -8,13 +8,13 @@
 //   16 keys in fragment order, then xor 1, xor 2); final o / l, lse = m + log2 l. Scores as k_q8:
 //   qk = (((0 + acc0·(s_q0·s_k0)) + acc1·…) + …), s2 = qk · (log2 e / 16), Q per (head, 128 dims) as k_q8.
 // Deterministic, chunk-size invariant: a row's chain depends on its own list, q and the cache only.
-// P634 (mla_pf8_cpa): the producer fills the ring by warp-wide cp.async instead of TMA row copies (the consumers and
+// P2018 (mla_pf8_cpa): the producer fills the ring by warp-wide cp.async instead of TMA row copies (the consumers and
 // every value unchanged: bitwise the base; and no bulk copy → no driver fallback CALL in the kernel, so ptxas keeps
 // setmaxnreg: consumers at 224 registers without spills — the base runs all threads at 168 with 88 B of spills).
-// P635 (mla_pf8_trim, with P634): P's limbs without the redundant clamps, the o rescale skipped when it is × 1 — the
+// P2019 (mla_pf8_trim, with P2018): P's limbs without the redundant clamps, the o rescale skipped when it is × 1 — the
 // same values.
 //
-// Schedule (after P630 / ERNIE P210): persistent CTAs over (row, head pair) items; 384 threads = two groups of 4
+// Schedule (after P2016 / ERNIE P2014): persistent CTAs over (row, head pair) items; 384 threads = two groups of 4
 // consumer warps (16 heads each, running free; setmaxnreg 224) + a producer warpgroup (48): the item's list compacted
 // into list indices (uint16), each 64-key block's rows (528 B, the zero row for padding) by TMA bulk copies into a
 // 2-deep ring (full / empty mbarriers), the next block's page lookups made while waiting for its buffer. A group's
@@ -50,7 +50,7 @@ struct Smem {
 
 __device__ __align__(16) uint8_t zero_row[RS];  // padding keys of a block's tail: zero codes, zero scales
 
-// P634: 16 B global → shared by cp.async (L2 hint), and the thread's async arrive on a full barrier when its copies land
+// P2018: 16 B global → shared by cp.async (L2 hint), and the thread's async arrive on a full barrier when its copies land
 __device__ __forceinline__ void cp16(void* dst, const void* src, uint64_t pol) {
   asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sm(dst)), "l"(src), "l"(pol)
                : "memory");
@@ -123,7 +123,7 @@ struct Producer {
   }
 };
 
-// P635: P's two limbs without the ±448 clamps — cvt.satfinite saturates to ±448 itself and |x − hi| is below half an
+// P2019: P's two limbs without the ±448 clamps — cvt.satfinite saturates to ±448 itself and |x − hi| is below half an
 // e4m3 step, so for finite x (always: w ≤ 1, finite scales) the codes are p_limbs' bit for bit
 __device__ __forceinline__ void p_limbs_nc(float4 x, uint32_t& hi, uint32_t& lo) {
   hi = q8::e4m3x4(x.x, x.y, x.z, x.w);
@@ -131,7 +131,7 @@ __device__ __forceinline__ void p_limbs_nc(float4 x, uint32_t& hi, uint32_t& lo)
   lo = q8::e4m3x4(__fsub_rn(x.x, h.x), __fsub_rn(x.y, h.y), __fsub_rn(x.z, h.z), __fsub_rn(x.w, h.w));
 }
 
-template <bool CPA, bool TRIM>  // P634 mla_pf8_cpa: the block's rows by warp-wide cp.async (see the producer) · P635
+template <bool CPA, bool TRIM>  // P2018 mla_pf8_cpa: the block's rows by warp-wide cp.async (see the producer) · P2019
 __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
   extern __shared__ __align__(128) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
     Q.pt = tid - kCT, Q.nit = nit, Q.pol = pol_last(), Q.it = 0;
     int ti = 0;
     if constexpr (CPA) {
-      // P634: a block's 64 rows by 4 warps × 16 rows, a row by one warp-wide cp.async (lane i: bytes 16i … 16i + 15
+      // P2018: a block's 64 rows by 4 warps × 16 rows, a row by one warp-wide cp.async (lane i: bytes 16i … 16i + 15
       // of the 512 codes; lane r also the row's 16 scale bytes) — coalesced 512-byte requests instead of 64 TMA row
       // copies; full[b] completes on the 128 threads' async arrives + thread 0's (S.n). Lane l looks up row l & 15 of
       // the warp's slice for the blocks of parity l >> 4, two blocks ahead of their issue.
@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(kTh, 1) k_pf(AttnP P) {
       // ---- P·V: V chunk c × the group's 16 heads × the block's keys
       {
         const float ag = S.al[grp][g], ag8 = S.al[grp][g + 8];
-        // (P635: o · 1 is o — the rescale skipped when no head of the group's warp raised its max in this block)
+        // (P2019: o · 1 is o — the rescale skipped when no head of the group's warp raised its max in this block)
         if (!TRIM || !__all_sync(0xffffffffu, ag == 1.f && ag8 == 1.f)) {
 #pragma unroll
           for (int D = 0; D < 8; D++) {

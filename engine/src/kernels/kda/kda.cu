@@ -1,22 +1,16 @@
 // kda.cu — KDA core (math, regimes and contracts: kda.h).
 //
-// dec (decode / mid, kda_dec_kernel): grid (32 heads × 2, B), cluster 2 = the two 64-row V-halves of one head. Each CTA
-// cp.asyncs its constants (conv taps, dt_bias, norm weight) before griddepcontrol.wait, then the rows' inputs (conv
-// window of the head's q|k channels and its own v rows, g, z, β), then streams its S slice [64,128] fp32 into
-// registers. Per on-chip chunk of ≤ 8 rows: conv + silu, e^g per key channel, β, l2norm → delta rule per row with S in
-// registers → bf16 o → gated RMSNorm (Σo² of the head summed over the two CTAs through DSMEM, fixed order) → core.
-// From Qwen Plus gdn.cu (P005 base kernel + P020 fused commit), the scalar gate replaced by KDA's per-channel decay.
-// Conv state race: q|k channels are shared by the cluster; every CTA has its copy of the old state before the first
-// cluster barrier, cluster rank 0 writes the new q|k state after it; v channels have one owner.
+// dec (decode / mid / verify / commit): the common delta-rule library (kernels/delta/delta.cuh: grid (32 heads × 2, B),
+// cluster 2 = the two 64-row V-halves of one head, S in registers, chunks of ≤ 8 rows) with GLM's policy (KdaPolicy
+// below) — the Qwen Plus gdn.cu skeleton (P2503 base kernel + P2504 fused commit) with KDA's per-channel decay.
 // prefill (kda_pre_kernel): grid (32 heads, B), 8 warps, tiles of 16 rows in order: conv + prepare (q̃ k̃ k⁻ k_r, λ_c,
 // L, (I+L)⁻¹, M_qk) → chain (MMA m16n8k16 bf16, S [128,128] fp32 as accumulator fragments, 16 v rows a warp) →
 // gated RMSNorm → core; the next tile's inputs are prefetched by cp.async while the current one runs.
-// P660 / P661 (kda_pre_ws_kernel): the same arithmetic with 16 warps, the chain warps fed a tile ahead by prep warps;
-// P662 (kda_pre_ws3_kernel): the same with the prep side cut to conv | gate (+ l2 sums) and operands, the chain warps
+// P2500 (kda_pre_ws_kernel): the same arithmetic with 16 warps, the chain warps fed a tile ahead by prep warps;
+// P2502 (kda_pre_ws3_kernel): the same with the prep side cut to conv | gate (+ l2 sums) and operands, the chain warps
 // taking L, M_qk, the inverse and the norm (the inverse of tile c beside the conv of tile c+1).
 #include "kernels/kda/kda.h"
 
-#include <cooperative_groups.h>
 
 #include <cmath>
 #include <cstdio>
@@ -26,9 +20,8 @@
 
 #include "core/log.h"
 #include "core/weights.h"
+#include "kernels/delta/delta.cuh"
 #include "kernels/misc/p380_pdl.cuh"
-
-namespace cg = cooperative_groups;
 
 namespace glm53f {
 namespace {
@@ -37,447 +30,62 @@ constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kQScale = 0.08838834764831845f;  // 128^-½
 constexpr size_t kSBytes = size_t(kKdaH) * kKdaD * kKdaD * sizeof(float);  // 2 MiB
 constexpr size_t kConvBytes = size_t(3) * kKdaQKV * sizeof(bf16);          // 72 KiB
-constexpr size_t kRecF = kKdaRecRowBytes / 4, kRecX = kKdaRecRowBytes / 2;  // row record stride in floats / bf16
+constexpr size_t kRecF = kKdaRecRowBytes / 4, kRecXs = kKdaRecRowBytes / 2;  // row record stride in floats / bf16
 
-// ---- device helpers ----------------------------------------------------------------------------------------------
-__device__ __forceinline__ float bf(bf16 x) { return __bfloat162float(x); }
-__device__ __forceinline__ float bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-__device__ __forceinline__ float ex2(float x) {
-  float y;
-  asm("ex2.approx.f32 %0, %1;\n" : "=f"(y) : "f"(x));
-  return y;
-}
-__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+// ---- device helpers: the delta-rule library's (kernels/delta/delta.cuh), shared with the prefill kernels -------------
+using delta::bf;
+using delta::bfr;
+using delta::cp16;
+using delta::cp4;
+using delta::cp_commit;
+using delta::cp_wait;
+using delta::dot4;
+using delta::ex2;
+using delta::pdl_launch;
+using delta::pdl_wait;
+using delta::sigm;
+using delta::smem_u32;
+using delta::warp_sum;
 // log2 of the per-channel decay: −5 · sigmoid(exp(A_log) · (g + dt_bias)) · log2(e)
 __device__ __forceinline__ float gate_g2(float g, float dtb, float expA) {
-  return kKdaLowerBound * sigm(expA * (g + dtb)) * kLog2e;
+  return delta::lbsig_g2(g, dtb, expA, kKdaLowerBound);
 }
 // conv1d (4 taps, fma chain in tap order, fp32) + silu, rounded to bf16 (the official conv output dtype)
 __device__ __forceinline__ float conv_silu(float x0, float x1, float x2, float x3, const float4& w) {
-  float acc = x0 * w.x;
-  acc = fmaf(x1, w.y, acc);
-  acc = fmaf(x2, w.z, acc);
-  acc = fmaf(x3, w.w, acc);
-  return bfr(acc / (1.f + __expf(-acc)));
-}
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);  // identical result in every lane
-  return v;
-}
-__device__ __forceinline__ float row_sum8(float v) {  // over the 8 lanes of a row group, same result in each
-  v += __shfl_xor_sync(0xffffffffu, v, 1);
-  v += __shfl_xor_sync(0xffffffffu, v, 2);
-  return v + __shfl_xor_sync(0xffffffffu, v, 4);
-}
-__device__ __forceinline__ float dot4(float4 a, float4 b) {
-  return fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, a.x * b.x)));
+  return delta::conv_silu_fma(x0, x1, x2, x3, w);
 }
 __device__ __forceinline__ float4 bf4(const bf16* p) {  // 4 consecutive bf16 (8-B aligned) → float4
   const uint2 u = *reinterpret_cast<const uint2*>(p);
   const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&u.x), b = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
   return make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
 }
-__device__ __forceinline__ uint32_t smem_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void cp16(void* dst, const void* src) {  // async 16-B global → smem (L2 only)
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src));
-}
-__device__ __forceinline__ void cp4(void* dst, const void* src) {
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(dst)), "l"(src));
-}
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N>
-__device__ __forceinline__ void cp_wait() {
-  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
-}
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;\n" :::); }
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;\n" ::: "memory"); }
-// split cluster barrier (all threads, converged): arrive has release semantics unless relaxed; wait is acquire
-__device__ __forceinline__ void cl_arrive() { asm volatile("barrier.cluster.arrive.aligned;\n" ::: "memory"); }
-__device__ __forceinline__ void cl_arrive_relaxed() {
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-}
-__device__ __forceinline__ void cl_wait() { asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory"); }
 __device__ __forceinline__ float beta_of(uint32_t word, int h) {  // head h's raw β from the 4-B word holding it
-  const uint16_t u = (h & 1) ? uint16_t(word >> 16) : uint16_t(word & 0xffffu);
-  return sigm(__bfloat162float(__ushort_as_bfloat16(u)));
+  return sigm(delta::word_bf(word, h));
 }
-
-// More rows than a record holds: `say` threads print, every thread traps (not inlined: nothing live across the call).
-[[noreturn]] __device__ __noinline__ void rec_overflow(const char* fn, int seq, int rows, bool say) {
-  if (say) printf("[kda] %s: sequence %d: %d rows > record capacity %d\n", fn, seq, rows, kKdaRecRows);
-  __trap();
-}
+constexpr int kThreads = delta::kThreads, kWarps = delta::kWarps;
 
 // ================================================= dec (decode / mid) =============================================
-constexpr int kNC = 2, kR = kKdaD / kNC;   // CTAs per head, v rows per CTA
-constexpr int kThreads = 256, kWarps = kThreads / 32;
-constexpr int kTC = 8;                     // rows per on-chip chunk
-constexpr int kCH = 2 * kKdaD + kR;        // conv channels per CTA: q | k of the head, own v rows
-constexpr int kRW = kR / kWarps, kRM = kRW / 4;  // rows per warp, per lane
-static_assert(kRW % 4 == 0 && kR % 8 == 0, "split");
-
-struct __align__(16) DecSmem {
-  bf16 xs[kTC + 3][kCH];      // pre-conv x(t0−3 … t0+n−1) of the CTA's channels (q | k | own v rows)
-  bf16 gs[kTC][kKdaD];        // raw g of the head
-  bf16 zs[kTC][kR];           // z of own v rows
-  bf16 os[kTC][kR];           // bf16 o of own v rows
-  float qs[kTC][kKdaD], ks[kTC][kKdaD], egs[kTC][kKdaD];  // q̂·128^-½, k̂, e^g
-  float vs[kTC][kR];          // v (conv output) of own rows
-  float dls[kTC][kR];         // δ of own rows (verify record; pending rows staged here first)
-  float kp[kTC][kKdaD], ep[kTC][kKdaD];  // pending rows: k̂, e^g
-  float4 cws[kCH];            // conv taps
-  float dtb[kKdaD];           // dt_bias of the head
-  bf16 nw[kR];                // norm weight of own rows
-  uint32_t bw[kTC];           // raw β words
-  float beta[kTC], part[kTC], rstd[kTC];
+// The library's dec / commit kernels with GLM's policy — the bits of this engine's kda_dec_kernel / kda_commit_kernel
+// before the library: 32 heads 1:1 (cluster = the head's two V-halves), chunks of 8 rows on chip (smem; 2 CTAs an SM),
+// e^g per key channel = ex2.approx(−5·sigmoid(exp(A_log)·(g + dt_bias))·log2 e), β and the output gate by sigmoid with
+// __expf, conv taps fp32 in an fma chain, l2norm x·rsqrt(Σx² + 1e-6), PDL entry always (constants requested before the
+// wait); records row after row (kda.h).
+struct KdaPolicy {
+  static constexpr int kH = kKdaH, kHK = kKdaH, kTC = 8, kMinBlocks = 2, kRecRows = kKdaRecRows;
+  static constexpr long kRecEg = long(kRecF), kRecDl = long(kRecF), kRecK = long(kRecF), kRecX = long(kRecXs);
+  using ConvW = float;
+  static constexpr delta::Conv kConv = delta::Conv::fma;
+  static constexpr bool kGateCh = true;
+  static constexpr delta::Gate kGate = delta::Gate::lbsig;
+  static constexpr float kGateLB = kKdaLowerBound;
+  static constexpr delta::L2 kL2 = delta::L2::rsq;
+  static constexpr float kL2Eps = kKdaL2Eps;
+  static constexpr delta::Sig kSig = delta::Sig::fast;
+  static constexpr float kNormEps = kKdaNormEps;
+  static constexpr bool kPdlAlways = true;
 };
-
-// SPEC (kda_verify): same arithmetic and outputs, S and the conv state are not stored; the record of sequence b gets per
-// row e^g, δ, k̂ and the pre-conv x. PEND (with SPEC): the pending rows 0 … np−1 of pend[b] are applied first — the
-// conv window of the new rows comes from (old conv ‖ pending x rows), stored as the committed conv state after the first
-// cluster barrier; S is replayed in registers before the delta rule (kda_commit_kernel's arithmetic: S ← fma(δ, k̂,
-// S·e^g), row after row) and stored at once. In place (pend[b] == recs[b]) is safe: every pending value a CTA reads is
-// shared at most within its cluster (δ: own rows; k̂, e^g, q|k x: the head's cluster; v x: own rows), all of it lands in
-// smem before the first cluster barrier, and every record store comes after it.
-template <bool SPEC, bool PEND>
-__global__ void __launch_bounds__(kThreads, 2)
-    kda_dec_kernel(KdaW w, KdaIn in, bf16* __restrict__ core, bf16* __restrict__ o_tap,
-                   KdaState* const* __restrict__ states, const int* __restrict__ seq_start,
-                   KdaRec* const* __restrict__ recs, KdaRec* const* __restrict__ pend, const int* __restrict__ npend) {
-  static_assert(SPEC || !PEND, "PEND needs SPEC");
-  extern __shared__ __align__(16) unsigned char dec_raw[];
-  DecSmem& sm = *reinterpret_cast<DecSmem*>(dec_raw);
-  cg::cluster_group cl = cg::this_cluster();
-  const int cr = int(cl.block_rank()), h = blockIdx.x / kNC, v0 = cr * kR, b = blockIdx.y;
-  const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
-  auto chan = [&](int c) {  // local conv channel → channel of the rank's q|k|v (8-aligned groups stay contiguous)
-    return c < kKdaD ? h * kKdaD + c : c < 2 * kKdaD ? kKdaP + h * kKdaD + (c - kKdaD)
-                                                     : 2 * kKdaP + h * kKdaD + v0 + (c - 2 * kKdaD);
-  };
-  // constants first (no step kernel writes them): requested before griddepcontrol.wait
-  for (int i = tid; i < kCH + kKdaD / 4 + kR / 8; i += kThreads) {
-    if (i < kCH) cp16(&sm.cws[i], w.conv_w + size_t(chan(i)) * 4);
-    else if (i < kCH + kKdaD / 4) cp16(&sm.dtb[(i - kCH) * 4], w.dt_bias + h * kKdaD + (i - kCH) * 4);
-    else cp16(&sm.nw[(i - kCH - kKdaD / 4) * 8], w.norm_w + v0 + (i - kCH - kKdaD / 4) * 8);
-  }
-  cp_commit();
-  const float expA = __ldg(w.expA + h);
-  pdl_launch();
-  pdl_wait();
-  const int row0 = seq_start[b], T = seq_start[b + 1] - row0;
-  if (T <= 0) {  // uniform over the cluster: no barrier is reached
-    cp_wait<0>();
-    return;
-  }
-  if (SPEC && T > kKdaRecRows) rec_overflow("kda_verify", b, T, tid == 0 && cr == 0 && h == 0);
-  const KdaState st = *states[b];
-  KdaRec rc;
-  if constexpr (SPEC) rc = *recs[b];
-  int np = 0;  // PEND: pending rows of sequence b (≤ 0: none)
-  KdaRec pr;
-  if constexpr (PEND) {
-    np = max(npend[b], 0);
-    if (np > kKdaRecRows) rec_overflow("kda_commit", b, np, tid == 0 && cr == 0 && h == 0);
-    if (np) pr = *pend[b];
-  }
-  auto fetch = [&](int t0, int n) {
-    constexpr int XC = kCH / 8, GC = kKdaD / 8, ZC = kR / 8;
-    const int nx = (n + 3) * XC, ng = n * GC, nz = n * ZC;
-    for (int i = tid; i < nx + ng + nz + n; i += kThreads) {
-      if (i < nx) {
-        const int r = i / XC, c = (i % XC) * 8, t = t0 - 3 + r;
-        const bf16* x;
-        if (t >= 0) {
-          x = in.qkv + size_t(row0 + t) * in.ld_qkv;
-        } else if constexpr (PEND) {  // committed conv state = (old conv ‖ pending x) rows np … np+2
-          const int k = 3 + t + np;
-          x = k < 3 ? st.conv + size_t(k) * kKdaQKV : pr.x + size_t(k - 3) * kRecX;
-        } else {
-          x = st.conv + size_t(3 + t) * kKdaQKV;
-        }
-        cp16(&sm.xs[r][c], x + chan(c));
-      } else if (i < nx + ng) {
-        const int j = i - nx, r = j / GC, c = (j % GC) * 8;
-        cp16(&sm.gs[r][c], in.g + size_t(row0 + t0 + r) * in.ld_g + h * kKdaD + c);
-      } else if (i < nx + ng + nz) {
-        const int j = i - nx - ng, r = j / ZC, c = (j % ZC) * 8;
-        cp16(&sm.zs[r][c], in.z + size_t(row0 + t0 + r) * in.ld_z + h * kKdaD + v0 + c);
-      } else {
-        const int r = i - nx - ng - nz;
-        cp4(&sm.bw[r], in.beta + size_t(row0 + t0 + r) * in.ld_beta + (h & ~1));
-      }
-    }
-    cp_commit();
-  };
-  auto fetch_pend = [&](int t1, int n) {  // pending rows t1 … t1+n−1: δ of own rows, k̂ and e^g of the head
-    constexpr int DC = kR / 4, KC = kKdaD / 4, PC = DC + 2 * KC;
-    for (int i = tid; i < n * PC; i += kThreads) {
-      const int t = i / PC, c = i % PC;
-      const size_t at = size_t(t1 + t) * kRecF + h * kKdaD;
-      if (c < DC) cp16(&sm.dls[t][c * 4], pr.dl + at + v0 + c * 4);
-      else if (c < DC + KC) cp16(&sm.kp[t][(c - DC) * 4], pr.k + at + (c - DC) * 4);
-      else cp16(&sm.ep[t][(c - DC - KC) * 4], pr.eg + at + (c - DC - KC) * 4);
-    }
-    cp_commit();
-  };
-  fetch(0, min(kTC, T));
-  if (PEND && np) fetch_pend(0, min(kTC, np));
-  cp_wait<0>();  // inputs land before the S stream starts (issued alongside, they would arrive only after it)
-  __syncthreads();
-
-  // S in registers: warp wp owns rows v0 + wp·8 + [0, 8); lane (g = lane/8, p = lane%8) holds rows g + 4m (m < 2) at
-  // float4 columns p + 8j (j < 4) — every load / store instruction covers whole 128-B lines, a row reduces over 8 lanes.
-  const int g = lane >> 3, p = lane & 7;
-  float* Sg = st.S + (size_t(h) * kKdaD + v0 + wp * kRW + g) * kKdaD + p * 4;
-  float4 S[kRM][4];
-#pragma unroll
-  for (int m = 0; m < kRM; m++)
-#pragma unroll
-    for (int j = 0; j < 4; j++) S[m][j] = __ldcs(reinterpret_cast<const float4*>(Sg + m * 512 + j * 32));
-
-  for (int t0 = 0; t0 < T; t0 += kTC) {
-    const int n = min(kTC, T - t0);
-    if (t0) {
-      fetch(t0, n);
-      cp_wait<0>();
-      __syncthreads();
-    }
-    for (int c = tid; c < kCH; c += kThreads) {  // conv1d + silu
-      const float4 wc = sm.cws[c];
-      float x0 = bf(sm.xs[0][c]), x1 = bf(sm.xs[1][c]), x2 = bf(sm.xs[2][c]);
-      for (int i = 0; i < n; i++) {
-        const float x3 = bf(sm.xs[3 + i][c]);
-        const float y = conv_silu(x0, x1, x2, x3, wc);
-        if (c < kKdaD) sm.qs[i][c] = y;
-        else if (c < 2 * kKdaD) sm.ks[i][c - kKdaD] = y;
-        else sm.vs[i][c - 2 * kKdaD] = y;
-        x0 = x1, x1 = x2, x2 = x3;
-      }
-    }
-    for (int e = tid; e < n * kKdaD; e += kThreads) {  // e^g per key channel
-      const int i = e / kKdaD, c = e % kKdaD;
-      sm.egs[i][c] = ex2(gate_g2(bf(sm.gs[i][c]), sm.dtb[c], expA));
-    }
-    if (tid < n) sm.beta[tid] = beta_of(sm.bw[tid], h);
-    __syncthreads();
-    for (int i = wp; i < n; i += kWarps) {  // l2norm (eps inside rsqrt), q·128^-½
-      float4 q = reinterpret_cast<float4*>(sm.qs[i])[lane], k = reinterpret_cast<float4*>(sm.ks[i])[lane];
-      const float rq = rsqrtf(warp_sum(dot4(q, q)) + kKdaL2Eps), rk = rsqrtf(warp_sum(dot4(k, k)) + kKdaL2Eps);
-      q.x = q.x * rq * kQScale, q.y = q.y * rq * kQScale, q.z = q.z * rq * kQScale, q.w = q.w * rq * kQScale;
-      k.x *= rk, k.y *= rk, k.z *= rk, k.w *= rk;
-      reinterpret_cast<float4*>(sm.qs[i])[lane] = q;
-      reinterpret_cast<float4*>(sm.ks[i])[lane] = k;
-    }
-    __syncthreads();
-    if constexpr (PEND) {
-      if (t0 == 0 && np) {  // pending commit: kda_commit_kernel's replay (S·e^g rounded, then the fma), S stored
-        for (int t1 = 0; t1 < np; t1 += kTC) {
-          const int nn = min(kTC, np - t1);
-          if (t1) {
-            __syncthreads();
-            fetch_pend(t1, nn);
-            cp_wait<0>();
-            __syncthreads();
-          }
-          for (int t = 0; t < nn; t++) {
-            float4 kk[4], ee[4];
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-              kk[j] = reinterpret_cast<const float4*>(sm.kp[t])[p + 8 * j];
-              ee[j] = reinterpret_cast<const float4*>(sm.ep[t])[p + 8 * j];
-            }
-#pragma unroll
-            for (int m = 0; m < kRM; m++) {
-              const float dl = sm.dls[t][wp * kRW + g + 4 * m];
-#pragma unroll
-              for (int j = 0; j < 4; j++) {
-                S[m][j].x = fmaf(dl, kk[j].x, __fmul_rn(S[m][j].x, ee[j].x));
-                S[m][j].y = fmaf(dl, kk[j].y, __fmul_rn(S[m][j].y, ee[j].y));
-                S[m][j].z = fmaf(dl, kk[j].z, __fmul_rn(S[m][j].z, ee[j].z));
-                S[m][j].w = fmaf(dl, kk[j].w, __fmul_rn(S[m][j].w, ee[j].w));
-              }
-            }
-          }
-        }
-#pragma unroll
-        for (int m = 0; m < kRM; m++)
-#pragma unroll
-          for (int j = 0; j < 4; j++) __stcs(reinterpret_cast<float4*>(Sg + m * 512 + j * 32), S[m][j]);
-        __syncthreads();  // the delta rule below rewrites dls (δ of the new rows)
-      }
-    }
-    // delta rule: S ← S·e^g (per key channel); δ = β(v − S k̂); S ← S + δ k̂ᵀ; o = S q̂
-    for (int i = 0; i < n; i++) {
-      float4 kk[4], qq[4], ee[4];
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        kk[j] = reinterpret_cast<const float4*>(sm.ks[i])[p + 8 * j];
-        qq[j] = reinterpret_cast<const float4*>(sm.qs[i])[p + 8 * j];
-        ee[j] = reinterpret_cast<const float4*>(sm.egs[i])[p + 8 * j];
-      }
-      const float beta = sm.beta[i];
-      float d[kRM];
-#pragma unroll
-      for (int m = 0; m < kRM; m++) {
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-          S[m][j].x = __fmul_rn(S[m][j].x, ee[j].x), S[m][j].y = __fmul_rn(S[m][j].y, ee[j].y);
-          S[m][j].z = __fmul_rn(S[m][j].z, ee[j].z), S[m][j].w = __fmul_rn(S[m][j].w, ee[j].w);
-        }
-        d[m] = row_sum8((dot4(S[m][0], kk[0]) + dot4(S[m][1], kk[1])) + (dot4(S[m][2], kk[2]) + dot4(S[m][3], kk[3])));
-      }
-#pragma unroll
-      for (int m = 0; m < kRM; m++) {
-        const int r = wp * kRW + g + 4 * m;
-        const float dl = (sm.vs[i][r] - d[m]) * beta;
-        if (SPEC && p == 0) sm.dls[i][r] = dl;  // same value in the row's 8 lanes
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-          S[m][j].x = fmaf(dl, kk[j].x, S[m][j].x), S[m][j].y = fmaf(dl, kk[j].y, S[m][j].y);
-          S[m][j].z = fmaf(dl, kk[j].z, S[m][j].z), S[m][j].w = fmaf(dl, kk[j].w, S[m][j].w);
-        }
-        d[m] = row_sum8((dot4(S[m][0], qq[0]) + dot4(S[m][1], qq[1])) + (dot4(S[m][2], qq[2]) + dot4(S[m][3], qq[3])));
-      }
-      if (p == 0) {
-#pragma unroll
-        for (int m = 0; m < kRM; m++) sm.os[i][wp * kRW + g + 4 * m] = __float2bfloat16_rn(d[m]);
-      }
-    }
-    __syncthreads();
-    for (int i = wp; i < n; i += kWarps) {  // Σ bf16(o)² over this CTA's rows
-      float s = 0.f;
-      for (int r = lane; r < kR; r += 32) {
-        const float o = bf(sm.os[i][r]);
-        s = fmaf(o, o, s);
-      }
-      s = warp_sum(s);
-      if (lane == 0) sm.part[i] = s;
-    }
-    // After this barrier the head's partial sums are visible and every CTA of the cluster holds the old conv state.
-    // No global stores are in flight here (a release arrive would wait for them), so S is stored after it.
-    cl_arrive(), cl_wait();
-    if (tid < n) {
-      float tot = 0.f;
-#pragma unroll
-      for (int j = 0; j < kNC; j++) tot += *cl.map_shared_rank(&sm.part[tid], j);
-      sm.rstd[tid] = rsqrtf(tot / 128.f + kKdaNormEps);
-    }
-    cl_arrive_relaxed();  // done reading remote smem; matched by the wait at the end of the chunk
-    __syncthreads();
-    const bool last = t0 + n == T;
-    if (!SPEC && last) {
-#pragma unroll
-      for (int m = 0; m < kRM; m++)
-#pragma unroll
-        for (int j = 0; j < 4; j++) __stcs(reinterpret_cast<float4*>(Sg + m * 512 + j * 32), S[m][j]);
-    }
-    for (int e = tid; e < n * kR; e += kThreads) {  // gated RMSNorm: ((o·r)·w)·sigmoid(z)
-      const int i = e / kR, r = e % kR;
-      const size_t at = size_t(row0 + t0 + i) * kKdaP + h * kKdaD + v0 + r;
-      const float o = bf(sm.os[i][r]);
-      core[at] = __float2bfloat16_rn(o * sm.rstd[i] * bf(sm.nw[r]) * sigm(bf(sm.zs[i][r])));
-      if (o_tap) o_tap[at] = sm.os[i][r];
-    }
-    if (!SPEC && last) {  // new conv state = x(T−3 … T−1) = xs rows n … n+2 (q|k by cluster rank 0, v rows by owner)
-      for (int i = tid; i < 3 * (kCH / 8); i += kThreads) {
-        const int s = i / (kCH / 8), c = (i % (kCH / 8)) * 8;
-        if (c >= 2 * kKdaD || cr == 0)
-          *reinterpret_cast<uint4*>(st.conv + size_t(s) * kKdaQKV + chan(c)) =
-              *reinterpret_cast<const uint4*>(&sm.xs[n + s][c]);
-      }
-    }
-    if constexpr (PEND) {  // committed conv state = x(−3 … −1) = xs rows 0 … 2 of the first chunk, same owners
-      if (t0 == 0 && np) {
-        for (int i = tid; i < 3 * (kCH / 8); i += kThreads) {
-          const int s = i / (kCH / 8), c = (i % (kCH / 8)) * 8;
-          if (c >= 2 * kKdaD || cr == 0)
-            *reinterpret_cast<uint4*>(st.conv + size_t(s) * kKdaQKV + chan(c)) =
-                *reinterpret_cast<const uint4*>(&sm.xs[s][c]);
-        }
-      }
-    }
-    if constexpr (SPEC) {  // record rows t0 … t0+n−1: δ of own rows; k̂, e^g of the head and x of the q|k channels
-      // (cluster rank 0); x of own v rows — each value written by one CTA
-      for (int e = tid; e < n * (kR / 4); e += kThreads) {
-        const int i = e / (kR / 4), c = (e % (kR / 4)) * 4;
-        *reinterpret_cast<float4*>(rc.dl + size_t(t0 + i) * kRecF + h * kKdaD + v0 + c) =
-            *reinterpret_cast<const float4*>(&sm.dls[i][c]);
-      }
-      if (cr == 0) {
-        for (int e = tid; e < n * 64; e += kThreads) {
-          const int i = e >> 6, c = e & 63;
-          const size_t at = size_t(t0 + i) * kRecF + h * kKdaD;
-          if (c < 32) reinterpret_cast<float4*>(rc.k + at)[c] = reinterpret_cast<const float4*>(sm.ks[i])[c];
-          else reinterpret_cast<float4*>(rc.eg + at)[c - 32] = reinterpret_cast<const float4*>(sm.egs[i])[c - 32];
-        }
-      }
-      for (int e = tid; e < n * (kCH / 8); e += kThreads) {
-        const int i = e / (kCH / 8), c = (e % (kCH / 8)) * 8;
-        if (c >= 2 * kKdaD || cr == 0)
-          *reinterpret_cast<uint4*>(rc.x + size_t(t0 + i) * kRecX + chan(c)) =
-              *reinterpret_cast<const uint4*>(&sm.xs[3 + i][c]);
-      }
-    }
-    if (!last) __syncthreads();  // smem reads of this chunk done before the next chunk overwrites it
-    cl_wait();  // peers are done with this CTA's part[] before reuse / exit
-  }
-}
-
-// kda_commit: grid (32 heads × 2, L·B), pair p = blockIdx.y. Block x: head x/2, V-half x%2 = S rows [64, 128] fp32;
-// thread (warp wp, lane) holds rows wp + 8j (j < 8) at float4 column `lane`, so every load / store covers a whole 512-B
-// row. The block stages e^g and k̂ of the head and δ of its rows for the n rows, then replays row after row
-// S ← fma(δ_t[r], k̂_t[c], S·e^g_t[c]) — the dec kernel's two roundings in its order. Blocks x < 6 also shift the conv
-// state, one 16-B column chunk a thread (all three rows read before any is written: in place). n ≤ 0: no memory touched.
-constexpr int kCmRows = 64, kCmJ = kCmRows / kWarps;
-__global__ void __launch_bounds__(kThreads) kda_commit_kernel(KdaState* const* __restrict__ states,
-                                                              KdaRec* const* __restrict__ recs,
-                                                              const int* __restrict__ nacc, int B) {
-  __shared__ __align__(16) float egs[kKdaRecRows][kKdaD], kss[kKdaRecRows][kKdaD], dls[kKdaRecRows][kCmRows];
-  const int pr = blockIdx.y, n = nacc[pr % B], tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
-  if (n <= 0) return;
-  if (n > kKdaRecRows) rec_overflow("kda_commit", pr, n, tid == 0 && blockIdx.x == 0 && pr < B);
-  const KdaState st = *states[pr];
-  const KdaRec rc = *recs[pr];
-  const int h = blockIdx.x >> 1, r0 = (blockIdx.x & 1) * kCmRows;
-  float* Sg = st.S + (size_t(h) * kKdaD + r0 + wp) * kKdaD + lane * 4;
-  float4 S[kCmJ];
-#pragma unroll
-  for (int j = 0; j < kCmJ; j++) S[j] = __ldcs(reinterpret_cast<const float4*>(Sg + j * kWarps * kKdaD));
-  constexpr int DC = kCmRows / 4, RC = DC + 64;  // float4 per row: δ | k̂ | e^g
-  for (int e = tid; e < n * RC; e += kThreads) {
-    const int t = e / RC, c = e % RC;
-    const size_t at = size_t(t) * kRecF + h * kKdaD;
-    if (c < DC) reinterpret_cast<float4*>(dls[t])[c] = reinterpret_cast<const float4*>(rc.dl + at + r0)[c];
-    else if (c < DC + 32) reinterpret_cast<float4*>(kss[t])[c - DC] = reinterpret_cast<const float4*>(rc.k + at)[c - DC];
-    else reinterpret_cast<float4*>(egs[t])[c - DC - 32] = reinterpret_cast<const float4*>(rc.eg + at)[c - DC - 32];
-  }
-  if (blockIdx.x < 6) {
-    const int c = (blockIdx.x * kThreads + tid) * 8;
-    if (c < kKdaQKV) {
-      uint4 x[3];
-#pragma unroll
-      for (int s = 0; s < 3; s++) {
-        const bf16* src = s + n < 3 ? st.conv + size_t(s + n) * kKdaQKV : rc.x + size_t(s + n - 3) * kRecX;
-        x[s] = *reinterpret_cast<const uint4*>(src + c);
-      }
-#pragma unroll
-      for (int s = 0; s < 3; s++) *reinterpret_cast<uint4*>(st.conv + size_t(s) * kKdaQKV + c) = x[s];
-    }
-  }
-  __syncthreads();
-  for (int t = 0; t < n; t++) {
-    const float4 k = reinterpret_cast<const float4*>(kss[t])[lane], e = reinterpret_cast<const float4*>(egs[t])[lane];
-#pragma unroll
-    for (int j = 0; j < kCmJ; j++) {
-      const float dl = dls[t][wp + j * kWarps];
-      S[j].x = fmaf(dl, k.x, __fmul_rn(S[j].x, e.x)), S[j].y = fmaf(dl, k.y, __fmul_rn(S[j].y, e.y));
-      S[j].z = fmaf(dl, k.z, __fmul_rn(S[j].z, e.z)), S[j].w = fmaf(dl, k.w, __fmul_rn(S[j].w, e.w));
-    }
-  }
-#pragma unroll
-  for (int j = 0; j < kCmJ; j++) __stcs(reinterpret_cast<float4*>(Sg + j * kWarps * kKdaD), S[j]);
-}
+static_assert(delta::Shape<KdaPolicy>::QKV == kKdaQKV && kKdaD == delta::kD, "KDA shape");
+delta::Consts<KdaPolicy> kda_consts(const KdaW& w) { return {w.conv_w, w.expA, w.dt_bias, w.norm_w}; }
 
 // state blobs: dst[i] ← src[i] (copy) or blobs[i] ← 0 (src == nullptr); grid (x, n), 16-B words
 __global__ void __launch_bounds__(kThreads) kda_blob_kernel(void* const* __restrict__ dst,
@@ -813,7 +421,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     for (int r = 0; r < 3; r++) st.conv[size_t(r) * kKdaQKV + chan(ch)] = sm.xt[r][ch];
 }
 
-// ================================================= prefill, warp-specialized (P660 kda_pf_ws, P661 kda_pf_ws2) ======
+// ================================================= prefill, warp-specialized (P2500 kda_pf_ws) =======================
 // kda_pre_kernel's arithmetic value for value (bitwise the base), the work of a tile split by role, one CTA (16 warps)
 // per (head, sequence):
 //   warps 0–7  chain: S [128,128] fp32 in MMA accumulator registers, warp w = v rows 16w … 16w+15 — the base's phase F
@@ -825,16 +433,13 @@ __global__ void __launch_bounds__(kThreads, 1)
 //              P4 L, M_qk (MMA, 2 warps) and (I + L)⁻¹ (4 rounds), meanwhile the other prep warps run the gated
 //                 RMSNorm of the previous tile (its o and partials from its slot, z from registers) → core
 // Handoffs by named barriers: READY[s] (prep arrive → chain sync), DONE[s] (chain arrive → norm warps sync), s = tile & 1.
-// V 1 (P660): the inverse on prep warps 0–1, the norm on prep warps 2–7, β in P2, the next inputs requested in P3.
-// V 2 (P661): the inverse on prep warps 0–3 (half the rows a warp, rounds of 128 threads), the norm on prep warps 4–7,
-//   β in P1 (fast reciprocal), the next inputs requested at P2's start, and the conv / gate quotients computed for
-//   every row before the row mask (V 1 masks the inline-asm reciprocal, which nvcc then branches around row by row).
+// V 1 (P2500): the inverse on prep warps 0–1, the norm on prep warps 2–7, β in P2, the next inputs requested in P3.
 // The IEEE divisions / reciprocals of silu and sigmoid are nvcc's fast paths written out (div_fast / rcp_fast) with the
 // operator kept for operands outside their range — the same quotients without the slow-path calls that serialized the
 // base's independent chains. Measured 11-30 (prefill T 4096, one sequence, cycle counters of one CTA a tile): base
 // 19.5K (conv 8.1K, operands 2.3K, inverse 1.9K, chain 2.5K, norm 1.5K, …) → V 1 12.2K a tile on the prep side
 // (P1 4.8K, P2 1.4K, P3 2.2K, P4 2.9K, wait 0.9K), the chain waiting 9.2K of it. µs per call (T 4096, floor 754):
-// base 2375 · V 1 1602 · V 2 1419 — still the prep side's serial phases (32 of 48 SMs: a CTA a head).
+// base 2375 · V 1 1602 — still the prep side's serial phases (32 of 48 SMs: a CTA a head).
 constexpr int kWsThreads = 512;                         // warps 0–7 chain, 8–15 prep
 constexpr int kBarPrep = 1, kBarInv = 2, kBarReady = 3, kBarDone = 5;  // named barriers (READY / DONE: + slot)
 
@@ -1133,12 +738,11 @@ __device__ __forceinline__ void ws_norm(const WsSlot& F, const bf16* nw, const u
   }
 }
 
-template <int V>
 __global__ void __launch_bounds__(kWsThreads, 1)
     kda_pre_ws_kernel(KdaW w, KdaIn in, bf16* __restrict__ core, bf16* __restrict__ o_tap,
                       KdaState* const* __restrict__ states, const int* __restrict__ seq_start) {
-  constexpr int kNorm = V == 1 ? 192 : 128;  // norm threads: the prep warps from kNorm0 / 32 on
-  constexpr int kNorm0 = 256 - kNorm, kInvW = V == 1 ? 2 : 4;  // the inverse warps: prep warps 0 … kInvW − 1
+  constexpr int kNorm = 192;  // norm threads: the prep warps from kNorm0 / 32 on
+  constexpr int kNorm0 = 256 - kNorm, kInvW = 2;  // the inverse warps: prep warps 0 … kInvW − 1
   extern __shared__ __align__(16) unsigned char ws_raw[];
   WsSmem& sm = *reinterpret_cast<WsSmem*>(ws_raw);
   const int h = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, lane = tid & 31;
@@ -1238,12 +842,7 @@ __global__ void __launch_bounds__(kWsThreads, 1)
           const float a1 = conv_acc(xb[i], xb[i + 1], xb[i + 2], xb[i + 3], wB);
           const float d0 = 1.f + __expf(-a0), d1 = 1.f + __expf(-a1);
           bad |= (i < n) & !(div_ok(a0, d0) & div_ok(a1, d1));
-          if constexpr (V == 1) {
-            *reinterpret_cast<uint32_t*>(dst + i * pitch) = i < n ? pk2(div_fast(a0, d0), div_fast(a1, d1)) : 0u;
-          } else {
-            const uint32_t y = pk2(div_fast(a0, d0), div_fast(a1, d1));
-            *reinterpret_cast<uint32_t*>(dst + i * pitch) = i < n ? y : 0u;
-          }
+          *reinterpret_cast<uint32_t*>(dst + i * pitch) = i < n ? pk2(div_fast(a0, d0), div_fast(a1, d1)) : 0u;
         }
         if (bad) {  // rare: the operator for every row (equal to the fast path wherever that held)
 #pragma unroll
@@ -1264,7 +863,6 @@ __global__ void __launch_bounds__(kWsThreads, 1)
               for (int r = 0; r < 3; r++) wa[r] = xa[q + r], wb[r] = xb[q + r];
             }
         }
-        if (V == 2 && pl == 2 && m < kPT) F.beta[m] = m < n ? beta_fast(R.br[m], h) : 0.f;
       } else {  // gate: g2 of channels 2m, 2m+1 and their in-tile cumulative sums (rows ≥ n: g2 = 0)
         float ga[kPT], gb[kPT];
         bool bad = false;
@@ -1274,14 +872,8 @@ __global__ void __launch_bounds__(kWsThreads, 1)
           const float x0 = expA * (lo_bf(u) + dtp.x), x1 = expA * (hi_bf(u) + dtp.y);
           const float d0 = 1.f + __expf(-x0), d1 = 1.f + __expf(-x1);
           bad |= (i < n) & !(rcp_ok(d0) & rcp_ok(d1));
-          if constexpr (V == 1) {
-            ga[i] = i < n ? kKdaLowerBound * rcp_fast(d0) * kLog2e : 0.f;
-            gb[i] = i < n ? kKdaLowerBound * rcp_fast(d1) * kLog2e : 0.f;
-          } else {
-            const float e0 = kKdaLowerBound * rcp_fast(d0) * kLog2e, e1 = kKdaLowerBound * rcp_fast(d1) * kLog2e;
-            ga[i] = i < n ? e0 : 0.f;
-            gb[i] = i < n ? e1 : 0.f;
-          }
+          ga[i] = i < n ? kKdaLowerBound * rcp_fast(d0) * kLog2e : 0.f;
+          gb[i] = i < n ? kKdaLowerBound * rcp_fast(d1) * kLog2e : 0.f;
         }
         if (bad) {
 #pragma unroll
@@ -1299,27 +891,18 @@ __global__ void __launch_bounds__(kWsThreads, 1)
         }
       }
       nbar_sync(kBarPrep, 256);
-      // ---- P2: (V 2: inputs of tile c+2 into stage s, free since P1) l2 norms (eps inside rsqrt) of rows pw, pw + 8
-      // of q and k; (V 1) β
-      if constexpr (V == 2) {
-        if (c + 2 < ntile) issue(c + 2);
-        cp_commit();
-      }
+      // ---- P2: l2 norms (eps inside rsqrt) of rows pw, pw + 8 of q and k; β
 #pragma unroll
       for (int i = pw; i < kPT; i += 8) {
         const float4 q = bf4(&sm.qb[i][4 * lane]), k = bf4(&sm.kb[i][4 * lane]);
         const float sq = warp_sum(dot4(q, q)), sk = warp_sum(dot4(k, k));
         if (lane == 0) sm.rq[i] = rsqrtf(sq + kKdaL2Eps), sm.rk[i] = rsqrtf(sk + kKdaL2Eps);
       }
-      if constexpr (V == 1) {
-        if (p < kPT) F.beta[p] = p < n ? beta_of(R.br[p], h) : 0.f;
-      }
+      if (p < kPT) F.beta[p] = p < n ? beta_of(R.br[p], h) : 0.f;
       nbar_sync(kBarPrep, 256);
-      // ---- P3: (V 1: inputs of tile c+2, stage s is free) decayed operands (one bf16 rounding each), λ_c
-      if constexpr (V == 1) {
-        if (c + 2 < ntile) issue(c + 2);
-        cp_commit();
-      }
+      // ---- P3: (inputs of tile c+2, stage s is free) decayed operands (one bf16 rounding each), λ_c
+      if (c + 2 < ntile) issue(c + 2);
+      cp_commit();
       {
         const float2 cC = *reinterpret_cast<const float2*>(&sm.a.cum[kPT - 1][2 * m]);
 #pragma unroll
@@ -1346,44 +929,40 @@ __global__ void __launch_bounds__(kWsThreads, 1)
         float(*N)[kPT][kPT] = sm.a.n;  // L, P0, P1, P2, I0, I1, I2
         if (pw < 2) ws_lmqk(F, sm.ki, N[0], N[4], pw, lane);
         nbar_sync(kBarInv, 32 * kInvW);
-        if constexpr (V == 1) {
-          {  // P0 = L·L, rows 8·pw … 8·pw + 7
-            const int i0 = 8 * pw + (lane >> 2), j0 = 4 * (lane & 3);
-            float a[1][4];
-            mm_blk<1, 4>(N[0], N[0], i0, j0, a);
-            *reinterpret_cast<float4*>(&N[1][i0][j0]) = make_float4(a[0][0], a[0][1], a[0][2], a[0][3]);
+        {  // P0 = L·L, rows 8·pw … 8·pw + 7
+          const int i0 = 8 * pw + (lane >> 2), j0 = 4 * (lane & 3);
+          float a[1][4];
+          mm_blk<1, 4>(N[0], N[0], i0, j0, a);
+          *reinterpret_cast<float4*>(&N[1][i0][j0]) = make_float4(a[0][0], a[0][1], a[0][2], a[0][3]);
+        }
+        nbar_sync(kBarInv, 64);
+        const int i0 = 2 * (lane >> 2), j0 = 4 * (lane & 3);
+#pragma unroll
+        for (int rd = 0; rd < 2; rd++) {  // warp 0: I(r+1) = I(r) + I(r)·P(r); warp 1: P(r+1) = P(r)·P(r)
+          float a[2][4];
+          if (pw == 0) {
+            mm_blk<2, 4>(N[4 + rd], N[1 + rd], i0, j0, a);
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+              const float4 x = *reinterpret_cast<const float4*>(&N[4 + rd][i0 + r][j0]);
+              *reinterpret_cast<float4*>(&N[5 + rd][i0 + r][j0]) =
+                  make_float4(x.x + a[r][0], x.y + a[r][1], x.z + a[r][2], x.w + a[r][3]);
+            }
+          } else {
+            mm_blk<2, 4>(N[1 + rd], N[1 + rd], i0, j0, a);
+#pragma unroll
+            for (int r = 0; r < 2; r++)
+              *reinterpret_cast<float4*>(&N[2 + rd][i0 + r][j0]) = make_float4(a[r][0], a[r][1], a[r][2], a[r][3]);
           }
           nbar_sync(kBarInv, 64);
-          const int i0 = 2 * (lane >> 2), j0 = 4 * (lane & 3);
-#pragma unroll
-          for (int rd = 0; rd < 2; rd++) {  // warp 0: I(r+1) = I(r) + I(r)·P(r); warp 1: P(r+1) = P(r)·P(r)
-            float a[2][4];
-            if (pw == 0) {
-              mm_blk<2, 4>(N[4 + rd], N[1 + rd], i0, j0, a);
-#pragma unroll
-              for (int r = 0; r < 2; r++) {
-                const float4 x = *reinterpret_cast<const float4*>(&N[4 + rd][i0 + r][j0]);
-                *reinterpret_cast<float4*>(&N[5 + rd][i0 + r][j0]) =
-                    make_float4(x.x + a[r][0], x.y + a[r][1], x.z + a[r][2], x.w + a[r][3]);
-              }
-            } else {
-              mm_blk<2, 4>(N[1 + rd], N[1 + rd], i0, j0, a);
-#pragma unroll
-              for (int r = 0; r < 2; r++)
-                *reinterpret_cast<float4*>(&N[2 + rd][i0 + r][j0]) = make_float4(a[r][0], a[r][1], a[r][2], a[r][3]);
-            }
-            nbar_sync(kBarInv, 64);
-          }
-          {  // inverse = I2 + I2·P2 (bf16), rows 8·pw … 8·pw + 7
-            const int i1 = 8 * pw + (lane >> 2);
-            float a[1][4];
-            mm_blk<1, 4>(N[6], N[3], i1, j0, a);
-            const float4 x = *reinterpret_cast<const float4*>(&N[6][i1][j0]);
-            *reinterpret_cast<uint2*>(&F.invb[i1][j0]) = make_uint2(pk2(x.x + a[0][0], x.y + a[0][1]),
-                                                                    pk2(x.z + a[0][2], x.w + a[0][3]));
-          }
-        } else {
-          ws_inv4(N[0], N[1], N[2], N[3], N[4], N[5], N[6], F, pw, lane);
+        }
+        {  // inverse = I2 + I2·P2 (bf16), rows 8·pw … 8·pw + 7
+          const int i1 = 8 * pw + (lane >> 2);
+          float a[1][4];
+          mm_blk<1, 4>(N[6], N[3], i1, j0, a);
+          const float4 x = *reinterpret_cast<const float4*>(&N[6][i1][j0]);
+          *reinterpret_cast<uint2*>(&F.invb[i1][j0]) = make_uint2(pk2(x.x + a[0][0], x.y + a[0][1]),
+                                                                  pk2(x.z + a[0][2], x.w + a[0][3]));
         }
         nbar_arrive(kBarReady + s, kWsThreads);
       } else {
@@ -1408,20 +987,20 @@ __global__ void __launch_bounds__(kWsThreads, 1)
   }
 }
 
-// ================================================= prefill, warp-specialized V 3 (P662 kda_pf_ws3) ==================
-// P661's arithmetic (bitwise the base) with the prep side cut to two phases a tile; the rest runs on the chain warps,
-// which idled ~75 % of a tile under P661:
-//   prep (warps 8–15): P1 conv + silu | gate as P661, the q and k planes also summing the rows' Σx² for the l2 norms
-//      (P661's P2 phase and barrier gone): the base's warp_sum tree over leaves of 4 channels (dot4 order; levels
-//      xor 16, 8, 4, 2, then 1) with the leaves split by its last level — prep warps 2pl, 2pl+1 hold the even | odd
-//      leaves (lane 2j + e: channel pair 4j + 2·half + e, leaf j's channels 2e, 2e+1), each warp runs levels 16 … 2 as
-//      a reduce-scatter over its 16 rows (16 shuffles a thread), P3 adds the two halves (a + b = b + a) under the
+// ================================================= prefill, warp-specialized V 3 (P2502 kda_pf_ws3) ==================
+// V 1's arithmetic (bitwise the base) with the prep side cut to two phases a tile; the rest runs on the chain warps:
+//   prep (warps 8–15): P1 conv + silu | gate (the conv / gate quotients computed for every row before the row mask, no
+//      per-row branches; β by the reciprocal's fast path), the q and k planes also summing the rows' Σx² for the l2
+//      norms (no l2 phase and barrier of their own): the base's warp_sum tree over leaves of 4 channels (dot4 order;
+//      levels xor 16, 8, 4, 2, then 1) with the leaves split by its last level — prep warps 2pl, 2pl+1 hold the even |
+//      odd leaves (lane 2j + e: channel pair 4j + 2·half + e, leaf j's channels 2e, 2e+1), each warp runs levels 16 … 2
+//      as a reduce-scatter over its 16 rows (16 shuffles a thread), P3 adds the two halves (a + b = b + a) under the
 //      rsqrt; P3 decayed operands → slot, then READY.
-//   chain (warps 0–7), tile c: L, M_qk (warps 0–1) and (I + L)⁻¹ (warps 0–3, P661's rounds on 4 scratch matrices
+//   chain (warps 0–7), tile c: L, M_qk (warps 0–1) and (I + L)⁻¹ (warps 0–3, ws_inv4's rounds on 4 scratch matrices
 //      aliased by liveness) beside the gated norm of tile c−1 (warps 4–7), then the chain.
 // So the inverse of tile c runs beside P1 of tile c+1. Handoffs (named barriers): READY[s] prep → chain; FREE[s] the
 // norm of tile c−2 done → the v plane overwrites slot s (P1 of tile c); KI L / M_qk of tile c done with k⁻ → P3 of
-// tile c+1 writes it. Shared memory 96 KB. Measured 11-30 (prefill T 4096, one run): P661 1499 → 971 µs (floor 754).
+// tile c+1 writes it. Shared memory 96 KB. Measured 11-30 (prefill T 4096, one run): 971 µs (base 2390, floor 754).
 constexpr int kBarChain = 5, kBarFree = 6, kBarKi = 8;  // V 3 (FREE: + slot); kBarPrep, kBarInv, kBarReady as above
 
 struct __align__(16) Ws3Smem {
@@ -1435,7 +1014,7 @@ struct __align__(16) Ws3Smem {
   bf16 nw[kKdaD];
 };
 
-// this warp's half of a row's Σx² (q / k plane of P662's P1): y[i] = the lane's channel pair of row i (bf16 × 2). Lane
+// this warp's half of a row's Σx² (q / k plane of P2502's P1): y[i] = the lane's channel pair of row i (bf16 × 2). Lane
 // 2j + e holds channels 2e, 2e+1 of leaf j; the leaf = the base's dot4 (lane 2j gives rows 8 … 15 of its pair to lane
 // 2j + 1, which gives rows 0 … 7 of its pair back), then the base's levels xor 16, 8, 4, 2 (= j's bits 3 … 0, lane
 // bits 4 … 1) keeping half the rows a level. Returns row 8e + ((lane >> 2) & 7)'s sum (lanes 4q + e, 4q + e + 2).
@@ -1664,27 +1243,6 @@ __global__ void __launch_bounds__(kWsThreads, 1)
 }
 
 // ---- launches ----------------------------------------------------------------------------------------------------
-template <bool SPEC, bool PEND>
-void launch_dec(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* const* states, KdaRec* const* recs,
-                KdaRec* const* pend, const int* npend, const int* seq_start, int B, int M, cudaStream_t s) {
-  cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(kKdaH * kNC, B);
-  cfg.blockDim = dim3(kThreads);
-  cfg.dynamicSmemBytes = sizeof(DecSmem);
-  cfg.stream = s;
-  cudaLaunchAttribute at[2];
-  at[0].id = cudaLaunchAttributeClusterDimension;
-  at[0].val.clusterDim.x = kNC, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
-  cfg.numAttrs = 1;
-  if (p380::on(M)) {  // programmatic dependent of the projection before it (the kernel's PDL entry is always there)
-    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at[1].val.programmaticStreamSerializationAllowed = 1;
-    cfg.numAttrs = 2;
-  }
-  cfg.attrs = at;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kda_dec_kernel<SPEC, PEND>, w, in, core, o, states, seq_start, recs, pend, npend));
-}
-
 void launch_pre(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* const* states, const int* seq_start,
                 int B, cudaStream_t s) {
   static const bool attr = [] {
@@ -1697,22 +1255,21 @@ void launch_pre(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* c
 }
 
 constexpr size_t kWsSmemMax = 101376;  // GB10 opt-in shared memory per block
-static_assert(sizeof(WsSmem) <= kWsSmemMax, "P660 smem");
+static_assert(sizeof(WsSmem) <= kWsSmemMax, "P2500 smem");
 
-template <int V>
 void launch_ws(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* const* states, const int* seq_start,
                int B, cudaStream_t s) {
   static const bool attr = [] {
-    CUDA_CHECK(cudaFuncSetAttribute(kda_pre_ws_kernel<V>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    CUDA_CHECK(cudaFuncSetAttribute(kda_pre_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     int(sizeof(WsSmem))));
     return true;
   }();
   (void)attr;
-  kda_pre_ws_kernel<V><<<dim3(kKdaH, B), kWsThreads, sizeof(WsSmem), s>>>(w, in, core, o, states, seq_start);
+  kda_pre_ws_kernel<<<dim3(kKdaH, B), kWsThreads, sizeof(WsSmem), s>>>(w, in, core, o, states, seq_start);
   CUDA_CHECK(cudaGetLastError());
 }
 
-static_assert(sizeof(Ws3Smem) <= kWsSmemMax, "P662 smem");
+static_assert(sizeof(Ws3Smem) <= kWsSmemMax, "P2502 smem");
 
 void launch_ws3(const KdaW& w, const KdaIn& in, bf16* core, bf16* o, KdaState* const* states, const int* seq_start,
                 int B, cudaStream_t s) {
@@ -1819,24 +1376,23 @@ void kda_forward(KdaKind kind, const KdaW& w, const KdaIn& in, bf16* core, KdaSt
                  const int* seq_start, int B, int M, cudaStream_t s, bf16* o_tap) {
   if (B <= 0 || M <= 0) return;
   if (kind == KdaKind::dec)
-    launch_dec<false, false>(w, in, core, o_tap, states, nullptr, nullptr, nullptr, seq_start, B, M, s);
+    delta::launch_dec<KdaPolicy, false, false>(kda_consts(w), in, core, o_tap, states, nullptr, nullptr, nullptr,
+                                               seq_start, B, p380::on(M), s);
   else if (!patch::on(patch::kda_pf_ws)) launch_pre(w, in, core, o_tap, states, seq_start, B, s);
-  else if (patch::on(patch::kda_pf_ws3)) launch_ws3(w, in, core, o_tap, states, seq_start, B, s);    // P662
-  else if (patch::on(patch::kda_pf_ws2)) launch_ws<2>(w, in, core, o_tap, states, seq_start, B, s);  // P661
-  else launch_ws<1>(w, in, core, o_tap, states, seq_start, B, s);                                    // P660
+  else if (patch::on(patch::kda_pf_ws3)) launch_ws3(w, in, core, o_tap, states, seq_start, B, s);  // P2502
+  else launch_ws(w, in, core, o_tap, states, seq_start, B, s);                                     // P2500
 }
 
 void kda_verify(const KdaW& w, const KdaIn& in, bf16* core, KdaState* const* states, KdaRec* const* recs,
                 KdaRec* const* pend, const int* npend, const int* seq_start, int B, int M, cudaStream_t s) {
   if (B <= 0 || M <= 0) return;
   if (M > B * kKdaRecRows) qlog::fail("kda", "kda_verify: %d rows > %d sequences × %d", M, B, kKdaRecRows);
-  launch_dec<true, true>(w, in, core, nullptr, states, recs, pend, npend, seq_start, B, M, s);
+  delta::launch_dec<KdaPolicy, true, true>(kda_consts(w), in, core, nullptr, states, recs, pend, npend, seq_start,
+                                           B, p380::on(M), s);
 }
 
 void kda_commit(KdaState* const* states, KdaRec* const* recs, const int* n, int L, int B, cudaStream_t s) {
-  if (L <= 0 || B <= 0) return;
-  kda_commit_kernel<<<dim3(kKdaH * (kKdaD / kCmRows), L * B), kThreads, 0, s>>>(states, recs, n, B);
-  CUDA_CHECK(cudaGetLastError());
+  delta::launch_commit<KdaPolicy>(states, recs, n, L, B, s);
 }
 
 }  // namespace glm53f

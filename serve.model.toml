@@ -38,3 +38,7 @@ copy_rows = 16
 budget_low = 0
 budget_high = 0
 budget_max = 0
+
+[alias]
+# earlier patch names (serve.local.toml [patches], the environment, --set; engine/src/model/patches.def PLUS_PATCH_ALIAS)
+"patches.idx_pf_sel" = "patches.idx_pf_hist"

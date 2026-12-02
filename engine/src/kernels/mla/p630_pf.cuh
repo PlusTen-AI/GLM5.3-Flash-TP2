@@ -1,7 +1,7 @@
-// p630_pf.cuh — P630 mla_pf_ws: kPrefill attention on an fp8_ds_mla cache with bf16 Q / P (the default form), the
+// p630_pf.cuh — P2016 mla_pf_ws: kPrefill attention on an fp8_ds_mla cache with bf16 Q / P (the default form), the
 // base's arithmetic bit for bit (mla.h "Bits" kPrefill: 16-key tiles from the row's first valid entry, the four dims
 // quarters' m16n8k16 chains summed ((q0 + q1) + (q2 + q3)), P rounded against the tile's own max, the same lane sums,
-// the final scale one division a head), scheduled after ERNIE P210 (hca_attn_1p) instead of the base's k_pf:
+// the final scale one division a head), scheduled after ERNIE P2014 (hca_attn_1p) instead of the base's k_pf:
 //   · persistent CTAs (one an SM) over items i = blockIdx.x + k · gridDim.x, item = (row i / npr, head pair i % npr);
 //     384 threads = 8 consumer warps (two warpgroups, setmaxnreg 184) + 4 producer warps (one warpgroup, 136):
 //     2 · 184 + 136 = 3 · 168, the launch allocation of an SM quarter's three warps;
@@ -10,11 +10,11 @@
 //   · producer warps: an item's list compacted (cache rows in list order, this rank's tokens) one item ahead into a
 //     second key buffer; the item's tiles (then its end marker) gathered into registers two tiles ahead (8 threads a
 //     key, 16-byte output pieces pp + 8i each — conflict-free stores — L2 evict_last), dequantized exactly (integer path,
-//     ERNIE P150 / P210 dq8; a warp holding any zero / subnormal / NaN code takes the base's float conversion) into a
+//     ERNIE P2011 / P2014 dq8; a warp holding any zero / subnormal / NaN code takes the base's float conversion) into a
 //     4-deep ring of 16-key bf16 K buffers (full / empty mbarriers) — the base: a TMA producer warp and two expander
 //     warps converting in place;
 //   · the q of the next item bulk-prefetched into L2.
-// Same bits as the base (test_mla.py: P630 vs base bitwise); a bf16 cache keeps the base kernel.
+// Same bits as the base (test_mla.py: P2016 vs base bitwise); a bf16 cache keeps the base kernel.
 #pragma once
 
 namespace p630 {

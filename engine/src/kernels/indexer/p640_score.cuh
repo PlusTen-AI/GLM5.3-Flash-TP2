@@ -1,4 +1,4 @@
-// p640_score.cuh — P640 idx_score_sq: k_score for decode-kind steps at long context (indexer.cu gates it: ≥ 12288
+// p640_score.cuh — P2108 idx_score_sq: k_score for decode-kind steps at long context (indexer.cu gates it: ≥ 12288
 // local pools) — a tile of ≤ 16 rows of one sequence with its e4m3 query fragments and head weights staged in shared
 // memory once (cp.async), the CTA's pools in rounds of 256 (8 warps × 32) with about one wave of CTAs, the next round's
 // keys bulk-prefetched into L2 — instead of 64-row tiles of one 256-pool round each. Included by indexer.cu inside its

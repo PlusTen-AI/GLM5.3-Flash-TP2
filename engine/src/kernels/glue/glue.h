@@ -14,7 +14,7 @@
 namespace glm53f {
 
 // x [M][ldx] bf16: part a = cols [0, na) → ya [M][lda] with wa; part b = cols [na, na + nb) → yb [M][ldb] with wb.
-// na, nb multiples of 256 (8 a lane), ldx / lda / ldb multiples of 8. pdl (P676 glue_pdl, the caller's choice): launched
+// na, nb multiples of 256 (8 a lane), ldx / lda / ldb multiples of 8. pdl (P4001 glue_pdl, the caller's choice): launched
 // as a programmatic dependent (launch_dependents + griddepcontrol.wait at entry, then the same code: same bits).
 void rms_pair(const bf16* x, long ldx, int M, int na, const bf16* wa, bf16* ya, long lda, int nb, const bf16* wb,
               bf16* yb, long ldb, float eps, cudaStream_t s, bool pdl = false);

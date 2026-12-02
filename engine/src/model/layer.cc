@@ -1,6 +1,6 @@
 // layer.cc — the GLM-5.3-Flash op table on core/program: per layer kind the kernel calls in the reference's order
 // (docs/model.md; the eager plan is the forward), each with what it reads and writes, its row rule, the collective
-// after it and the weights it reads. The derived plans (side streams P600, prefetch P350, graph parts P383, prefill
+// after it and the weights it reads. The derived plans (side streams P750, prefetch P350, graph parts P383, prefill
 // lanes P260 + SP P261) move these calls only (core/program.h), so every one is bitwise the eager plan.
 //
 // Kinds: kda_dense (0–2) · kda_moe (4–42 but the DSA layers) · dsa_moe (3, 7, …, 43) · kda_moe_last (44: its FFN post is
@@ -31,7 +31,7 @@ void gw(const GemmLin& L, std::vector<L2Range>& v) {
   v.push_back(L2Range{L.s, sb});
 }
 void lw(const Lin& L, std::vector<L2Range>& v) {
-  if (L.pk && (!L.w || patch::on(patch::lin_pack12))) {  // P013 / P679: decode reads the 12-bit copy (768 B a tile and
+  if (L.pk && (!L.w || patch::on(patch::lin_pack12))) {  // P013 / P770: decode reads the 12-bit copy (768 B a tile and
     v.push_back(L2Range{L.pk, size_t(L.npad / 16) * (L.k / 32) * 768});  // k32 block)
     return;
   }
@@ -44,7 +44,7 @@ std::function<bool(int)> pdl_on() { return [](int) { return true; }; }  // launc
 std::function<bool(int)> pdl_lin() { return [](int M) { return M <= 32 && patch::on(patch::lin_pdl); }; }
 // kernels launched as programmatic dependents by P380 dec_pdl (kernels/misc/p380_pdl.cuh: M ≤ 64) — the indexer's
 std::function<bool(int)> pdl_380() { return [](int M) { return M <= 64 && patch::on(patch::dec_pdl); }; }
-// the DSA q_a / kv_a norm pair: P676 glue_pdl with P380
+// the DSA q_a / kv_a norm pair: P4001 glue_pdl with P380
 bool norm_pdl(int M) { return M <= 64 && patch::on(patch::dec_pdl) && patch::on(patch::glue_pdl); }
 }  // namespace
 
@@ -76,7 +76,7 @@ void Engine::build_program() {
 
   // ---- step-time views
   auto gk = [this] { return prefill_ ? kGemmPrefill : kGemmDec; };
-  // P602: a prefill chunk takes the absorbed q of all heads from q_b / kv_b whole (loaded when the patch was on)
+  // P2015: a prefill chunk takes the absorbed q of all heads from q_b / kv_b whole (loaded when the patch was on)
   auto q_rep = [this] { return prefill_ && patch::on(patch::mla_q_rep) && L_[3]->qbf.w; };
   auto mk = [this] { return prefill_ ? mhc::Kind::prefill : mhc::Kind::dec; };
   struct SV {
@@ -95,7 +95,7 @@ void Engine::build_program() {
     const GemmOut o{&L, y, ldy, kEpiBf16};
     gemm(kind, o, GemmAct{x, ldx}, n, w, s);
   };
-  // P628 (kernels/gemm): prefill — dsa.o's FP8-block activation written by the V-space merge (gemm_act_quant's
+  // P1017 (kernels/gemm): prefill — dsa.o's FP8-block activation written by the V-space merge (gemm_act_quant's
   // bytes) in V's own rows, [e4m3 8192 | fp32 scales 64] in a row's 16 KiB (no bf16 V; V is read by dsa.o only), instead
   // of a bf16 V and a gemm_act_quant launch. Both ops check the switch in the same step: runtime toggles are exact.
   auto pq_dsa = [this] { return prefill_ && patch::on(patch::gemm_pq_dsa); };
@@ -242,7 +242,7 @@ void Engine::build_program() {
       v.push_back(o);
     }
     // the absorbed q of all 64 heads (the position-split attention): own heads + an all-gather of q_lat (decode
-    // kind), or q_b and kv_b whole (P602, prefill chunks) — the same chain per head (kernels/mla): same bits
+    // kind), or q_b and kv_b whole (P2015, prefill chunks) — the same chain per head (kernels/mla): same bits
     {
       POp o = op("dsa.qb", {b.bQC}, {b.bQB}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
@@ -269,7 +269,7 @@ void Engine::build_program() {
       o.weights = [this](int L, std::vector<L2Range>& v) { v.push_back(L2Range{L_[L]->kvb, size_t(16384) * 512 * 2}); };
       o.pdl = pdl_on();
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.bQLAT}, o.coll.writes = {b.bQX}, o.coll.window = 2;
-      o.coll.on = [] { return !patch::on(patch::dsa_gather1); };  // (P674: idx.sel's gather carries it)
+      o.coll.on = [] { return !patch::on(patch::dsa_gather1); };  // (P4000: idx.sel's gather carries it)
       o.coll.custom = [this, q_rep](const PCtx& c, PComm& pc, bool async) {  // own heads → QX [rank 0 | rank 1 heads]
         if (q_rep() || patch::on(patch::dsa_gather1)) return -1;
         Bufs& b = *b_;
@@ -356,7 +356,7 @@ void Engine::build_program() {
                    idx_cache(dsa_index(c.layer)), b.CAND + size_t(c.r0) * kIdxList, idx_ws_, idx_ws_bytes_, c.s);
       };
       o.pdl = pdl_380();
-      // P674 dsa_gather1: mla.absorb's own heads of q_lat (decode kind) as this gather's second piece — one collective
+      // P4000 dsa_gather1: mla.absorb's own heads of q_lat (decode kind) as this gather's second piece — one collective
       // a DSA layer instead of two (the same bytes in the same places)
       o.coll.kind = PColl::kGather, o.coll.reads = {b.bCAND, b.bQLAT}, o.coll.writes = {b.bCAND2, b.bQX};
       o.coll.window = 2;
@@ -445,7 +445,7 @@ void Engine::build_program() {
           const bf16* own = b.OLAT + size_t(c.r0) * 64 * 256 + size_t(r) * 32 * 256;
           const bf16* peer = b.QX + size_t(c.r0) * 64 * 512 + size_t(1 - r) * 32 * 256;
           const long lo = 64L * 256, lp = 64L * 512;
-          if (pq_dsa()) {  // P628: V's rows as dsa.o's quantized activation (no bf16 V)
+          if (pq_dsa()) {  // P1017: V's rows as dsa.o's quantized activation (no bf16 V)
             const GemmAct q = vq_act(b.V, c.r0);
             mla_merge_v(r ? peer : own, r ? lpeer : lown, r ? own : peer, r ? lown : lpeer, r ? lp : lo, r ? lo : lp, 64,
                         c.n, nullptr, 0, c.s, const_cast<uint8_t*>(q.q), static_cast<float*>(const_cast<void*>(q.qs)),
@@ -480,7 +480,7 @@ void Engine::build_program() {
       POp o = op("dsa.o", {b.bV}, {b.bO}, Rows::kCols);
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
-        if (pq_dsa())  // P628: V quantized by mla.merge
+        if (pq_dsa())  // P1017: V quantized by mla.merge
           gemm(gk(), GemmOut{&W(c).dso, b.O + size_t(c.r0) * H, H, kEpiBf16}, vq_act(b.V, c.r0), c.n, ws(c), c.s);
         else
           gemm1(gk(), W(c).dso, b.O + size_t(c.r0) * H, H, b.V + size_t(c.r0) * 8192, 8192, c.n, ws(c), c.s);

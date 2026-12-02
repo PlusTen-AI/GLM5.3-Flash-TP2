@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""test_gemm.py — the format GEMMs (engine/src/kernels/gemm) on the GLM-5.3-Flash per-rank shapes (TP2), random weights
-quantized the checkpoint's way (MXFP8 e4m3 · ue8m0 [1, 32]; FP8 block e4m3 · fp32 [128, 128]).
-  python3 engine/tests/test_gemm.py [--build] [--no-time] [--only name,…] [--fmt a8,fp8b,w8a16]
-MXFP8 layers run W8A8 (mxfp8_a8: the activation MXFP8 as upstream's _mxfp8_e4m3_quantize_torch, emulated below);
-the W8A16 policy is kept and tested with --fmt w8a16.
+"""test_gemm.py — the format GEMM library (common engine/src/kernels/gemm, GLM's build: src/kernels/gemm/gemm.cu) on the
+GLM-5.3-Flash per-rank shapes (TP2), random weights quantized the checkpoint's way (MXFP8 e4m3 · ue8m0 [1, 32]; FP8
+block e4m3 · fp32 [128, 128]).
+  python3 engine/tests/test_gemm.py [--build] [--no-time] [--only name,…] [--fmt a8,fp8b]
+MXFP8 layers run W8A8 (mxfp8_a8: the activation MXFP8 as upstream's _mxfp8_e4m3_quantize_torch, emulated below).
 Per shape (one run each, brief's scope):
-  1. vs torch (fp32, TF32 off) of the official op: W8A16 x · dequant(W)ᵀ; W8A8 dequant(mxfp8(x)) · dequant(W)ᵀ; fp8b the
+  1. vs torch (fp32, TF32 off) of the official op: W8A8 dequant(mxfp8(x)) · dequant(W)ᵀ; fp8b the
      official per-token-group activation quantization then Σ_g (q_x,g · q_w,gᵀ) · sa · sw — our activation
      quantizations bitwise the torch ones; outputs within the bound at M 1 (decode), 64 (mid), 4096 (prefill); the
      SwiGLU epilogue vs torch on our own h; its fused next quantization bitwise the torch one of our SwiGLU output
@@ -15,10 +15,10 @@ Per shape (one run each, brief's scope):
   5. ms per call (--time-fmt formats) at decode M 1, verify M 6 (weights cold), prefill M 4096: all off (before) →
      all on (after), and all on but one of the new patches (its marginal ms); the MXFP8 activation quantization launch
      at 4096 × 4096; vs floor = max(bytes / 273 GB/s, FLOPs / (90 TFLOPS bf16 MMA | 180 assumed for fp8 MMA))
-FP8 block (P627 tiles, P628 producer-quantized activation; kEpiGluQ shapes stay on P621):
+FP8 block (P1016 tiles, P1017 producer-quantized activation; kEpiGluQ shapes stay on P1014):
   6. every prefill tile config == the base (all patches off), bitwise, outputs poisoned, M 4096 and 1000, from bf16 x
      and from a given activation in a [q | qs] row layout (ldqs; dsa.o: V's 16 KiB rows); timed (--time-fmt fp8b): GEMM
-     alone (activation given) at M 4096 / 2048 / 1024 for P621 / cfg 10 / cfg 12, and the act quant launch
+     alone (activation given) at M 4096 / 2048 / 1024 for P1014 / cfg 10 / cfg 12, and the act quant launch
   7. (--producers) the V-space merge's quantized rows (V's row layout, no bf16 V) == gemm_act_quant of its bf16 rows,
      bitwise, poisoned, M 4096 and 1000; its ms with bf16 V / with the quantized rows only"""
 import argparse
@@ -36,11 +36,11 @@ ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--only", default="")
 ap.add_argument("--iters", type=int, default=10)
-ap.add_argument("--fmt", default="a8,fp8b", help="formats to run: a8 (MXFP8 W8A8), fp8b, w8a16 (MXFP8 W8A16)")
+ap.add_argument("--fmt", default="a8,fp8b", help="formats to run: a8 (MXFP8 W8A8), fp8b")
 ap.add_argument("--time-fmt", default="a8", help="formats timed (the others: checks only)")
-ap.add_argument("--producers", action="store_true", help="7: the P628 producer (V-space merge)")
+ap.add_argument("--producers", action="store_true", help="7: the P1017 producer (V-space merge)")
 ap.add_argument("--new", action="store_true", help="only 6 (+ 7 with --producers): checks 1–5 passed before and are "
-                "untouched by P627 / P628 (their numbers: session-2 records)")
+                "untouched by P1016 / P1017 (their numbers: session-2 records)")
 a = ap.parse_args()
 m = ext.load("gemm", ["src/kernels/gemm/gemm.cu", "src/core/weights.cc", "src/model/patches.cc", "src/kernels/mla/mla.cu"],
            log=os.environ.get("G53_EXT_CACHE", "/tmp") + "/gemm-build.log")
@@ -50,8 +50,8 @@ if a.build:
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.manual_seed(0)
-MX, FB, A8 = 1, 2, 3
-FMT_NAME = {MX: "mxfp8 w8a16", FB: "fp8b", A8: "mxfp8 w8a8"}
+FB, A8 = 2, 3
+FMT_NAME = {FB: "fp8b", A8: "mxfp8 w8a8"}
 DEC, PF = 0, 1
 BF16, F32, ADD, GLU, GLUQ = 0, 1, 2, 3, 4
 E4 = torch.float8_e4m3fn
@@ -63,11 +63,6 @@ SHAPES = [
     ("dense.gate_up", A8, [12288], 4096, GLUQ),
     ("dense.down", A8, [4096], 6144, BF16),
     ("lm_head", A8, [77440], 4096, F32),
-    ("kda.q+k+v", MX, [4096, 4096, 4096], 4096, BF16),
-    ("kda.o", MX, [4096], 4096, BF16),
-    ("dense.gate_up", MX, [12288], 4096, GLU),
-    ("dense.down", MX, [4096], 6144, BF16),
-    ("lm_head", MX, [77440], 4096, F32),
     ("dsa.q_a+kv_a", FB, [1536, 512], 4096, BF16),
     ("dsa.q_b", FB, [8192], 1536, BF16),
     ("dsa.o", FB, [4096], 8192, BF16),
@@ -148,9 +143,9 @@ def err(y, ref, A, f32):
 def floor_ms(fmt, rows, k, M, out_bytes):
     """bytes: weights + scales + bf16 activation + output; FLOPs 2·M·n·k"""
     n = sum(rows)
-    wb = n * k + (n * k // 32 if fmt == MX else (n // 128) * (k // 128) * 4)
+    wb = n * k + (n // 128) * (k // 128) * 4
     by = wb + M * k * 2 + out_bytes
-    return max(by / 273e9, 2 * M * n * k / (90e12 if fmt == MX else 180e12)) * 1e3  # (fp8 MMA rate assumed 2× bf16)
+    return max(by / 273e9, 2 * M * n * k / 180e12) * 1e3  # (fp8 MMA rate assumed 2× bf16)
 
 
 class Shape:
@@ -172,8 +167,8 @@ class Shape:
         """per weight: the official op in fp32 before the epilogue (y) and Σ|x·w| (A)"""
         outs = []
         for i, n in enumerate(self.rows):
-            if self.fmt in (MX, A8):
-                xd = x.float() if self.fmt == MX else mx_dq(*mx_q_ref(x))
+            if self.fmt == A8:
+                xd = mx_dq(*mx_q_ref(x))
                 y, A = xd @ self.wq[i].T, xd.abs() @ self.wq[i].abs().T
             else:
                 qx, sa = act_q_ref(x)
@@ -215,13 +210,13 @@ def bits_equal(a_, b_):
 
 
 only = set(a.only.split(",")) - {""}
-FMTS = {"a8": A8, "fp8b": FB, "w8a16": MX}
+FMTS = {"a8": A8, "fp8b": FB}
 want = {FMTS[f] for f in a.fmt.split(",") if f}
 timed = {FMTS[f] for f in a.time_fmt.split(",") if f}
 
 # this family's patches (patches.def 620–629): checks 1–3 run with all of them on; 4 compares on vs off bitwise; the
 # ms are taken both ways (before = all off = the base, after = all on)
-MINE = ["gemm_pf_mx", "gemm_pf_fb", "gemm_gluq_dec", "gemm_pf_mx2", "gemm_pf_fb2"]
+MINE = ["gemm_pf_fb", "gemm_gluq_dec", "gemm_pf_mx2", "gemm_pf_fb2"]
 # the new patches' marginal ms (all on but this one) at the points of their kind
 DROP = {DEC: [], PF: ["gemm_pf_fb2"]}
 
@@ -243,7 +238,7 @@ def row_layout(q, qs, rb):
     return buf, buf[:, k:], rb // 4
 
 
-FB_CFGS = (9, 10, 12)  # P621, P627 cfg 10, cfg 12 (kEpiGluQ shapes: P621's cfg 8 stays — not here)
+FB_CFGS = (9, 10, 12)  # P1014, P1016 cfg 10, cfg 12 (kEpiGluQ shapes: P1014's cfg 8 stays — not here)
 
 
 def fb_variants(S, X, timed_):
@@ -263,7 +258,7 @@ def fb_variants(S, X, timed_):
             y2 = m.run(PF, S.h, S.epis, xx, M, q=buf, qs=qv, poison=True, ldqs=ldqs)
             m.test_pf_cfg(old)
             ok = ok and bits_equal(y1, base) and bits_equal(y2, base)
-    line = f"        P627 tiles {'/'.join(map(str, FB_CFGS))} == base (poisoned, M 4096 / 1000, x and [q | qs] rows): " \
+    line = f"        P1016 tiles {'/'.join(map(str, FB_CFGS))} == base (poisoned, M 4096 / 1000, x and [q | qs] rows): " \
            + ("yes" if ok else "NO")
     if timed_:
         set_mine(True)
@@ -399,14 +394,14 @@ if not a.no_time and A8 in timed:  # the MXFP8 activation quantization launch (p
     aq = m.bench_aq(xq, A8, a.iters)
     print(f"[gemm] act quant mxfp8 4096 × 4096: {aq:.4f} ms (bytes floor {(4096 * 4096 * 3 + 4096 * 128) / 273e9 * 1e3:.4f})")
 if FB_MS:
-    print("[gemm] FP8 block, GEMM alone (activation given) ms: P621 → P627 a / b (× floor) · act quant launch")
+    print("[gemm] FP8 block, GEMM alone (activation given) ms: P1014 → P1016 a / b (× floor) · act quant launch")
     for name, M, ms, aq, fl in FB_MS:
         print(f"  {name:15s} M {M:5d}  {ms[0]:7.4f} → {ms[1]:7.4f} / {ms[2]:7.4f}  ({ms[0] / fl:4.2f} → {ms[1] / fl:4.2f} / "
               f"{ms[2] / fl:4.2f}×)  quant {aq:.4f}")
 
 
 def producers():
-    """7.: the P628 producer's quantized rows == gemm_act_quant of its bf16 rows (poisoned); ms"""
+    """7.: the P1017 producer's quantized rows == gemm_act_quant of its bf16 rows (poisoned); ms"""
     ok = True
     VW = 8192
     for M in (4096, 1000):
@@ -423,7 +418,7 @@ def producers():
         qr, sr = m.act_quant(V, FB)
         qok = torch.equal(buf[:, :VW], qr) and torch.equal(buf[:, VW:VW + VW // 32].contiguous().view(torch.float32), sr)
         ok = ok and qok
-        print(f"[gemm] P628 V-space merge M {M}: q / qs (V's rows, no bf16 V) == act_quant(V) {'yes' if qok else 'NO'}")
+        print(f"[gemm] P1017 V-space merge M {M}: q / qs (V's rows, no bf16 V) == act_quant(V) {'yes' if qok else 'NO'}")
     if not a.no_time:
         M = 4096
         p0 = torch.randn(M, VW, device="cuda").bfloat16()
