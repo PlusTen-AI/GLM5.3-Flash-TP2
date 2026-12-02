@@ -62,7 +62,7 @@ T* dev_raw(const Weights& W, const std::string& n, const char* dtype, size_t wan
 }
 
 // One MoE layer's routed experts: weights + csf scales read on the load threads into mapped pinned staging (the csf
-// planes decoded to E4M3 there, model/csf.h), packed on the GPU (kernels/moe) in batches of kBatch experts — with P611
+// planes decoded to E4M3 there, model/csf.h), packed on the GPU (kernels/moe) in batches of kBatch experts — with P1200
 // moe_scale4 (read by moe_alloc) the scales re-encoded there into the kernels' compressed layout (−4.7 % expert bytes).
 constexpr int kBatch = 48;
 struct Staging {
@@ -164,7 +164,7 @@ void Engine::load() {
   L_.resize(kLayers);
   size_t dev0 = 0, dev1 = 0, tot = 0;
   CUDA_CHECK(cudaMemGetInfo(&dev0, &tot));
-  // P679 lin12_dec: the small bf16 projections read at every decode / verify step (KDA b / f_a / f_b / g_a / g_b,
+  // P770 lin12_dec: the small bf16 projections read at every decode / verify step (KDA b / f_a / f_b / g_a / g_b,
   // indexer wq_b / wk / gate) also as P013's 12-bit copy, read at M ≤ 64 (25 % fewer bytes, same bits); prefill keeps
   // the bf16 copy and its kernels (Lin::dec12)
   const int p12 = patch::on(patch::lin12_dec) ? kPack12Both : kPack12None;
@@ -187,12 +187,12 @@ void Engine::load() {
         qlog::fail("load", "layer %d: DSA projection shapes", L);
       w->qa_norm = dev_bf16(W, a + "q_a_layernorm.weight", 1536);
       w->kva_norm = dev_bf16(W, a + "kv_a_layernorm.weight", 512);
-      if (patch::on(patch::mla_q_rep)) {  // P602: q_b whole (the absorbed q of all 64 heads on every rank)
+      if (patch::on(patch::mla_q_rep)) {  // P2015: q_b whole (the absorbed q of all 64 heads on every rank)
         auto qw = W.raw(a + "q_b_proj.weight"), qs = W.raw(a + "q_b_proj.weight_scale");
         if (qw.size() != size_t(16384) * 1536 || qs.size() != size_t(128) * 12 * 4) qlog::fail("load", "layer %d: q_b whole", L);
         w->qbf = gemm_make(kGemmFp8b, 16384, 1536, qw.data(), {qs.data()}, {16384});
       }
-      {  // kv_b whole on every rank: P602's absorb of all 64 heads and the prefill V-space merge (W_UV of all heads)
+      {  // kv_b whole on every rank: P2015's absorb of all 64 heads and the prefill V-space merge (W_UV of all heads)
         auto kv = W.raw(a + "kv_b_proj.weight");
         if (kv.size() != size_t(32768) * 512 * 2) qlog::fail("load", "layer %d: kv_b whole", L);
         w->kvbf = dev_copy<bf16>(kv.data(), kv.size());

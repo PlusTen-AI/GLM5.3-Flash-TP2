@@ -1,7 +1,7 @@
 // Test binding for the format GEMM family (engine/src/kernels/gemm): make from host bytes, the fp8b activation
 // quantization, a call (dec / prefill kind, ≤ 3 weights on one activation, any epilogue), the path a call takes, and
 // ms per call (CUDA events around back-to-back calls; cold: rotating over weight copies that exceed L2 several times).
-// P628: the V-space merge writing o_proj's FP8-block activation, on given inputs, and its ms.
+// P1017: the V-space merge writing o_proj's FP8-block activation, on given inputs, and its ms.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -178,7 +178,7 @@ double bench_aq(torch::Tensor x, int fmt, int iters) {
   cudaEventDestroy(e0), cudaEventDestroy(e1);
   return ms / iters;
 }
-// ---- P628 producer -----------------------------------------------------------------------------------------------
+// ---- P1017 producer -----------------------------------------------------------------------------------------------
 template <class T>
 T* opt_ptr(const c10::optional<torch::Tensor>& t) {
   return t.has_value() ? reinterpret_cast<T*>(t->data_ptr()) : nullptr;

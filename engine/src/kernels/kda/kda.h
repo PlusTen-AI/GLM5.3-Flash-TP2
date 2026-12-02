@@ -37,10 +37,11 @@
 // FlashKDA lower them), rsqrt.approx, divisions IEEE; exp(A_log) once at upload (fp32).
 //
 // ---- regimes (step-kind flag from the model; M only picks tiles inside a kind) --------------------------------------
-//   dec      decode ≤ 16 rows and mid 17–128 rows (B sequences × ≤ 16 rows): recurrent form, one CTA pair (cluster) per
+//   dec      (the common delta-rule library, kernels/delta/delta.cuh, with GLM's policy in kda.cu)
+//            decode ≤ 16 rows and mid 17–128 rows (B sequences × ≤ 16 rows): recurrent form, one CTA pair (cluster) per
 //            (head, sequence), each CTA 64 v rows of S in registers. A row's bits never depend on B or on the other
 //            sequences (each sequence's CTAs read only its rows): rows alone == batched, bitwise.
-//            Plain (kda_forward): S read + written. Verify (kda_verify, the base form = Qwen Plus P005/P020 all-on):
+//            Plain (kda_forward): S read + written. Verify (kda_verify, the base form = Qwen Plus P2503/P2504 all-on):
 //            S read, rows recorded (e^g, δ, k̂, pre-conv x), S not written; the next verify of the sequence first
 //            replays its kept (pending) rows into S in registers (S read once + written once a round).
 //            kda_commit applies pending rows without a new verify (= flush; before prefill, snapshot, plain steps).
@@ -48,8 +49,8 @@
 //   prefill  chunked form, one CTA per (head, sequence), tiles of 16 in order, S in MMA accumulator registers (8 warps ×
 //            16 v rows). Deterministic; chunk-size invariant for calls split at multiples of 16 rows of the sequence
 //            (the state passes in fp32, the conv tail as the raw bf16 rows): bitwise equal to one call.
-//            Bits differ from dec (other form) — the reference gate owns them. P660 / P661: the same values from a
-//            warp-specialized kernel (16 warps: 8 on the chain, 8 a tile ahead on the prepare and the norm); P662: the
+//            Bits differ from dec (other form) — the reference gate owns them. P2500: the same values from a
+//            warp-specialized kernel (16 warps: 8 on the chain, 8 a tile ahead on the prepare and the norm); P2502: the
 //            prep warps only on conv / gate / l2 sums and the operands, the chain warps also on L, M_qk, the inverse
 //            and the norm.
 //   long ctx n/a (state is fixed size; prefill cost is linear in T).
@@ -64,10 +65,11 @@
 //   kernel, graph-capturable (device-indexed states / rows, no host sync), side-stream safe (no global scratch).
 // - Mid: S is per sequence (no shared weights to re-read): the decode kernel is the mid kernel.
 // - Prefill: one launch (conv + prepare + chain + norm), cp.async prefetch of the next tile's inputs; producer /
-//   consumer warp split (P005-like) is the next rung.
+//   consumer warp split (P2503-like) is the next rung.
 // - Tests: correctness vs torch, batch invariance, chunk split, snapshot → restore; ms per regime vs floor.
 #pragma once
 #include "core/common.h"
+#include "kernels/delta/delta.h"
 
 namespace glm53f {
 
@@ -96,22 +98,17 @@ struct KdaW {
 KdaW kda_upload(const Weights& W, int layer);
 
 // Rows m < M (sequence b = rows seq_start[b] … seq_start[b+1]−1, in order). Row strides in elements; every base and
-// stride·2 bytes 16-B aligned (cp.async). beta may be a column view of the fused projection output.
-struct KdaIn {
-  const bf16* qkv = nullptr;  long ld_qkv = kKdaQKV;  // [M][≥12288] q | k | v before the conv
-  const bf16* beta = nullptr; long ld_beta = kKdaH;   // [M][≥32] raw β logits (head h at column h)
-  const bf16* g = nullptr;    long ld_g = kKdaP;      // [M][≥4096] raw forget gate (f_b_proj output)
-  const bf16* z = nullptr;    long ld_z = kKdaP;      // [M][≥4096] output gate (g_b_proj output)
-};
+// stride·2 bytes 16-B aligned (cp.async). beta may be a column view of the fused projection output. The library's row
+// inputs (kernels/delta/delta.h), in this order:
+//   qkv, ld_qkv  [M][≥12288] q | k | v before the conv      beta, ld_beta  [M][≥32] raw β logits (head h at column h)
+//   g, ld_g      [M][≥4096] raw forget gate (f_b_proj)      z, ld_z        [M][≥4096] output gate (g_b_proj output)
+using KdaIn = delta::In;
 
 // ---- per-sequence state: one fixed blob per (sequence, layer) ------------------------------------------------------
 // S [32][128 (v)][128 (k)] fp32 | conv [3][12288] bf16 (the last 3 pre-conv rows, oldest first). A new sequence starts
 // from a zeroed blob (kda_clear). The blob is the prefix-checkpoint unit: snapshot / restore copy whole blobs
 // (kda_copy_states) — after kda_commit of any pending verify rows.
-struct KdaState {
-  float* S = nullptr;
-  bf16* conv = nullptr;
-};
+using KdaState = delta::State;
 size_t kda_state_bytes();            // 2,097,152 + 73,728 = 2,170,880 B (16-B multiple)
 KdaState kda_state_at(void* blob);   // carve S | conv out of one blob (host only)
 // dst[i] ← src[i] for i < n whole blobs (device pointer arrays [n]); one launch, graph-capturable. Snapshot: src = live
@@ -135,12 +132,7 @@ void kda_forward(KdaKind kind, const KdaW& w, const KdaIn& in, bf16* core, KdaSt
 // rec_rows = kKdaRecRows), RecView::at(s, 0) is the base). One row record: e^g [32][128] f32 (per head, key channel) |
 // δ [32][128] f32 (per head, v row) | k̂ [32][128] f32 (l2-normalised, as used in the update) | x [12288] bf16 (pre-conv
 // q|k|v row, for the conv state). The pointers below are row 0's fields; row t is kda_rec_row_bytes() further.
-struct KdaRec {
-  float* eg = nullptr;
-  float* dl = nullptr;
-  float* k = nullptr;
-  bf16* x = nullptr;
-};
+using KdaRec = delta::Rec;
 constexpr size_t kKdaRecRowBytes = 3 * size_t(kKdaP) * 4 + size_t(kKdaQKV) * 2;  // 73,728 B
 inline size_t kda_rec_row_bytes() { return kKdaRecRowBytes; }
 size_t kda_rec_bytes();           // kKdaRecRows rows = 1,179,648 B (34 layers: 38.25 MiB a slot)

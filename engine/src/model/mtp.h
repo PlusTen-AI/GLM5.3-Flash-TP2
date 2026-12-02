@@ -18,7 +18,7 @@
 // list (tokens ≤ q.pos − 1: drafts 2 … 5 do not attend their own rows); their rows are not written (nothing reads them:
 // the next round's step 0 rewrites positions from q.pos on before any query reaches them).
 // Only each sequence's last step-0 row runs the rest of the layer (attention, MoE, head): the other rows' outputs are
-// never read (Qwen Plus P023) — the same values for the rows that matter (row-wise kernels).
+// never read (Qwen Plus P3002) — the same values for the rows that matter (row-wise kernels).
 //
 // What the target gives (the model, model.cc):
 //   · h: its final-norm rows of the step that produced them (prefill chunk / verify), bf16 [rows][ldh]: every row of the
@@ -99,7 +99,7 @@ struct MtpCfg {
   bool eh_split = true;         // eh_proj by output columns (2048 a rank) + a row all-gather of u instead of replicated
                                 // (half its bytes a step; the same products, lossless)
   bool t_all = false;           // tests: upload every variant (both kv_b forms, the NVFP4 head, both eh forms)
-  bool graphs = true;           // draft(): one CUDA graph per (B, rows, ndraft, context bucket) — GraphCache
+  bool graphs = true;           // draft(): one CUDA graph per (B, rows, ndraft, context bucket, patches) — GraphCache
   size_t graph_cap = 64;        // graphs kept (least recently used out)
 };
 

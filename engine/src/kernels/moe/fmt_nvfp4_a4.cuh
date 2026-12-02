@@ -120,7 +120,7 @@ __global__ void k_pack(nvfp4::PackSrc a) {
 }
 inline int pack_threads() { return kUpPairs * kUpSC * (4 * 32 + 16) + kDnPairs * kDnSC * (4 * 32 + 16); }
 
-// ---- P611 moe_scale4: the weight scales read compressed (4-bit codes on a per-row base, exceptions in slots) -------
+// ---- P1200 moe_scale4: the weight scales read compressed (4-bit codes on a per-row base, exceptions in slots) -------
 // Expert block in regions (all 128-B aligned): gate/up codes [64 pairs][32 sc][2048 B] (the super-chunk code layout
 // above) · down codes [128][8][2048] · gate/up nibble words [64][32][128 B] · down [128][8][128] · gate/up slots
 // [64][32][16 B] · down [128][8][16] · gate/up pair headers [64][48 B] · down [128][48] = 6,743,040 B (expanded:

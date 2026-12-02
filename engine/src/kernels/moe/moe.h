@@ -36,7 +36,7 @@
 //   kDec (decode ≤ 16 and mid 17 … 128 rows): one persistent launch — router chains, routing tail, plan, gate/up items,
 //        down items, slot-order combine; each distinct expert's weights read once from DRAM (row groups of 16 > 1 → L2).
 //   kPrefill (any M): router tiles → top-k + row masks → scan → place (→ x quant) → gate/up 256×64 tiles → down 256×64
-//        tiles with the combine in the epilogue — kW4A4: ordered chains (ERNIE P065 / P086: running fp32 sums in L2,
+//        tiles with the combine in the epilogue — kW4A4: ordered chains (ERNIE P2702 / P2704: running fp32 sums in L2,
 //        out-of-order pairs parked, lock-free), down tiles in passes of column blocks; kW4A16: the last of a row's 8
 //        pairs per 256-column block sums them.
 // Bits: every output element is one fp32 MMA chain over all of K in k order (router: 32 parts of 128 k, summed in part
@@ -91,11 +91,11 @@ constexpr size_t kRouterBytes = size_t(kE) * kH * 2;  // 2,359,296
 struct MoeW;        // one layer's experts + router on this rank (opaque, moe.cu)
 struct MoeScratch;  // per-stream scratch (opaque): calls sharing one must be stream-ordered
 
-// 2.04 GB experts + router, contents undefined until packed. kW4A4 with P611 moe_scale4 on (read here): the experts in
+// 2.04 GB experts + router, contents undefined until packed. kW4A4 with P1200 moe_scale4 on (read here): the experts in
 // the compressed-scale layout (fmt_nvfp4_a4.cuh cs: 1.94 GB + the escape pool; −4.7 % of the expert bytes) — every
 // kernel reads the same scale bytes from it, same bits.
 MoeW* moe_alloc(Fmt fmt);
-// device bytes of the experts (+ the P611 escape pool; escaped = its 256-B blocks), after moe_set_input_scales
+// device bytes of the experts (+ the P1200 escape pool; escaped = its 256-B blocks), after moe_set_input_scales
 size_t moe_bytes(const MoeW* w, unsigned* escaped);
 void moe_free(MoeW* w);
 // One expert's matrices for this rank, device pointers in the checkpoint's layout (e2m1 pairs, lower k in the low
@@ -111,7 +111,7 @@ struct ExpertSrc {
 void moe_pack_expert(MoeW* w, int e, const ExpertSrc& src, cudaStream_t s);
 // kW4A4: the checkpoint's activation input_scale (host fp32): gate_up_in [288][2] (gate, up), down_in [288]. Reduced
 // as upstream on GB10 (FlashInfer CUTLASS): gate/up G1 = 1 / max over experts and gate/up, down G2 = 1 / max over
-// experts — one scale each per layer. After the experts are packed (uses their weight_scale_2; P611: cuts the escape
+// experts — one scale each per layer. After the experts are packed (uses their weight_scale_2; P1200: cuts the escape
 // pool to its use, fails if it ran full); load time (syncs s).
 void moe_set_input_scales(MoeW* w, const float* gate_up_in, const float* down_in, cudaStream_t s);
 // router bf16 [288][4096] row-major, e_score_correction_bias fp32 [288] (device)

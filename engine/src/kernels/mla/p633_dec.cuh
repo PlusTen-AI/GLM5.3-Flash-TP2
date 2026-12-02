@@ -1,14 +1,14 @@
-// p633_dec.cuh — P633 mla_dec_ws: kDec attention on an fp8_ds_mla cache with bf16 Q / P (the default form), the
+// p633_dec.cuh — P2017 mla_dec_ws: kDec attention on an fp8_ds_mla cache with bf16 Q / P (the default form), the
 // base's arithmetic bit for bit (mla.h "Bits" kDec: chunks of 128 list entries, 32-key tiles, the two m16n8k16 chains
 // of 16 k16 steps over dims halves, the per-tile online softmax from a fresh state at each chunk start, the left fold
-// in chunk order — pieces, the fold kernel and the workspace exactly as k_dec), scheduled as P630:
+// in chunk order — pieces, the fold kernel and the workspace exactly as k_dec), scheduled as P2016:
 //   · 384 threads: the list compacted by all of them (k_dec's order-preserving rounds), then two free-running 16-head
 //     groups of 4 consumer warps (setmaxnreg 200; no turns — the base: G0 QK, G1 QK, G0 P·V, G1 P·V) and a producer
 //     warpgroup (104): the piece's next tile gathered into registers while its buffer frees (8 threads a key, two keys each),
-//     dequantized exactly (P630's integer path; the base's conversion for a warp holding a zero / subnormal / NaN
+//     dequantized exactly (P2016's integer path; the base's conversion for a warp holding a zero / subnormal / NaN
 //     code) into a 2-deep ring of 32-key bf16 buffers (full / empty mbarriers), then an end marker — the base: group 1
 //     issuing cp.async rows and group 0 expanding them in place between its turns.
-// Same bits as the base (test_mla.py: P633 vs base bitwise at M 1, 6, 24, 64 — pieces and G = 1).
+// Same bits as the base (test_mla.py: P2017 vs base bitwise at M 1, 6, 24, 64 — pieces and G = 1).
 #pragma once
 
 namespace p633 {
@@ -33,7 +33,7 @@ struct Smem {
 };
 
 struct Stage {
-  uint2 w[2][8];  // keys pk, pk + 16: codes of 16-byte output pieces pp + 8i (P630's mapping)
+  uint2 w[2][8];  // keys pk, pk + 16: codes of 16-byte output pieces pp + 8i (P2016's mapping)
   uint4 sc[2];
   int n, cc, last;
   bool ok[2];

@@ -35,7 +35,7 @@
 //  8. Same as ERNIE: comb[i][j] = mixes[8 + 4i + j]; softmax along j + eps, colnorm, (iters − 1)× {rownorm, colnorm};
 //     post r_j = fma chain over i from post_j·out (vLLM's order); collapse ol = Σ_i pre_i R'_i as an fma chain from
 //     pre_0·R'_0, RMS statistic Σol² of the UNROUNDED ol, output bf16((bf16(ol)·rs)·w); layer 0 as 3b.
-//  9. Post-all-reduce RMSNorm fold (HY4 P361 / P440): GLM has none — the attention / MoE all-reduce output goes straight
+//  9. Post-all-reduce RMSNorm fold (HY4 P2412 / P2413): GLM has none — the attention / MoE all-reduce output goes straight
 //     into hc_fused_post_pre (official forward), so there is no norm to fold; the input-side RMSNorm is already fused in
 //     the collapse (as official). The hook slot is the post unit's `out` read (Args::out) — a future per-row prologue
 //     goes there.
@@ -59,24 +59,25 @@
 // head:   R'_j as post; h = bf16((((R'_0 + R'_1) + R'_2) + R'_3) · 0.25); with the final norm weight w:
 //          s as the collapse's reduction over h², rs = rsqrtf(s / 4096 + 1e-5), y = bf16(bf16(h · rs) · w)
 //
-// ---- kernels (mhc.cu; ERNIE patch the schedule comes from; every one the base's chains and fold order) ----------------
+// ---- kernels (the common mHC library kernels/mhc/mhc_lib.cuh under GLM's policy below; mhc.cu: the dispatch and the
+// head; ERNIE patch the schedule comes from; every one the base's chains and fold order) ------------------------------
 // base       one CTA per row (tests: force_base) — the reference schedule
 // dec / mid  k_chunk: one CTA a chunk (64 CTAs, 2 an SM, one wave), fn by TMA before griddepcontrol.wait, the rows'
 //            residual / post / comb lines prefetched into L2 before it; rows in passes of 16 made right before each
 //            pass; chunk partials register-blocked (R rows a warp chain, a fn quad loaded once for its R rows), Σx² on
 //            warp 8; then k_rows: one CTA a row, PDL (norm weights and sb before its wait, dependents launched right
 //            after it), the 64 partials before the coefficient chain, the collapse on warps 0–7, post / comb on warp 8
-//            (P050, P107, P164, P192; rows in blocks of 128 a CTA beyond 128)
+//            (P2400, P2404, P2405, P2406; rows in blocks of 128 a CTA beyond 128)
 // prefill    post + pre: k_pf — 64 chunks × groups of 2 blocks of 16 rows, one launch: fn once a CTA, the next block's
 //            inputs in flight under the partials (4 rows a lane chain), the last chunk CTA of a block finishes it from
-//            L2 (ticket), 4 rows a collapse pass (P072, P106). pre / layer-0 pre: k_chunk over blocks of 16 rows
-//            + k_rows (P051; once a forward).
+//            L2 (ticket), 4 rows a collapse pass (P2402, P2403). pre / layer-0 pre: k_chunk over blocks of 16 rows
+//            + k_rows (P2401; once a forward).
 // head       one CTA a row (once a forward).
 // patches (patches.def 651–652, 675; each bitwise the base above):
-// P651       prefill post + pre and layer-0 pre: k_pf2 — k_pf's work with a 9th warp taking the tickets (named
+// P2407       prefill post + pre and layer-0 pre: k_pf2 — k_pf's work with a 9th warp taking the tickets (named
 //            barriers; the block loop never waits on the fence / atomic) and 4 blocks a CTA (G53_MHC_PF_NB 2 / 4)
-// P652       with P651: a finished full aligned block's partial lines discarded from L2 once read (no write-back)
-// P675       dec kind: k_chunk lets k_rows launch right after its griddepcontrol.wait (k_rows resident, its norm weights
+// P2408       with P2407: a finished full aligned block's partial lines discarded from L2 once read (no write-back)
+// P2409       dec kind: k_chunk lets k_rows launch right after its griddepcontrol.wait (k_rows resident, its norm weights
 //            loaded, waiting for the chunks) instead of at its end
 //
 // ---- day-1 checklist (docs/ladder.md) ------------------------------------------------------------------------------------
@@ -91,12 +92,14 @@
 //   quad fn loads (packed at upload), workspace partials + PDL finish (fixed fold), epilogue = the fused RMSNorm in
 //   the collapse; graph-capturable (no host sync; the tickets reset by the finishing CTA), main stream only.
 // - Mid: fn from DRAM once per chunk for all rows (one CTA a chunk). Prefill: one launch, partials through L2.
-// - Tests: tests/test_mhc.py — official torch op, rows alone == batched (poisoned workspace), prefill chunk split.
+// - Tests: engine/tests/test_mhc.py (common) — official torch op, every schedule == the base (one CTA a row; poisoned
+//   workspace), row ranges.
 #pragma once
 #include <cstdint>
 #include <string>
 
 #include "core/common.h"
+#include "kernels/mhc/mhc_policy.h"
 
 namespace glm53f {
 class Weights;
@@ -117,6 +120,16 @@ constexpr float kPostMult = 2.0f;                     // mhc_post_mult_value
 constexpr int kMaxRowsDefault = 16384;                // reserve() default (prefill chunks up to 16K rows)
 
 enum class Kind : int { dec = 0, prefill = 1 };      // from the caller: decode / verify / draft vs prefill chunk
+
+// the mHC library's policy (kernels/mhc/mhc_policy.h)
+struct Policy {
+  static constexpr bool kFnF32 = false;  // fn bf16 (exact)
+  static constexpr mhclib::Factor kFactor = mhclib::Factor::rsqrt_eps;
+  static constexpr float kFactorEps = kRmsEps, kHcEps = mhc::kHcEps, kNormEps = mhc::kNormEps, kPostMult = mhc::kPostMult;
+  static constexpr int kSinkhorn = mhc::kSinkhorn;
+  static constexpr mhclib::Col kCol = mhclib::Col::mul0;
+  static constexpr bool kEmbedFromR = false;  // pre_embed reads e and writes R = [e, e, e, e]
+};
 
 struct MhcW {
   uint16_t* fnq = nullptr;  // device bf16 [kHidden][24][4]: fn[n][j·4096 + h] at q = 4h + j (quad h = its 4 streams)
@@ -180,6 +193,10 @@ void head_rows(const Step& st, int r0, int n, bf16* Rout, const bf16* norm_w, bf
 void force_base(bool on);      // every call through the base (one CTA a row) — the reference schedule
 float* workspace();            // the partial workspace (poisoning)
 size_t workspace_bytes();
-void pf_blocks(int nb);  // P651's row blocks a CTA (2 or 4; default G53_MHC_PF_NB or 4)
+void pf_blocks(int nb);  // P2407's row blocks a CTA (2 or 4; default G53_MHC_PF_NB or 4)
 
 }  // namespace glm53f::mhc
+
+namespace glm53f {
+using MhcPolicy = mhc::Policy;
+}

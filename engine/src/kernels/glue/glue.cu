@@ -2,7 +2,7 @@
 #include "kernels/glue/glue.h"
 
 #include "core/log.h"
-#include "kernels/misc/p380_pdl.cuh"  // p380::enter / launch (P676)
+#include "kernels/misc/p380_pdl.cuh"  // p380::enter / launch (P4001)
 
 namespace glm53f {
 namespace {
@@ -45,7 +45,7 @@ template <bool PDL>
 __global__ void __launch_bounds__(64) k_rms_pair(const bf16* __restrict__ x, long ldx, int na, const bf16* __restrict__ wa,
                                                  bf16* __restrict__ ya, long lda, int nb, const bf16* __restrict__ wb,
                                                  bf16* __restrict__ yb, long ldb, float eps) {
-  if constexpr (PDL) p380::enter();  // (P676)
+  if constexpr (PDL) p380::enter();  // (P4001)
   const int m = blockIdx.x, part = threadIdx.x >> 5;
   if (part == 0) rms_warp(x + size_t(m) * ldx, na, wa, ya + size_t(m) * lda, eps);
   else if (nb) rms_warp(x + size_t(m) * ldx + na, nb, wb, yb + size_t(m) * ldb, eps);

@@ -132,7 +132,7 @@ std::vector<double> phases(int sh) {
 }
 void set_patch(const std::string& name, bool on) { glm53f::patch::set(name, on); }
 bool patch_on(const std::string& name) { return glm53f::patch::on(name); }
-std::vector<double> bytes(int h) {  // (device bytes of the experts, P611 escape-pool blocks)
+std::vector<double> bytes(int h) {  // (device bytes of the experts, P1200 escape-pool blocks)
   unsigned esc = 0;
   const size_t b = mo::moe_bytes(Ws.at(h), &esc);
   return {double(b), double(esc)};

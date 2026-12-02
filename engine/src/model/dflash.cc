@@ -143,7 +143,7 @@ T* up(const std::vector<T>& v) {
 struct DLayer {
   bf16 *in_ln = nullptr, *post_ln = nullptr, *qn = nullptr, *kn = nullptr, *base_a = nullptr, *base_m = nullptr;
   Lin kp_a, kp_m, qkv, o, gu, down;
-  Lin q4[6];  // P710: NVFP4 copies of kp_a, kp_m, qkv, o, gu, down
+  Lin q4[6];  // P3300: NVFP4 copies of kp_a, kp_m, qkv, o, gu, down
 };
 
 // device inputs of a call (one block, int32 / float / u64 arrays at fixed offsets)
@@ -368,7 +368,7 @@ void Dflash::upload() {
   P.hpj = lin(st.read("candidate_selector.hidden_projection.weight", {dfl::kRank, kH}), dfl::kRank, kH, nullptr);
   P.pred = vec("candidate_selector.predecessor_codebook", {P.V, dfl::kRank});
   P.succ = vec("candidate_selector.successor_codebook", {P.V, dfl::kRank});
-  // the draft head copy (P601's form): this rank's lm_head half, exact bf16 (MXFP8 dequant), then NVFP4
+  // the draft head copy (P801's form): this rank's lm_head half, exact bf16 (MXFP8 dequant), then NVFP4
   if (P.c.head_nvfp4 && P.sh.W) {
     std::vector<int64_t> s1, s2;
     auto w = P.sh.W->slice("lm_head.weight", &s1);
@@ -579,7 +579,7 @@ void Dflash::t_head(bool nv) {
   p_->head_nv = nv;
 }
 void Dflash::t_w4(bool on) {
-  if (on && !p_->L[0].q4[0].w) qlog::fail("dflash", "t_w4: no NVFP4 layer copies (P710 at init)");
+  if (on && !p_->L[0].q4[0].w) qlog::fail("dflash", "t_w4: no NVFP4 layer copies (P3300 at init)");
   p_->w4on = on;
 }
 double Dflash::t_last_ms() const { return p_->last_ms; }

@@ -41,10 +41,11 @@
 // list is ascending. Upstream's short-sequence shortcut (seq ≤ 2048 tokens: every token) gives the same lists.
 // Position split: pool g lives on rank (g >> 6) % nrank at local index ((g >> 6) / nrank) · 64 + (g & 63) (64-pool
 // pages = 256 tokens alternate); nrank = 1: one rank holds everything. The ring is replicated (both ranks keep it).
-// Variants (patches.def 640–643, same lists): P640 decode-kind score tiles with staged queries and P641 the decode-kind
-// selection from order keys (both at ≥ 12288 local pools), P642 the sampled path scoring no pool twice, P643 the 2-rank
-// merge above 64 rows; P645 P641's first-level counts taken in the score pass, P646 the sampled path's T0 / candidate
-// selection by P641's prefix levels (patches.def 645–646);
+// Variants (patches.def 640–643, same lists): P2108 decode-kind score tiles with staged queries and P2109 the decode-kind
+// selection from order keys (both at ≥ 12288 local pools), P2110 the sampled path scoring no pool twice, P2111 the 2-rank
+// merge above 64 rows; P2112 P2109's first-level counts taken in the score pass, P2113 the sampled path's T0 / candidate
+// selection by P2109's prefix levels (patches.def 645–646); the selection kernels (dense path, P2109 / P2112 k_dsel, P2111,
+// P2113, the merge) are the common kernels/idxsel's with IdxRule;
 // P380 (dec_pdl) launches every kernel here as a programmatic dependent at M ≤ 64.
 // Byte order: q8 rows and pooled keys are stored in MMA order — byte P = 32t + 8kk + 4h + i holds dim
 // D = 32kk + 16h + 2t + {0,1,8,9}[i] — so one 32-byte load a lane feeds the 4 k-steps with b12x's dim blocks.
@@ -67,6 +68,7 @@
 #include <climits>
 
 #include "core/common.h"
+#include "kernels/idxsel/idxsel.h"
 
 namespace glm53f {
 
@@ -88,9 +90,7 @@ static_assert(kIdxHeads % 16 == 0 && kIdxDim == 128 && kIdxPool == 4, "kernels a
 
 // One sequence's rows in this step: rows row0 … row0 + n − 1 at positions pos0 … pos0 + n − 1. Its context before the
 // step is pos0 tokens. A step with n ≤ 13 may be rolled back (the ring keeps 16 positions).
-struct IdxSeq {
-  int slot, pos0, row0, n;
-};
+using IdxSeq = idxsel::Seq;
 
 // One DSA layer's indexer weights (replicated). bf16 as in the checkpoint (layers 3 … 43); the MTP layer's MXFP8
 // weights_proj dequantized exactly to bf16 at load (official: get_and_maybe_dequant_weights → fp32).
@@ -110,20 +110,22 @@ struct IdxCache {
 };
 
 // A candidate: the ordered key of the fp32 score (larger = larger score; −0 as +0) and the global pool index.
-struct IdxCand {
-  uint32_t key;
-  int g;
+using IdxCand = idxsel::Cand;
+// The selection rule (kernels/idxsel: idx_select's lists, idx_merge's token lists): the top 512 pools, the open pool
+// as the tail (U = (p + 1) / 4), a list's count = its entries before the first unused one, rows with U ≤ 512 every
+// token 0 … p (no scores), the count written.
+struct IdxRule {
+  static constexpr int kTop = kIdxTop, kPool = kIdxPool, kLd = kIdxLd;
+  static constexpr bool kOwnTail = false, kCountLast = false, kDense = true, kCount = true;
 };
+static_assert(kIdxList == idxsel::kList && kIdxPagePools == idxsel::kPage, "kernels/idxsel's list and page");
 
-__host__ __device__ inline int idx_owner(int g, int nrank) { return (g >> 6) % nrank; }
-__host__ __device__ inline int idx_local(int g, int nrank) { return (((g >> 6) / nrank) << 6) | (g & 63); }
-__host__ __device__ inline int idx_global(int lg, int rank, int nrank) {
-  return ((((lg >> 6) * nrank) + rank) << 6) | (lg & 63);
-}
+__host__ __device__ inline int idx_owner(int g, int nrank) { return idxsel::owner(g, nrank); }
+__host__ __device__ inline int idx_local(int g, int nrank) { return idxsel::local(g, nrank); }
+__host__ __device__ inline int idx_global(int lg, int rank, int nrank) { return idxsel::global(lg, rank, nrank); }
 // pools g < U owned by `rank`
 __host__ __device__ inline int idx_local_count(int U, int rank, int nrank) {
-  const int P = U >> 6, rem = U & 63;
-  return 64 * (P > rank ? (P - rank + nrank - 1) / nrank : 0) + (P % nrank == rank ? rem : 0);
+  return idxsel::local_count(U, rank, nrank);
 }
 // MMA byte order of a 128-dim row: byte position of dim d, and dim at byte p
 __host__ __device__ inline int idx_pos_of(int d) {
@@ -158,9 +160,9 @@ void idx_score(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, in
 int idx_score_ld(int max_pos, int rank, int nrank);
 // tests: force the sampled-bound path (1) / the dense path (0) / by kind and size (−1); sample stride (0: by size)
 void idx_force_path(int path, int stride);
-// tests: P641's threshold-prefix member cap (0: its default) — small caps exercise the refinement and tie branches
+// tests: P2109's threshold-prefix member cap (0: its default) — small caps exercise the refinement and tie branches
 void idx_dsel_cap(int cap);
-// tests: P640 / P641 from min_pools local pools, P643 above min_rows rows (−1: the defaults, 12288 / 64)
+// tests: P2108 / P2109 from min_pools local pools, P2111 above min_rows rows (−1: the defaults, 12288 / 64)
 void idx_test_gates(int min_pools, int min_rows);
 // tests: kn [M,128] bf16 = the LayerNorm idx_kpool applies (the same device code)
 void idx_knorm(const bf16* kraw, int M, const IdxW& w, bf16* kn, cudaStream_t s);
