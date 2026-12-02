@@ -359,20 +359,8 @@ py::dict taps() {
   }
   return d;
 }
-std::vector<double> mem_free() {  // [rank 0, rank 1] MemAvailable GiB (both ranks call it)
-  std::ifstream f("/proc/meminfo");
-  std::string k, u;
-  long v = 0;
-  float a = 0.f;
-  while (f >> k >> v >> u)
-    if (k == "MemAvailable:") a = float(double(v) / (1 << 20));
-  float* d = dalloc<float>(3);
-  CUDA_CHECK(cudaMemcpy(d + 2, &a, 4, cudaMemcpyHostToDevice));
-  g_e->comm().all_gather_f32(d + 2, d, 1, g_e->stream());
-  float h[2];
-  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
-  CUDA_CHECK(cudaMemcpy(h, d, 8, cudaMemcpyDeviceToHost));
-  cudaFree(d);
+std::vector<double> mem_free() {  // [rank 0, rank 1] MemFree GiB (both ranks call it)
+  const auto h = g_e->mem_free_gib();
   return {h[0], h[1]};
 }
 std::vector<std::tuple<std::string, int, double, long>> prof() {
@@ -491,7 +479,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, nogil());
   m.def("prof", &prof);
   m.def("mem_free", &mem_free, nogil());
-  // the server's call (server/main.py): kv_pool_init(memory_free_gib, kv_pool_gib, warm) — the pool takes min MemAvailable
+  // the server's call (server/main.py): kv_pool_init(memory_free_gib, kv_pool_gib, warm) — the pool takes min MemFree
   // of both nodes − reserve, at most max_gib (0: no cap); warm: (the workspaces are reserved at init: nothing to warm)
   m.def("kv_pool_init", [](double reserve, double max_gib, bool warm) {
     (void)warm;

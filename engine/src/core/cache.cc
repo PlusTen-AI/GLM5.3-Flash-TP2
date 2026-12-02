@@ -420,9 +420,11 @@ long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
   if (e.slot != slot || q < 0 || q > hist)
     qlog::fail("ckpt", "slot %d from buffer %d (slot %d at %ld): history %ld", slot, id, e.slot, q, hist);
   // positions ≥ q are rewritten from here: an array with a chunk at or past lo that another slot maps too (a prefix
-  // shared with it) keeps only its chunks up to hi — the ones from lo on its own copies — and gives the rest back
+  // shared with it) keeps only its chunks up to hi — the ones from lo on its own copies — and gives the rest back.
+  // What the restore gives back (the arrays' chunks past what they keep that no other slot maps, the slot's
+  // checkpoints past q) goes back before the copies are taken, so the copies may use it.
   const size_t C = KvPool::kChunk;
-  size_t copies = 0, lo, hi;
+  size_t copies = 0, back = 0, lo, hi;
   bool cut = false;
   for (const auto& x : k_) {
     if (x.state) continue;
@@ -431,37 +433,41 @@ long Caches::ckpt_restore(int slot, int id, long hist, cudaStream_t s) {
       const size_t have = pool_->mapped(a + slot) / C;
       bool sh = false;
       for (size_t i = lo / C; i < have && !sh; i++) sh = pool_->shared(a + slot, i);
+      const size_t keep = sh ? std::min(have, KvPool::chunks_for(hi)) : KvPool::chunks_for(bytes(x, q));
+      for (size_t i = keep; i < have; i++) back += !pool_->shared(a + slot, i);
       if (!sh) continue;
       cut = true;
       for (size_t i = lo / C; i < std::min(have, KvPool::chunks_for(hi)); i++) copies += pool_->shared(a + slot, i);
     }
   }
-  if (copies > pool_->free_chunks()) return -1;
+  for (const auto& x : ck_)
+    if (x.slot == slot && x.pos > q && x.id >= 0) back += pool_->mapped(x.id) / C;
+  if (copies > pool_->free_chunks() + back) return -1;
   for (auto& x : k_)  // pending records belong to the state the checkpoint replaces: dropped, never replayed
     if (x.state && x.rec_rows && x.hkeep[slot]) x.hkeep[slot] = 0, upload(x, s);
-  if (cut) {
-    sync();
-    CUDA_CHECK(cudaStreamSynchronize(s));  // no queued kernel still uses the chunks unmapped below
-  }
-  if (cut)
-    for (const auto& x : k_) {
-      if (x.state) continue;
-      span(x, q, lo, hi);
-      for (int a : x.arr) {
-        const size_t have = pool_->mapped(a + slot) / C;
-        bool sh = false;
-        for (size_t i = lo / C; i < have && !sh; i++) sh = pool_->shared(a + slot, i);
-        if (!sh) continue;
-        pool_->shrink(a + slot, std::min(have, KvPool::chunks_for(hi)) * C);
-        for (size_t i = lo / C; i < pool_->mapped(a + slot) / C; i++)
-          if (!pool_->own(a + slot, i, s)) qlog::fail("kv pool", "slot %d: no chunk for a copy (counted before)", slot);
-      }
-    }
-  if (ckpt_bytes(q)) move(slot, q, static_cast<uint8_t*>(pool_->ptr(e.id)), false, s);
   sync();
   CUDA_CHECK(cudaStreamSynchronize(s));  // no queued kernel still uses the chunks unmapped below
   for (auto& x : ck_)  // the slot rewrites its rows from q on
     if (x.slot == slot && x.pos > q) ck_free(x);
+  for (const auto& x : k_) {
+    if (x.state) continue;
+    span(x, q, lo, hi);
+    for (int a : x.arr) {
+      const size_t have = pool_->mapped(a + slot) / C;
+      bool sh = false;
+      for (size_t i = lo / C; i < have && !sh; i++) sh = pool_->shared(a + slot, i);
+      if (!sh) {
+        pool_->shrink(a + slot, bytes(x, q));
+        continue;
+      }
+      pool_->shrink(a + slot, std::min(have, KvPool::chunks_for(hi)) * C);
+      for (size_t i = lo / C; i < pool_->mapped(a + slot) / C; i++)
+        if (!pool_->own(a + slot, i, s)) qlog::fail("kv pool", "slot %d: no chunk for a copy (counted before)", slot);
+    }
+  }
+  if (ckpt_bytes(q)) move(slot, q, static_cast<uint8_t*>(pool_->ptr(e.id)), false, s);
+  sync();
+  CUDA_CHECK(cudaStreamSynchronize(s));  // no queued kernel still uses the chunks unmapped below
   for (auto& x : k_)
     for (int a : x.arr) pool_->shrink(a + slot, bytes(x, q));
   cover_[slot] = std::min(cover_[slot], cut ? q : covered(q));

@@ -381,7 +381,7 @@ def speed():
     mem = E.mem_free()
     mm = E.mtp_mem()
     dm = E.dfl_mem() if dfl else [0.0, 0.0]
-    say(f"[mem] MemAvailable rank0/rank1 {mem[0]:.1f}/{mem[1]:.1f} GiB · drafter weights a rank: DFlash2 "
+    say(f"[mem] MemFree rank0/rank1 {mem[0]:.1f}/{mem[1]:.1f} GiB · drafter weights a rank: DFlash2 "
         f"{dm[0] / 2**30:.2f} GiB (+ work {dm[1] / 2**30:.2f}), MTP {mm[0] / 2**30:.2f} GiB (+ work {mm[1] / 2**30:.2f})")
     gen_cfg = json.load(open(os.path.join(a.model, "generation_config.json")))
     T, tp = float(gen_cfg.get("temperature", 1.0)), float(gen_cfg.get("top_p", 1.0))

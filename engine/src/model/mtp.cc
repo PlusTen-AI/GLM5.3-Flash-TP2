@@ -946,10 +946,11 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   }
 }
 
-void Mtp::reset(int slot) {
+void Mtp::reset(int slot, long q) {
   auto& P = *p_;
-  if (slot < 0 || slot >= P.S) qlog::fail("mtp", "reset: slot %d", slot);
+  if (slot < 0 || slot >= P.S || q < 0) qlog::fail("mtp", "reset: slot %d at %ld", slot, q);
   P.sl[slot] = Impl::Slot{};
+  P.sl[slot].next = q;
 }
 
 void Mtp::rewind(int slot, long q) {
