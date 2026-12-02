@@ -1,5 +1,5 @@
-// fmt_nvfp4_a4.cuh — format policy fmt_nvfp4_a4 for the MoE skeleton (included by moe.cu after fmt_nvfp4.cuh): NVFP4
-// weights × NVFP4 activations (W4A4, the checkpoint's `NVFP4` label for the decoder experts), native block-scaled MMA
+// fmt_nvfp4_a4.cuh — expert GEMM library, format policy NVFP4 W4A4 (kernels/expert/expert.h): NVFP4
+// weights × NVFP4 activations (W4A4, a checkpoint's `NVFP4` label for experts), native block-scaled MMA
 // mma.sync m16n8k64 kind::mxf4nvf4 scale_vec::4X (e2m1 × e2m1, ue4m3 per 16 k, fp32 accumulate).
 //
 // Fragments (measured on GB10 with moe_probe_a4, lane g = lane / 4, t = lane % 4; a k64 row segment = 32 bytes of the
@@ -8,7 +8,7 @@
 //   B b0 = column g bytes 4t …, b1 = column g bytes 16+4t …        (a token row of the quantized activation, as stored)
 //   sfa = the 4 ue4m3 scales (k blocks 0 … 3 in bytes 0 … 3) of A row g + 8·(lane & 1); sfb = those of B column g
 //   D  d0, d1 = (row g, columns 2t, 2t+1), d2, d3 = (row g+8, …)
-// Weight layout: the same pair / super-chunk grid as fmt_nvfp4 (2304 B per pair per 128 k, so the same block sizes,
+// Weight layout: the same pair / super-chunk grid as fmt_nvfp4 Pairs<H, I> (2304 B per pair per 128 k, so the same block sizes,
 // queue items and prefetch depth), a super-chunk = two k64 steps kk:
 //   [w = 2·kk + T][lane][16 B] = {a0, a1, a2, a3} of tile T at k64 step kk                                    2048 B
 //   [lane][8 B]: lane (g, t) holds k64 step kk = t >> 1, tile T = t & 1: {scales of row g, scales of row g+8}    256 B
@@ -21,17 +21,11 @@
 #pragma once
 #include <cstring>
 
-#include "kernels/moe/fmt_nvfp4.cuh"
+#include "kernels/expert/fmt_nvfp4.cuh"
 
-namespace glm53f::moe::nvfp4a4 {
+namespace PLUS_NS::expert::nvfp4a4 {
 
-using nvfp4::kDnPairB;
-using nvfp4::kDnPairs;
-using nvfp4::kDnSC;
 using nvfp4::kSuperB;
-using nvfp4::kUpPairB;
-using nvfp4::kUpPairs;
-using nvfp4::kUpSC;
 
 __device__ __forceinline__ void mma(float d[4], const uint4& a, uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
   asm volatile(
@@ -65,9 +59,10 @@ __device__ __forceinline__ uint32_t e2m1x2(float x0, float x1, float os) {
 // ---- pack (device kernel): checkpoint layout → pair super-chunks ---------------------------------------------------
 // grid: one thread per 16-B piece of the expert block (weights: (pair, super-chunk, w, lane); scales: (pair,
 // super-chunk, two lanes))
+template <class P>
 __global__ void k_pack(nvfp4::PackSrc a) {
-  constexpr int kUpW = kUpPairs * kUpSC * 4 * 32, kDnW = kDnPairs * kDnSC * 4 * 32;
-  constexpr int kUpS = kUpPairs * kUpSC * 16, kDnS = kDnPairs * kDnSC * 16;
+  constexpr int kUpW = P::kUpPairs * P::kUpSC * 4 * 32, kDnW = P::kDnPairs * P::kDnSC * 4 * 32;
+  constexpr int kUpS = P::kUpPairs * P::kUpSC * 16, kDnS = P::kDnPairs * P::kDnSC * 16;
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= kUpW + kDnW + kUpS + kDnS) return;
   const ExpertSrc& s = a.s;
@@ -88,21 +83,21 @@ __global__ void k_pack(nvfp4::PackSrc a) {
   if (id < kUpW + kDnW) {
     const bool up = id < kUpW;
     const int x = up ? id : id - kUpW, lane = x & 31, w = (x >> 5) & 3, rest = x >> 7;
-    const int nsc = up ? kUpSC : kDnSC, sc = rest % nsc, pair = rest / nsc, g = lane >> 2, t = lane & 3;
+    const int nsc = up ? P::kUpSC : P::kDnSC, sc = rest % nsc, pair = rest / nsc, g = lane >> 2, t = lane & 3;
     const int kk = w >> 1, T = w & 1, kb = 32 * (2 * sc + kk);  // byte offset of the k64 step in a row
     const uint8_t *r0, *r8, *dummy;
     rows(up, pair, T, g, r0, dummy);
     rows(up, pair, T, g + 8, r8, dummy);
     const uint4 v = make_uint4(word(r0 + kb + 4 * t), word(r8 + kb + 4 * t), word(r0 + kb + 16 + 4 * t),
                                word(r8 + kb + 16 + 4 * t));
-    uint8_t* d = a.dst + (up ? 0 : kUpBytes) + size_t(pair) * (up ? kUpPairB : kDnPairB) + size_t(sc) * kSuperB +
+    uint8_t* d = a.dst + (up ? 0 : P::kUpBytes) + size_t(pair) * (up ? P::kUpPairB : P::kDnPairB) + size_t(sc) * kSuperB +
                  (w * 32 + lane) * 16;
     *reinterpret_cast<uint4*>(d) = v;
   } else {
     const int y = id - kUpW - kDnW;
     const bool up = y < kUpS;
     const int x = up ? y : y - kUpS, lp = x & 15, rest = x >> 4;  // lanes 2lp, 2lp+1
-    const int nsc = up ? kUpSC : kDnSC, sc = rest % nsc, pair = rest / nsc;
+    const int nsc = up ? P::kUpSC : P::kDnSC, sc = rest % nsc, pair = rest / nsc;
     uint32_t v[4];
 #pragma unroll
     for (int h = 0; h < 2; h++) {
@@ -113,12 +108,13 @@ __global__ void k_pack(nvfp4::PackSrc a) {
       v[2 * h] = word(s0 + kq);
       v[2 * h + 1] = word(s8 + kq);
     }
-    uint8_t* d = a.dst + (up ? 0 : kUpBytes) + size_t(pair) * (up ? kUpPairB : kDnPairB) + size_t(sc) * kSuperB +
+    uint8_t* d = a.dst + (up ? 0 : P::kUpBytes) + size_t(pair) * (up ? P::kUpPairB : P::kDnPairB) + size_t(sc) * kSuperB +
                  2048 + 16 * lp;
     *reinterpret_cast<uint4*>(d) = make_uint4(v[0], v[1], v[2], v[3]);
   }
 }
-inline int pack_threads() { return kUpPairs * kUpSC * (4 * 32 + 16) + kDnPairs * kDnSC * (4 * 32 + 16); }
+template <class P>
+inline int pack_threads() { return P::kUpPairs * P::kUpSC * (4 * 32 + 16) + P::kDnPairs * P::kDnSC * (4 * 32 + 16); }
 
 // ---- P1200 moe_scale4: the weight scales read compressed (4-bit codes on a per-row base, exceptions in slots) -------
 // Expert block in regions (all 128-B aligned): gate/up codes [64 pairs][32 sc][2048 B] (the super-chunk code layout
@@ -136,11 +132,15 @@ inline int pack_threads() { return kUpPairs * kUpSC * (4 * 32 + 16) + kDnPairs *
 //            (the layout above: [lane][8 B]) in the pool block first + popc(bitmap below sc)
 // Every scale byte reaches the MMA unchanged: the same operands, same bits as the expanded layout.
 namespace cs {
-constexpr size_t kUC = 0, kDC = kUC + size_t(kUpPairs) * kUpSC * 2048, kUN = kDC + size_t(kDnPairs) * kDnSC * 2048;
-constexpr size_t kDN = kUN + size_t(kUpPairs) * kUpSC * 128, kUS = kDN + size_t(kDnPairs) * kDnSC * 128;
-constexpr size_t kDS = kUS + size_t(kUpPairs) * kUpSC * 16, kUH = kDS + size_t(kDnPairs) * kDnSC * 16;
-constexpr size_t kDH = kUH + size_t(kUpPairs) * 48, kExpert = kDH + size_t(kDnPairs) * 48;
-static_assert(kExpert == 6743040 && kExpert % 128 == 0, "cs layout");
+template <class P>  // the regions of an expert block of P (fmt_nvfp4 Pairs)
+struct Layout {
+  static constexpr size_t kUC = 0, kDC = kUC + size_t(P::kUpPairs) * P::kUpSC * 2048;
+  static constexpr size_t kUN = kDC + size_t(P::kDnPairs) * P::kDnSC * 2048;
+  static constexpr size_t kDN = kUN + size_t(P::kUpPairs) * P::kUpSC * 128, kUS = kDN + size_t(P::kDnPairs) * P::kDnSC * 128;
+  static constexpr size_t kDS = kUS + size_t(P::kUpPairs) * P::kUpSC * 16, kUH = kDS + size_t(P::kDnPairs) * P::kDnSC * 16;
+  static constexpr size_t kDH = kUH + size_t(P::kUpPairs) * 48, kExpert = kDH + size_t(P::kDnPairs) * 48;
+  static_assert(kExpert % 128 == 0, "cs layout");
+};
 constexpr int kSlots = 8;
 constexpr uint32_t kNone = 0xFFFFu;
 
@@ -166,23 +166,25 @@ __device__ __forceinline__ void lane_scales(const ExpertSrc& s, bool up, int pai
 }
 
 // bases: one warp per (matrix row): the window over the row's whole K (gate / up 256 scales, down 64)
+template <class P>
 __global__ void k_base(ExpertSrc s, uint8_t* blk) {
+  using L = Layout<P>;
   const int lane = threadIdx.x & 31, wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (wid >= 2 * kI + kH) return;
-  const bool up = wid < 2 * kI;
+  if (wid >= 2 * P::kI + P::kH) return;
+  const bool up = wid < 2 * P::kI;
   const uint8_t* r;
   int n, pair, T, rr;
   if (up) {
-    T = wid >= kI;
-    const int row = wid - T * kI;
+    T = wid >= P::kI;
+    const int row = wid - T * P::kI;
     pair = row >> 4, rr = row & 15;
     r = T ? s.up_s + size_t(row) * s.ld_up_s : s.gate_s + size_t(row) * s.ld_gate_s;
-    n = kH / 16;
+    n = P::kH / 16;
   } else {
-    const int row = wid - 2 * kI;
+    const int row = wid - 2 * P::kI;
     pair = row >> 5, T = (row >> 4) & 1, rr = row & 15;
     r = s.down_s + size_t(row) * s.ld_down_s;
-    n = kI / 16;
+    n = P::kI / 16;
   }
   // count(b) for b = lane + 32m (b ≤ 111), each lane over all n scales
   int cnt[4] = {0, 0, 0, 0};
@@ -202,7 +204,7 @@ __global__ void k_base(ExpertSrc s, uint8_t* blk) {
   }
   best = __reduce_max_sync(~0u, best);
   if (lane == 0) {
-    uint8_t* h = blk + (up ? kUH + size_t(pair) * 48 : kDH + size_t(pair) * 48);
+    uint8_t* h = blk + (up ? L::kUH + size_t(pair) * 48 : L::kDH + size_t(pair) * 48);
     h[(2 * (rr & 7) + T) * 2 + (rr >> 3)] = uint8_t(127 - (best & 255));
   }
 }
@@ -225,14 +227,15 @@ __device__ __forceinline__ uint32_t lane_word(const uint8_t (&v)[8], const uint8
 }
 // records: one warp per (pair, sc), lane = word w. pass 0: escape flags (> 8 exceptions) into flag[]; pass 1: nibbles,
 // slots, escaped super-chunks' expanded scales into the pool (header bitmap / first block from k_alloc)
-template <int PASS>
+template <class P, int PASS>
 __global__ void k_rec(ExpertSrc s, uint8_t* blk, uint8_t* flag, uint8_t* pool) {
+  using L = Layout<P>;
   const int lane = threadIdx.x & 31, wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  constexpr int NU = kUpPairs * kUpSC, ND = kDnPairs * kDnSC;
+  constexpr int NU = P::kUpPairs * P::kUpSC, ND = P::kDnPairs * P::kDnSC;
   if (wid >= NU + ND) return;
   const bool up = wid < NU;
-  const int x = up ? wid : wid - NU, nsc = up ? kUpSC : kDnSC, pair = x / nsc, sc = x % nsc;
-  const uint8_t* h = blk + (up ? kUH : kDH) + size_t(pair) * 48;
+  const int x = up ? wid : wid - NU, nsc = up ? P::kUpSC : P::kDnSC, pair = x / nsc, sc = x % nsc;
+  const uint8_t* h = blk + (up ? L::kUH : L::kDH) + size_t(pair) * 48;
   uint8_t v[8];
   lane_scales(s, up, pair, sc, lane, v);
   uint16_t ex[8];
@@ -261,20 +264,22 @@ __global__ void k_rec(ExpertSrc s, uint8_t* blk, uint8_t* flag, uint8_t* pool) {
     *reinterpret_cast<uint2*>(pool + size_t(b0) * 256 + 8 * lane) = o;
   }
   // nibbles (zero when escaped: never read) and slots
-  *reinterpret_cast<uint32_t*>(blk + (up ? kUN : kDN) + size_t(x) * 128 + 4 * lane) = ((bm >> sc) & 1u) ? 0u : nw;
-  uint16_t* sl = reinterpret_cast<uint16_t*>(blk + (up ? kUS : kDS) + size_t(x) * 16);
+  *reinterpret_cast<uint32_t*>(blk + (up ? L::kUN : L::kDN) + size_t(x) * 128 + 4 * lane) = ((bm >> sc) & 1u) ? 0u : nw;
+  uint16_t* sl = reinterpret_cast<uint16_t*>(blk + (up ? L::kUS : L::kDS) + size_t(x) * 16);
   if (!((bm >> sc) & 1u) && tot <= kSlots)  // (more without an escape: pool overflow, the load fails)
     for (int k = 0; k < nex; k++) sl[pre + k] = ex[k];
   __syncwarp();
   if (lane < kSlots && (((bm >> sc) & 1u) || lane >= tot)) sl[lane] = uint16_t(kNone);
 }
 // one thread per pair: escape bitmap and pool blocks (atomic count; the placement order does not matter)
+template <class P>
 __global__ void k_alloc(uint8_t* blk, const uint8_t* flag, unsigned* cnt, unsigned cap) {
+  using L = Layout<P>;
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= kUpPairs + kDnPairs) return;
-  const bool up = p < kUpPairs;
-  const int pair = up ? p : p - kUpPairs, nsc = up ? kUpSC : kDnSC;
-  const uint8_t* f = flag + (up ? pair * kUpSC : kUpPairs * kUpSC + pair * kDnSC);
+  if (p >= P::kUpPairs + P::kDnPairs) return;
+  const bool up = p < P::kUpPairs;
+  const int pair = up ? p : p - P::kUpPairs, nsc = up ? P::kUpSC : P::kDnSC;
+  const uint8_t* f = flag + (up ? pair * P::kUpSC : P::kUpPairs * P::kUpSC + pair * P::kDnSC);
   uint32_t bm = 0;
   for (int sc = 0; sc < nsc; sc++) bm |= uint32_t(f[sc]) << sc;
   const unsigned n = __popc(bm);
@@ -283,19 +288,21 @@ __global__ void k_alloc(uint8_t* blk, const uint8_t* flag, unsigned* cnt, unsign
     b0 = atomicAdd(cnt, n);
     if (b0 + n > cap) bm = 0, b0 = 0xFFFFFFFFu, atomicAdd(cnt + 1, 1u);  // overflow: reported by the host
   }
-  uint8_t* h = blk + (up ? kUH : kDH) + size_t(pair) * 48;
+  uint8_t* h = blk + (up ? L::kUH : L::kDH) + size_t(pair) * 48;
   *reinterpret_cast<uint32_t*>(h + 32) = bm;
   *reinterpret_cast<uint32_t*>(h + 36) = b0;
 }
 // codes only, into the code regions (k_pack's weight pieces)
+template <class P>
 __global__ void k_pack_codes(nvfp4::PackSrc a) {
-  constexpr int kUpW = kUpPairs * kUpSC * 4 * 32, kDnW = kDnPairs * kDnSC * 4 * 32;
+  using L = Layout<P>;
+  constexpr int kUpW = P::kUpPairs * P::kUpSC * 4 * 32, kDnW = P::kDnPairs * P::kDnSC * 4 * 32;
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= kUpW + kDnW) return;
   const ExpertSrc& s = a.s;
   const bool up = id < kUpW;
   const int x = up ? id : id - kUpW, lane = x & 31, w = (x >> 5) & 3, rest = x >> 7;
-  const int nsc = up ? kUpSC : kDnSC, sc = rest % nsc, pair = rest / nsc, g = lane >> 2, t = lane & 3;
+  const int nsc = up ? P::kUpSC : P::kDnSC, sc = rest % nsc, pair = rest / nsc, g = lane >> 2, t = lane & 3;
   const int kk = w >> 1, T = w & 1, kb = 32 * (2 * sc + kk);
   auto rowp = [&](int rr) -> const uint8_t* {
     if (up) {
@@ -310,7 +317,7 @@ __global__ void k_pack_codes(nvfp4::PackSrc a) {
   const uint8_t *r0 = rowp(g), *r8 = rowp(g + 8);
   const uint4 v = make_uint4(word(r0 + kb + 4 * t), word(r8 + kb + 4 * t), word(r0 + kb + 16 + 4 * t),
                              word(r8 + kb + 16 + 4 * t));
-  *reinterpret_cast<uint4*>(a.dst + (up ? kUC : kDC) + (size_t(pair) * nsc + sc) * 2048 + (w * 32 + lane) * 16) = v;
+  *reinterpret_cast<uint4*>(a.dst + (up ? L::kUC : L::kDC) + (size_t(pair) * nsc + sc) * 2048 + (w * 32 + lane) * 16) = v;
 }
 
 // ---- device decode --------------------------------------------------------------------------------------------------
@@ -334,4 +341,4 @@ __device__ __forceinline__ uint32_t patch(uint32_t wd, const uint4& sl, int w, i
 }
 }  // namespace cs
 
-}  // namespace glm53f::moe::nvfp4a4
+}  // namespace PLUS_NS::expert::nvfp4a4

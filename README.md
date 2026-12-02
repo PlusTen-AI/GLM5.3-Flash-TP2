@@ -23,7 +23,7 @@ two-rail RDMA between them. No quality is traded for speed.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 1.1.0 │
+│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 1.2.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            47.1 tok/s │
 │   code · JSON · counting (8K context)                            │    45.0 · 50.3 · 67.8 │
@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.2.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -333,7 +333,7 @@ NVDEC) and encoded by the vision tower on rank 0 before the prompt's chunks.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 70 numbered patches, one line each, 66 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 72 numbered patches, one line each, 67 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -347,8 +347,9 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
 | 670–684 | Grouped small projections, side chains, the MoE reduce-scatter by lane; the drafts of a round by a stopping rule |
 | 750–753 | Decode side streams; the MTP graph in two parts and its L2 prefetch |
-| 770, 772 | 12-bit copies of the small projections; small-step linears up to 64 rows (a common-layer kernel) |
+| 770, 772–773 | 12-bit copies of the small projections; small-step linears up to 64 rows (a common-layer kernel); another decode-linear PDL order (P773, off here) |
 | 801 | The MTP's NVFP4 draft head |
+| 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
 | 1014–1017, 1101 | FP8-block and MXFP8 prefill GEMM tiles and main loops, the shared expert's SwiGLU quantization inside the decode GEMM, the attention merge writing the output projection's quantized input |
 | 1200 | MoE W4A4: the compressed block scales read in the kernels |
 | 2015–2019 | Sparse attention: the absorbed query of all heads in prefill, warp-specialized prefill and decode kernels over the FP8 cache, the FP8 Q / P prefill producer |

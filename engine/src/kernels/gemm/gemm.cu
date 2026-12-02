@@ -13,6 +13,7 @@ GemmModel gemm_model() {
   m.pf_mx2 = patch::on(patch::gemm_pf_mx2);      // P1101
   m.pf_fb = patch::on(patch::gemm_pf_fb);        // P1014
   m.pf_fb2 = patch::on(patch::gemm_pf_fb2);      // P1016
+  m.tune = patch::on(patch::tune);                // P900
   return m;
 }
 
