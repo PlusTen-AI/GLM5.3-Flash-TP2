@@ -10,8 +10,9 @@ MIT License (server/proto/LICENSE.GLM, a copy of zai-org/GLM-5.3-Flash's LICENSE
 
 This product includes code ported from or written after:
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host staging region of the RDMA all-reduce
-    (engine/src/kernels/comm/rdma_ar.cu, P132), and the design of copy drafts (server/copy_draft.py; the design only,
-    no code).
+    (engine/src/kernels/comm/rdma_ar.cu, P132), the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
+    written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code).
   vLLM (https://github.com/vllm-project/vllm @ 1b9e16f), Apache License 2.0, Copyright the vLLM authors — the indexer's
     kpool Triton kernels (vllm/models/glm5next/nvidia/ops/kpool_compress.py), copied unchanged into
     engine/tests/test_indexer.py as the test's reference; server/chat.py's reasoning split, tool-call grammar and

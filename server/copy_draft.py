@@ -103,9 +103,10 @@ class Copier:
             raise ValueError(f"decode.copy_match must be ≥ {GRAM}, got {match}")
         self.wmax, self.match = rows - 1, match
         self.ix = {}  # slot index → Index
-        # host time (s) and counts: lookups that found nothing / something, prefill-chunk syncs (tests, logs)
+        # host time (s) and counts: lookups that found nothing / something, prefill-chunk syncs (tests, logs); copy
+        # rounds, those accepted whole, their verify rows and emitted tokens (/metrics)
         self.t = {"miss": 0.0, "hit": 0.0, "chunk": 0.0}
-        self.c = {"miss": 0, "hit": 0, "chunk": 0, "rounds": 0, "whole": 0}
+        self.c = {"miss": 0, "hit": 0, "chunk": 0, "rounds": 0, "whole": 0, "rows": 0, "tokens": 0}
 
     def index(self, slot):
         x = self.ix.get(slot.i)
@@ -147,6 +148,8 @@ class Copier:
         (The index takes the round's tokens now, so a later round without a copy only looks up.)"""
         st = r.cp
         self.c["rounds"] += 1
+        self.c["rows"] += k + 1
+        self.c["tokens"] += len(toks)
         self.index(r.slot).sync(r.slot.hist, SYNC_ROUND)
         if len(toks) == k + 1:  # accepted whole
             self.c["whole"] += 1

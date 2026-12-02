@@ -1,7 +1,7 @@
 // lanes.cc — prefill lanes and their sequence-parallel gathers (contract: lanes.h).
 #include "core/lanes.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 void Lanes::plan(int M, int want, int align) {
   b.clear();
@@ -11,9 +11,9 @@ void Lanes::plan(int M, int want, int align) {
   if (b.size() < 3) b.clear();
 }
 
-bool Lanes::even() const {
+bool Lanes::even(int world) const {
   for (int k = 0; k < n(); k++)
-    if (rows(k) % 2) return false;
+    if (rows(k) % world) return false;
   return true;
 }
 
@@ -29,7 +29,7 @@ int sp_gather(Comm& c, const Lanes& L, int k, int rank, std::initializer_list<st
               cudaStream_t s) {
   AgPiece pc[kAgMaxPieces];
   int np = 0;
-  const int h = L.half(k);
+  const int h = L.part(k, c.world());
   for (const auto& [buf, w] : parts) {
     uint8_t* b = static_cast<uint8_t*>(buf) + size_t(L.off(k)) * w;
     pc[np++] = AgPiece{b + size_t(rank) * h * w, b, w, w, 0, (long long)h * w, w};
@@ -37,4 +37,4 @@ int sp_gather(Comm& c, const Lanes& L, int k, int rank, std::initializer_list<st
   return c.all_gather_rows_async(pc, np, h, s);
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

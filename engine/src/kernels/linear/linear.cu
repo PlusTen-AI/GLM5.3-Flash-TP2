@@ -30,7 +30,7 @@
 #include "core/log.h"
 #include "model/patches.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 namespace cg = cooperative_groups;
 
 namespace {
@@ -337,7 +337,7 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
 #include "kernels/linear/linear_prefill.cuh"  // large-M path (big::forward)
 #include "kernels/linear/p004_gemm_tune.cuh"  // P004 gemm_tune: faster large-M path (p004::forward, same bits)
 #include "kernels/linear/p098_lin12_prefill.cuh"  // P098 lin12_prefill: large-M path over the 12-bit copy (same bits)
-#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small: small decode grids (same bits)
+#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P193 lin_small64: small decode grids (same bits)
 #include "kernels/linear/p670_lin_parts.cuh"  // P670 lin_split_pf: large-M K-split shapes / same-input parts (same bits)
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
@@ -415,7 +415,7 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
     if (M > kDecodeRows) qlog::fail("linear", "NVFP4 weights need M ≤ %d (M %d)", kDecodeRows, M);
     return dispatch<WMat::NVFP4, F32>(L, x, y, M, s);
   }
-  if (M <= 32 && patch::on(patch::lin_small)) {  // P115: small grids as one-warp CTAs (same bits)
+  if (M <= p114::max_rows() && patch::on(patch::lin_small)) {  // P115 (P193: ≤ 64 rows): one-warp CTAs (same bits)
     const Lin* Ls[1] = {&L};
     void* ys[1] = {y};
     if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1) < 4) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s);
@@ -655,4 +655,4 @@ void lin_p004_tile(int t) { p004::g_force = t; }
 void lin_p098_tile(int t) { p098::g_force = t; }
 void lin_p114_warps(int w) { p114::g_warps = w; }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

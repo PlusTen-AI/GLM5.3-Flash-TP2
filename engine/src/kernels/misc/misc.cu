@@ -5,7 +5,7 @@
 #include "kernels/misc/misc.h"
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 
-namespace glm53f {
+namespace PLUS_NS {
 namespace {
 
 constexpr int kT = 256;
@@ -109,6 +109,6 @@ void onehot_rows(float* q, int V, const int* tok, int n, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS
 
 #include "kernels/misc/p350_l2pf.cuh"

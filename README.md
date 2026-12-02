@@ -23,7 +23,7 @@ two-rail RDMA between them. No quality is traded for speed.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 0.1.5 │
+│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 1.0.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            47.1 tok/s │
 │   code · JSON · counting (8K context)                            │    45.0 · 50.3 · 67.8 │
@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 0.1.5** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -228,7 +228,8 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
 
 ## How it starts
 
-1. **Settings**: `serve.toml`, then `serve.local.toml`, then `G53_<SECTION>_<KEY>` variables, then `--set`.
+1. **Settings**: `serve.toml`, then `serve.model.toml`, then `serve.local.toml`, then `G53_<SECTION>_<KEY>` variables,
+   then `--set`.
 2. **The worker** gets the head's copy of the repo at the same path.
 3. **The link**: the route to `worker_addr` gives the interface, this node's address, the RDMA device and its RoCE v2
    GID; the port's other half is found on both nodes and used as a second rail.
@@ -266,21 +267,22 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
   and every 8,192 prefill tokens the state that cannot step back (the 34 KDA layers' recurrent state and short-conv
   history, the indexer's ring of the last raw keys: ~70 MiB a node) is kept in the pool — 128 checkpoints all slots
   share, least recently used first out. A prompt that leaves the history part-way (an agent that drops the last
-  reply's reasoning, an edited message, the same document with another question) restores the longest one at or below
-  the common prefix instead of reading it again; the same prompt sent again runs only its last row. A free slot takes
+  reply's reasoning, an edited message, the same document with another question) restores the longest one below the
+  common prefix instead of reading it again; the same prompt sent again runs only its last row. A free slot takes
   over a busy slot's checkpoint (the same long context sent again while it is still being answered) with the caches
   below it shared: nothing read or stored twice.
 - While either node's free memory is under `memory_floor_gib` (4), new requests wait and `/health` says so.
 
 ## Settings
 
-`serve.toml` holds every setting with its default and an explanation; put only what differs in `serve.local.toml`
-([serve.local.toml.example](serve.local.toml.example)).
+`serve.toml` holds every common setting with its default and an explanation, `serve.model.toml` this model's
+defaults; put only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.toml.example)).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cluster.worker` | **required** | The worker as ssh reaches it: `user@host` or a `~/.ssh/config` name |
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable; one address is enough (the second rail is found) |
+| `cluster.world` | `2` | Ranks; this model's engine runs on two (the common layer also runs a ring of more nodes) |
 | `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
 | `server.served_name` | `zai-org/GLM-5.3-Flash` | The model name in the API |
@@ -331,7 +333,7 @@ NVDEC) and encoded by the vision tower on rank 0 before the prompt's chunks.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 74 numbered patches, one line each, 68 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 75 numbered patches, one line each, 68 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -343,6 +345,7 @@ V-space merge of the attention partials) pass the reference gate instead.
 | 61–79 | Linears as programmatic dependents, prefill in lanes with async all-reduces, RDMA all-gathers |
 | 98–132 | Small-step linears, all-reduce planning, the KV pool, copy-engine staging |
 | 146–168 | Prefix checkpoints, copy drafts |
+| 193 | Small-step linears up to 64 rows (a common-layer kernel) |
 | 201–261 | Step CUDA graphs, verify lengths by cost, prefill lanes and sequence-parallel projections |
 | 350–383 | A paced L2 prefetch under the collectives, decode PDL, split step graphs |
 | 530–531 | Up to 16 sequences a step, more cached step graphs |
@@ -357,22 +360,27 @@ V-space merge of the attention partials) pass the reference gate instead.
 | 680–684 | MTP drafting: PDL, L2 prefetch, q rows on a side stream, a two-part graph, the drafts of a round by a stopping rule |
 | 710 | NVFP4 copies of the DFlash2 drafter's layers |
 
-Off by default (measured, not faster here, or a part not in use): 132, 230, 382, 600, 612, 710.
+Off by default (measured, not faster here, or a part not in use): 132, 193, 230, 382, 600, 612, 710.
 
 ## Layout
 
-- `engine/src` — the engine: `core` (weights, communication, the KV pool, the layer program and cache kinds), `model`
-  (the step as an op table, the MTP drafter, the vision tower, the csf scale decoder, `patches.def`),
-  `kernels/<family>` (gemm, moe, mla, indexer, kda, mhc, vision, dhead, dflash, glue, linear, comm, sample, misc).
-  Built at the first start of each machine.
+- `engine/src` — the engine: `core` (weights, communication, the KV pool, the layer program and cache kinds, the
+  engine interface), `model` (the step as an op table, the MTP drafter, the vision tower, the csf scale decoder,
+  `patches.def`), `kernels/<family>` (gemm, moe, mla, indexer, kda, mhc, vision, dhead, dflash, glue, linear, comm,
+  sample, misc). Built at the first start of each machine.
 - `engine/tests` — the gate, patch_check and the kernel tests (development).
 - `server` — the HTTP front, the scheduler (MTP and copy rounds, prefix checkpoints, admission by the pool), the
-  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `model.py` (the model's
-  server hooks), `chat.py` (efforts, the reasoning / tool-call parser on token ids, tool argument typing), `media.py`
-  (images and video), `proto/` (the chat template, its renderer with client text marked, the span tokenizer).
+  command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `chat.py` (the chat
+  front: efforts, detokenizing, the parser frame), `model.py` and `chat_model.py` (the model's server hooks; GLM's
+  reasoning / tool-call parser on token ids, tool argument typing), `media.py` (images and video), `proto/` (the chat
+  template, its renderer with client text marked, the span tokenizer).
 - `docker/Dockerfile` — the image; `tools/tensor_table.py` — the checkpoint's placement over the two ranks;
   `tools/ref/` — the reference forwards (text and vision).
-- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; [CHANGELOG.md](CHANGELOG.md).
+- `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; `docs/iface.md` — the engine
+  interface the server calls; [CHANGELOG.md](CHANGELOG.md).
+- The engine core, the `comm` / `linear` / `misc` / `sample` kernels, most of `server/`, `checks/` and `tools/` are a
+  common layer shared, file for file, with the other GB10 engines of this family; `plus.toml` holds this engine's names
+  (environment prefix, image, container, served name).
 
 ## Troubleshooting
 

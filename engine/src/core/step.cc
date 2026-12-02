@@ -9,7 +9,7 @@
 #include "core/log.h"
 #include "core/stage.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 // ---- side streams ------------------------------------------------------------------------------------------------
 void Sides::init(cudaStream_t main, int nevents) {
@@ -173,4 +173,4 @@ bool decode_path(int M, bool dec_kind, int small_rows, bool conc, int conc_rows)
   return (M <= small_rows || (conc && dec_kind && M <= conc_rows)) && !sync_mode();
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace glm53f {
+namespace PLUS_NS {
 
 struct ProfLine {
   std::string what;
@@ -26,4 +26,4 @@ void chk_stage(cudaStream_t s, const char* what, int line);  // the stage `what`
 void chk_begin(cudaStream_t s);                              // a step begins (mode 2: the clock starts)
 void chk_layer(int L);                                       // the layer named in a failure (−1: none)
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

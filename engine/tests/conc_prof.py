@@ -1,28 +1,34 @@
-"""conc_prof.py — step_prof.py --seqs (MODEL: GLM-5.3-Flash's concurrency profile): MTP draft rounds of B sequences at
-once, ms per round, per phase and per stage, and the verify step by width. Called from step_prof.py (its arguments):
-  G53_TREE=<t> G53_GPU_LOCK=1 tools/tp2.sh conc python3 engine/tests/step_prof.py --seqs 4 [--ctx 8192] [--reps 8]
-max(seqs) slots, each prefilled to --ctx (a filler rotated per slot — prompts.json's doc_long, else the reference
-prompt's ids — + one thinking + code request in the checkpoint's chat template), the first token and drafts drawn
-with the serving sampling (generation_config.json); then for each B:
-  [round]  the first B slots' rounds (spec_round: verify [last, 5 drafts] of every sequence in one step, accept, commit,
-           draft the next round): host wall median / mean, the phases (core/spec.h SpecStats, cudaEvents), tokens a
-           round a sequence, the emitted-length histogram, tok/s (all B sequences)
+"""conc_prof.py — step_prof.py --seqs: draft rounds of B sequences at once, ms per round, per phase and per stage, and
+the verify step by width. Called from step_prof.py (its arguments):
+  XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh conc python3 engine/tests/step_prof.py --seqs 1,4 [--ctx 8192] [--reps 8]
+      [--variants 'base=;x=-name'] [--staged-variant x]
+max(seqs) slots, each prefilled to --ctx (a filler rotated per slot — --prompts' doc_long — + one thinking + code
+request rendered by the server's own template path, server/chat.py), the first token and drafts drawn with the serving
+sampling (generation_config.json, as the server's defaults); then for each B:
+  [round]  the first B slots' rounds (spec_round: verify [last, drafts] of every sequence in one step, accept, commit,
+           draft the next round), per --variants entry: host wall median / mean, the phases (core/spec.h SpecStats,
+           cudaEvents), tokens a round a sequence, the emitted-length histogram, tok/s (all B sequences)
   [parts]  the same rounds with every stage synchronized (sync mode 2): verify parts by op, summed per stage of
-           tools/floor_model.py (STAGES / PARTS), and the drafting parts (the drafter's mtp.* stages)
+           tools/floor_model.py (STAGES / PARTS) when it exists, and the drafting parts (DRAFT_PREFIXES)
 then, for each B, after all rounds (the slots rewound to their histories, nothing committed):
-  [width]  a verify-kind step of B sequences × n rows (n = 1 … 6; R = B·n rows, all logits, the slots' generated tokens):
-           wall median of --reps, and its synchronized parts as a [parts] line labelled w<n> (tools/floor.py --prof reads
-           both kinds of [parts] lines: M = R / B)
+  [width]  a verify-kind step of B sequences × n rows (n = 1 … DRAFTS + 1; R = B·n rows, all logits, the slots'
+           generated tokens): wall median of --reps, and its synchronized parts as a [parts] line labelled w<n>
+           (tools/floor.py --prof reads both kinds of [parts] lines: M = R / B)
   [vcost]  serve.toml decode.verify_ms by total rows R (P230 VerifyCost): measured R, linear between them; draft_ms per B
-Rank 0 prints."""
+  [table]  one line per (B, variant)
+Content matters: a repeated prompt drafts far better than real text — the filler only sets the context, the request
+decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
+MODEL: server/model.py DRAFT_PREFIXES (the drafter's stage names), CHAT_THINKING (the request's thinking switch), the
+verify-kind step (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY, …): a step the
+engine schedules as a verify — P530). Engine calls: iface 1 (docs/iface.md)."""
 import collections
 import importlib.util
-import json
 import os
 import statistics
 import time
 
 import ext
+import iface  # (server/iface.py)
 import model as M  # (server/model.py: step_prof.py puts server/ on the path)
 import torch  # noqa: F401  (the extension needs torch loaded)
 
@@ -32,25 +38,29 @@ CODE = ("Write a Python function `monthly_report(path)` that reads a CSV file of
         "YYYY-MM-DD, account, amount) and returns, for every account, the total per month and the largest single "
         "transaction. Use type hints, skip and count malformed rows instead of failing, and add two short pytest "
         "tests.")
+# MODEL: server/model.py DRAFT_PREFIXES — the stage names (chk points) of the drafter's forward start with one of these
+DRAFT_PREFIXES = tuple(getattr(M, "DRAFT_PREFIXES", ("draft.",)))
+# MODEL: server/model.py CHAT_THINKING — the request's thinking decision (the template's top level when on)
+CHAT_THINKING = getattr(M, "CHAT_THINKING", True)
 
 
 def floor_block():
-    """MODEL: the stage names of step_prof's parts (tools/floor_model.py STAGES / PARTS)"""
-    spec = importlib.util.spec_from_file_location("floor_model", os.path.join(ROOT, "tools", "floor_model.py"))
+    """tools/floor_model.py (STAGES / PARTS: step_prof's part names → stages), or None"""
+    p = os.path.join(ROOT, "tools", "floor_model.py")
+    if not os.path.exists(p):
+        return None
+    spec = importlib.util.spec_from_file_location("floor_model", p)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
 
 
-def code_think(model_dir):
-    """the thinking + code request in the checkpoint's chat template (thinking always on), tokenizer.json ids"""
-    import jinja2
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
-    env = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
-    tmpl = env.from_string(open(os.path.join(model_dir, "chat_template.jinja"), encoding="utf-8").read())
-    text = tmpl.render(messages=[{"role": "user", "content": CODE}], add_generation_prompt=True)
-    return tok.encode(text, add_special_tokens=False).ids
+def request(model_dir):
+    """the thinking + code request as the server renders it (server/chat.py), and the serving sampling"""
+    from chat import Chat
+    ch = Chat(model_dir)
+    ids = ch.encode_chat(ch.render([{"role": "user", "content": CODE}], thinking=CHAT_THINKING))
+    return ids, ch.defaults
 
 
 def toggles(spec):
@@ -64,44 +74,41 @@ def toggles(spec):
 
 
 def main(a, say):
-    if getattr(a, "conc_ab", False):
-        raise SystemExit("--conc-ab: not in this engine (no concurrency patches yet)")
+    if not M.DRAFTS:
+        raise SystemExit("--seqs needs the drafter (server/model.py DRAFTS > 0)")
     mb = floor_block()
     seqs = [int(x) for x in a.seqs.split(",")]
     S = max(seqs)
-    NR = 1 + M.DRAFTS  # rows a sequence verifies a round
-    if not M.DRAFTS:
-        raise SystemExit("--seqs needs the drafter (server/model.py DRAFTS > 0)")
-    LR = max(NR * S, 64)  # server/main.py: max(slots × (block + 1), …)
+    NR = 1 + M.DRAFTS  # rows a sequence verifies a round at most
+    CH = a.chunk
+    LR = max(NR * S, 64)  # server/main.py: max(slots × (drafts + 1), …)
     E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(a.model, a.table, a.rank, a.head_ip, S, a.ctx + 4096, 4096, LR, a.port)
+    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR))
     m0 = E.mem_free()
-    for f in M.INIT_CALLS + ("draft_init",):  # MODEL: server/model.py
-        getattr(E, f)()
+    ext.after_init(E, M)  # MODEL: server/model.py INIT_CALLS, then draft_init(DRAFTER, draft_args)
     m1 = E.mem_free()
-    say(f"[mem] {S} slots, ctx {a.ctx + 4096}, logit_rows {LR} · MemFree GiB rank0/rank1 after load "
-        f"{m0[0]:.1f}/{m0[1]:.1f} · after draft_init {m1[0]:.1f}/{m1[1]:.1f}")
-    gen = json.load(open(os.path.join(a.model, "generation_config.json")))
-    T = float(gen.get("temperature", 1.0))
-    tk = int(gen.get("top_k", -1) or 0)
+    say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB rank0/rank1 after load "
+        f"{m0[0]:.1f}/{m0[1]:.1f} · after the init calls and draft_init {m1[0]:.1f}/{m1[1]:.1f}")
+    code, dflt = request(a.model)
+    T = float(dflt.get("temperature", 1.0))
+    tk = int(dflt.get("top_k", -1) or 0)
     tk = tk if tk > 0 else 0
-    tp = float(gen.get("top_p", 1.0))
-    code = code_think(a.model)
-    d = (json.load(open(a.prompts))["doc_long"] if os.path.exists(a.prompts)  # MODEL: GLM has no prompts.json:
-         else json.load(open("/work/dumps/ref/meta.json"))["prompt_ids"])  # the reference prompt (session 1)
+    tp = float(dflt.get("top_p", 1.0))
+    d, = ext.prompts(a.prompts, ("doc_long",))
     t0 = time.perf_counter()
     for b in range(S):  # each slot its own filler (doc_long rotated) + the thinking + code request
         r = (997 * b) % len(d)
         fill = (d[r:] + d[:r]) * (a.ctx // len(d) + 2)
-        ids = fill[:a.ctx - len(code)] + code
+        ids = fill[:max(0, a.ctx - len(code))] + code
+        n_all = len(ids)
         E.reset(b)
-        for c0 in range(0, a.ctx, 4096):
-            n = min(4096, a.ctx - c0)
-            if c0 + n < a.ctx:
-                E.fill(ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], [ids[c0 + n]])
+        for c0 in range(0, n_all, CH):
+            n = min(CH, n_all - c0)
+            if c0 + n < n_all:  # (as the server's prompt chunks: the token after it goes along)
+                E.fill(iface.PROMPT, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], [ids[c0 + n]])
             else:
-                E.step(ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False)
-        E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0)
+                E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
+        E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
     E.sync()
     m3 = E.mem_free()
     say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; request {len(code)} tokens) "
@@ -128,7 +135,7 @@ def main(a, say):
         ws = []
         for _ in range(n):
             t = time.perf_counter()
-            out = E.spec_round(sl, True)
+            out = E.spec_round(sl, True, [])
             ws.append((time.perf_counter() - t) * 1e3)
             for b, toks in zip(sl, out):
                 gen_toks[b].extend(toks)
@@ -140,21 +147,20 @@ def main(a, say):
         """prof rows → (verify parts, drafting parts) by name, ms per call"""
         v, dr = collections.OrderedDict(), collections.OrderedDict()
         for what, line, ms, cnt in sorted(pr, key=lambda x: x[1]):
-            g = dr if what.startswith("mtp.") else v
+            g = dr if what.startswith(DRAFT_PREFIXES) else v
             g[what] = g.get(what, 0.0) + ms / n
         return v, dr
 
-    def by_stage(v):
-        g = collections.OrderedDict((k, 0.0) for k in mb.STAGES)
-        g["other"] = 0.0
-        for k, ms in v.items():
-            g[mb.PARTS.get(k, "other")] += ms
-        return g
-
     def parts_line(B, lbl, rows, v):
-        g = by_stage(v)
-        return (f"[parts] B {B} {lbl} verify (synchronized, {rows:.1f} rows, sum {sum(v.values()):.2f} ms): " +
-                " · ".join(f"{k} {x:.2f}" for k, x in g.items() if x or k != "other") + " || " +
+        if mb is not None:
+            g = collections.OrderedDict((k, 0.0) for k in mb.STAGES)
+            g["other"] = 0.0
+            for k, ms in v.items():
+                g[mb.PARTS.get(k, "other")] += ms
+            grp = " · ".join(f"{k} {x:.2f}" for k, x in g.items() if x or k != "other")
+        else:
+            grp = "no tools/floor_model.py"
+        return (f"[parts] B {B} {lbl} verify (synchronized, {rows:.1f} rows, sum {sum(v.values()):.2f} ms): {grp} || " +
                 " · ".join(f"{k} {x:.3f}" for k, x in v.items()))
 
     def staged(sl, n):
@@ -204,6 +210,9 @@ def main(a, say):
             apply([])
     # verify-kind steps by width (after every round: the slots stay at their histories, nothing is committed)
     hs = [E.history(b) for b in range(S)]
+    # (the binding's verify(ids, pos, slot, seq_start) when it has one, else step(VERIFY): a step the engine schedules
+    # as a verify — P530)
+    vstep = E.verify if hasattr(E, "verify") else (lambda i, p, s, ss: E.step(iface.VERIFY, i, p, s, ss, True, []))
 
     def verify(slots, n):
         toks = [gen_toks[b][-NR:] if len(gen_toks[b]) >= NR else [1000 + 37 * b + j for j in range(NR)] for b in slots]
@@ -211,9 +220,8 @@ def main(a, say):
         def f():
             for b in slots:
                 E.set_history(b, hs[b])
-            E.step(sum((toks[i][:n] for i in range(len(slots))), []),
-                   sum((list(range(hs[b], hs[b] + n)) for b in slots), []), slots,
-                   [n * i for i in range(len(slots) + 1)], True, [], 0, True)
+            vstep(sum((toks[i][:n] for i in range(len(slots))), []),
+                  sum((list(range(hs[b], hs[b] + n)) for b in slots), []), slots, [n * i for i in range(len(slots) + 1)])
         return f
 
     def wall(f, n):

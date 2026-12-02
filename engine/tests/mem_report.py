@@ -17,15 +17,16 @@ state, workspaces) · after each of the model's init calls (server/model.py INIT
 the server calls it: a warm-up of the serving paths, then the pool takes min MemFree of both nodes − --reserve) · after
 one prefill chunk and one verify-shaped step, and (ctx > 78K) a chunk at position 70,000 (nothing should be allocated
 any more) · after close (the engine destroyed, torch's cached blocks released: should be back at "before init"). With
-P125 off (G53_PATCHES=-kv_pool): every slot's ctx positions at init, no pool point."""
+P125 off (XX_PATCHES=-kv_pool): every slot's ctx positions at init, no pool point."""
 import argparse
-import json
 import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(os.path.dirname(HERE)), "server")]
+import iface  # noqa: E402
 import model as M  # noqa: E402
+import names  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--live", action="store_true", help="measure the engine (else: the table estimate)")
@@ -33,7 +34,7 @@ ap.add_argument("--slots", type=int, default=4)
 ap.add_argument("--ctx", type=int, default=65536, help="tokens per request at most (P125: address ranges only)")
 ap.add_argument("--chunk", type=int, default=4096)
 ap.add_argument("--block", type=int, default=M.DRAFTS + 1, help="verify rows a slot (last + drafts): logit rows = slots × block")
-ap.add_argument("--model", default="/models/GLM-5.3-Flash-FP4-Local")
+ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="/work/results/ref/prompts.json")
 ap.add_argument("--reserve", type=float, default=15.0, help="GiB kept free (server.memory_free_gib)")
@@ -114,11 +115,14 @@ E = ext.load("engine", ext.engine_sources(), log=(a.log or "/tmp/build{r}.log").
              ldflags=ext.ENGINE_LDFLAGS)
 lr = a.slots * a.block
 pool = E.patch_on("kv_pool")
-E.init(a.model, a.table, a.rank, a.head_ip, a.slots, a.ctx, max(a.chunk, lr), lr, a.port, pool)
+E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, a.slots, a.ctx, max(a.chunk, lr), lr, pool=pool))
 point("after init")
-for f in M.INIT_CALLS + (("draft_init",) if M.DRAFTS else ()):  # MODEL: server/model.py
+for f in M.INIT_CALLS:  # MODEL: server/model.py (then draft_init, as ext.after_init and the server)
     getattr(E, f)()
     point(f"after {f}")
+if M.DRAFTS:
+    E.draft_init(M.DRAFTER, M.draft_args(None))
+    point("after draft_init")
 if pool:
     n = E.kv_pool_init(a.reserve, a.cap, True)
     point("after pool")
@@ -130,15 +134,16 @@ if pool:
     print(f"[mem] rank{a.rank} pool {n:,} chunks · {n * 2 / 1024:.2f} GiB · ≈ {n * 2**21 / per / 1e6:.2f}M tokens "
           f"({per:.0f} B a token) · one request ≤ {lo:,} tokens · free {E.kv_free():,} · MemFree "
           f"{prev['free'] / G:.2f} GiB vs reserve {a.reserve:g}", flush=True)
-base = json.load(open(a.prompts))["doc_long"]
+base, = ext.prompts(a.prompts, ("doc_long",))
 ids = (base * (a.chunk // len(base) + 2))[:a.chunk + a.block]
 E.reset(0)
-E.fill(ids[:a.chunk], list(range(a.chunk)), [0], [0, a.chunk])
-E.step(ids[a.chunk:a.chunk + a.block], list(range(a.chunk, a.chunk + a.block)), [0], [0, a.block], True)
+E.fill(iface.PROMPT, ids[:a.chunk], list(range(a.chunk)), [0], [0, a.chunk], [])
+E.step(iface.DECODE, ids[a.chunk:a.chunk + a.block], list(range(a.chunk, a.chunk + a.block)), [0], [0, a.block], True,
+       [])  # (a verify width's rows on the decode path, all logits)
 if a.ctx > 70000 + a.chunk:  # a chunk at position 70,000 too (long-context paths; slot 1, history set)
     E.reset(1)
     E.set_history(1, 70000)
-    E.fill(ids[:a.chunk], list(range(70000, 70000 + a.chunk)), [1], [0, a.chunk])
+    E.fill(iface.PROMPT, ids[:a.chunk], list(range(70000, 70000 + a.chunk)), [1], [0, a.chunk], [])
 point("after steps")
 if pool:
     print(f"[mem] rank{a.rank} slot 0 holds {E.kv_held(0):,} chunks ({a.chunk + a.block:,} tokens, need "

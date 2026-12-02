@@ -11,10 +11,11 @@
 #include <sstream>
 
 #include "core/log.h"
+#include "core/names.h"
 #include "core/stage.h"
 #include "model/patches.h"
 
-namespace glm53f {
+namespace PLUS_NS {
 
 // ---- CommP ----------------------------------------------------------------------------------------------------------
 int CommP::all_reduce(void* buf, size_t n, bool f32, cudaStream_t s, bool async) {
@@ -389,8 +390,8 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   const Lanes& Ln = *m.lanes;
   const int N = int(insts_.size()), nln = Ln.n(), rank = comm_ ? comm_->rank() : 0;
   const int world = comm_ ? comm_->world() : 1, K = nlayers() + 3;
-  const bool sp = m.sp && world == 2 && Ln.even();
-  // P673 whole_lanes: a kWhole op's all-reduce (the MoE's) issued lane by lane — a reduce-scatter like the lanes' when
+  const bool sp = m.sp && world >= 2 && Ln.even(world);
+  // P673 whole_lanes: a kWhole op's all-reduce (e.g. the experts' output) issued lane by lane — a reduce-scatter like the lanes' when
   // only SP ops read it — so each lane's next calls wait for that lane's rows only
   const bool whole_lanes = patch::on(patch::whole_lanes);
   // which ops run sequence parallel
@@ -461,8 +462,17 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
   std::vector<TEnt> out;
   int layer = -2;
   auto lane = [&](int k) { return Range{Ln.off(k), Ln.off(k) + Ln.rows(k)}; };
-  auto own = [&](int k) { return Range{int(Ln.own(k, rank)), int(Ln.own(k, rank)) + Ln.half(k)}; };
-  auto peer = [&](int k) { return Range{int(Ln.own(k, 1 - rank)), int(Ln.own(k, 1 - rank)) + Ln.half(k)}; };
+  auto own = [&](int k) {
+    return Range{int(Ln.own(k, rank, world)), int(Ln.own(k, rank, world)) + Ln.part(k, world)};
+  };
+  // the other ranks' SP rows of lane k: before and after this rank's (world 2: the peer's part, one range)
+  auto others = [&](int k) {
+    std::vector<Range> v;
+    const Range o = own(k), l = lane(k);
+    if (l.first < o.first) v.push_back(Range{l.first, o.first});
+    if (o.second < l.second) v.push_back(Range{o.second, l.second});
+    return v;
+  };
   auto joins = [&](int i, Range x, bool whole) {
     const Inst& in = insts_[i];
     std::set<int> js;
@@ -523,7 +533,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         }
       }
       it.push_back(It{It::kGather, i, lane(k).first, Ln.rows(k), k, 0, slot, si});
-      for (int b : set) out.push_back(TEnt{slot, bkey(b, insts_[i].layer), {own(k)}, {peer(k)}});
+      for (int b : set) out.push_back(TEnt{slot, bkey(b, insts_[i].layer), {own(k)}, others(k)});
     }
   };
   auto emit = [&](int i, int k) {
@@ -534,12 +544,16 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
         run(i, own(k), k, false);
       } else {
         bool split = sp && o.own_first && !o.causal;
-        if (split) {  // a gather of its reads outstanding on the peer's rows of this lane only
+        if (split) {  // a gather of its reads outstanding on the other ranks' rows of this lane only
           split = false;
           for (const TEnt& e : out)
-            if (has(in.rk, e.key) && hit(e.wr, peer(k)) && !hit(e.wr, own(k))) split = true;
+            for (const Range& r : others(k))
+              if (has(in.rk, e.key) && hit(e.wr, r) && !hit(e.wr, own(k))) split = true;
         }
-        if (split) run(i, own(k), k, false), run(i, peer(k), k, false);
+        if (split) {
+          run(i, own(k), k, false);
+          for (const Range& r : others(k)) run(i, r, k, false);
+        }
         else run(i, lane(k), k, false);
       }
     }
@@ -581,7 +595,7 @@ std::unique_ptr<Program::Plan> Program::build_lanes(int M, const PMode& m) {
 void Program::exec(const Plan& P, int part) {
   using It = Plan::Item;
   std::vector<int> tk(size_t(P.tickets), -1);
-  const int rank = comm_ ? comm_->rank() : 0;
+  const int rank = comm_ ? comm_->rank() : 0, world = comm_ ? comm_->world() : 1;
   const int p0 = part < 0 ? 0 : part, p1 = part < 0 ? int(P.parts.size()) : part + 1;
   for (int p = p0; p < p1; p++)
     for (const It& x : P.parts.at(p)) switch (x.k) {
@@ -603,7 +617,7 @@ void Program::exec(const Plan& P, int part) {
           if (o.coll.kind == PColl::kAllReduce) {
             const Buf& b = bufs_[o.coll.buf];
             uint8_t* q = static_cast<uint8_t*>(b.p) + size_t(x.r0) * b.row;
-            if (x.b) t = comm_->reduce_scatter(reinterpret_cast<bf16*>(q), size_t(x.n / 2) * b.row / 2, main_, async);
+            if (x.b) t = comm_->reduce_scatter(reinterpret_cast<bf16*>(q), size_t(x.n / world) * b.row / 2, main_, async);
             else t = comm_->all_reduce(q, size_t(x.n) * b.row / (o.coll.f32 ? 4 : 2), o.coll.f32, main_, async);
           } else if (o.coll.kind == PColl::kGather) {
             AgPiece pc[kAgMaxPieces];
@@ -620,7 +634,7 @@ void Program::exec(const Plan& P, int part) {
         case It::kGather: {
           AgPiece pc[kAgMaxPieces];
           int np = 0;
-          const int h = x.n / 2;
+          const int h = x.n / world;
           for (int b : P.sp[x.b]) {
             const Buf& B = bufs_[b];
             uint8_t* base = static_cast<uint8_t*>(B.p) + size_t(x.r0) * B.row;
@@ -717,11 +731,11 @@ Program::Count Program::count(const Plan& P) const {
 
 std::vector<int> Program::auto_cuts(int first, double grow) const {
   const int nl = nlayers();
-  if (const char* e = std::getenv("G53_GRAPH_SPLIT"); e && *e) return parse_cuts(e, nl);
+  if (const char* e = std::getenv(PLUS_ENV("GRAPH_SPLIT")); e && *e) return parse_cuts(e, nl);
   std::vector<int> c;
   double w = std::max(1, first);
   for (int L = int(w); L < nl; w *= std::max(1.0, grow), L += std::max(1, int(w))) c.push_back(L);
   return c;
 }
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

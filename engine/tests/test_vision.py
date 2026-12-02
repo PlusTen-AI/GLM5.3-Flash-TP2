@@ -150,7 +150,8 @@ def hook():
     sp = P.media.spans
     say(f"[vision] prompt {len(P)} rows · image {P.media.items[0].grid} → {sp[0].n} rows at {sp[0].row}")
     E = ext.load("engine", ext.engine_sources(), log=f"{WD}/engine-build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(MODEL, table(), a.rank, a.head_ip, 1, 4096, 4096, 64, a.port, False, False, 1)
+    import iface
+    E.init(iface.cfg(MODEL, table(), a.rank, 2, a.head_ip, a.port, 1, 4096, 4096, 64))
     E.vision_init()
 
     class Peer:  # rank 1 holds no tower: the same given rows, zeros in its partial
@@ -164,7 +165,7 @@ def hook():
             E.set_input_embeds(rows)
     E.set_taps(True)
     media.feed(E if R0 else Peer(), P.media, 0, len(P))
-    lg = E.step(list(P), list(range(len(P))), [0], [0, len(P)], False)
+    lg = E.step(iface.LAST, list(P), list(range(len(P))), [0], [0, len(P)], False, [])
     ok = True
     if R0:
         emb = E.taps()["embed"]
@@ -182,7 +183,7 @@ def hook():
         out.append(t)
         if t in ch.eos:
             break
-        lg = E.step([t], [pos], [0], [0, 1], False)
+        lg = E.step(iface.DECODE, [t], [pos], [0], [0, 1], False, [])
         t, pos = int(lg[0].argmax()), pos + 1
     say(f"[vision] greedy: {ch.decode(out)!r}")
     E.close()

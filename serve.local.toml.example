@@ -1,6 +1,7 @@
 # serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
-# Only what differs from serve.toml goes here; ./start.sh check tells you what is missing. serve.toml holds every
-# setting with its default and explanation; a value here wins over it (and G53_<SECTION>_<KEY> or --set wins over both).
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and G53_<SECTION>_<KEY> or
+# --set wins over all).
 
 [cluster]
 # Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
@@ -34,7 +35,7 @@ weights = "/home/user/models/GLM-5.3-Flash-FP4-Local"
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]
-# budget_low = 2048                 # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
+# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_budget wins
 # budget_high = 0
 # budget_max = 0
 # loop_guard = true                 # close a looping thinking once per reply

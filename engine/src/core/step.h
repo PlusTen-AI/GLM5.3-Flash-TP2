@@ -13,7 +13,7 @@
 #include "core/comm.h"
 #include "kernels/misc/misc.h"  // L2Range, l2_prefetch
 
-namespace glm53f {
+namespace PLUS_NS {
 
 // ---- side streams ------------------------------------------------------------------------------------------------
 // Work off the main chain: fork(t) — t waits for what main queued so far; mark(t, k) — event k at t's end; wait(k) —
@@ -128,4 +128,4 @@ class StepInputs {
 // at most conc_rows; never while stages synchronize (they time the main stream alone).
 bool decode_path(int M, bool dec_kind, int small_rows, bool conc, int conc_rows);
 
-}  // namespace glm53f
+}  // namespace PLUS_NS

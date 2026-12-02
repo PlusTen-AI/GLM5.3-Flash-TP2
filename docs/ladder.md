@@ -90,7 +90,8 @@ the patch was built, proved bitwise, measured, and left off.
 - prefill: 256 × 64 pair tiles, 3-stage cp.async, 2 CTAs/SM; the input rotation inside gate/up (−14 %); router tiles
   with cp.async ring (−28 %); combine in the down epilogue by ordered lock-free chains (one engine −5 %); evict-first
   stores for the routed y (−2.4 %). Dead: combine in epilogue where the slots finish far apart (no gain); L2 ring for
-  xd, one-pass rotation task, cluster sharing, 128-row items (all bitwise, all slower).
+  xd, one-pass rotation task, cluster sharing, 128-row items (all bitwise, all slower); persistent warp-specialized
+  down and gate / up (loader warp + stage ring + MMA warps: ×2.4 / ×1.1 slower — below).
 
 **Attention** — dense / sparse-selected (MLA + top-k list) / sliding window / compressed
 - decode: each chunk CTA requests its first two key tiles together, the fold as a PDL kernel reading all chunk
@@ -152,8 +153,13 @@ the patch was built, proved bitwise, measured, and left off.
 - Stop near the floor: within 20–25 % no patch (experts at 82–84 %, mixer boundary 1.06×, draft head 96–98 %).
 - Graph replay: a PDL kernel with two programmatic in-edges (main + side join) lost ordering on some replays → put
   a non-kernel node before such a join. Test cold-repeat determinism once per new join shape.
-- GB10: ~6 MB of dirty L2 lines stay at speed; NIC-registered memory is not kept in L2 across kernels; host profiler
-  counters (ncu) are blocked — measure with step markers.
+- GB10: ~6 MB of dirty L2 lines stay at speed; NIC-registered memory is not kept in L2 across kernels; profiler
+  counters (ncu) need root and profiling admin, which the dev containers (1000:1000) lack — count bytes with probes
+  (L2 / DRAM read and read-modify-write GB/s) and the kernel's own byte tally, time with step markers.
+- A byte / FLOP floor can overstate what an ordered-chain combine reaches: a prefill MoE down at 1.2× its DRAM floor
+  in a loader + MMA overlap ran 2.4× slower whole — the chain's dependent L2 round trips got 3–4× slower once the
+  stream saturated DRAM. Knock the stage out first (no chain, loader only, operands from L2) and build only what the
+  knockout leaves room for.
 
 ## Day 1 checklist (paste into each kernel brief)
 

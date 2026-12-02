@@ -1,6 +1,7 @@
 """Checks against a running server — no reference data needed, stdlib only (Python >= 3.8), any machine that reaches
-the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,media,needle]
+the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,thinking,needle]
                                             [--needle 1000000] [--key KEY]
+(the default --only adds media when the model takes images / video: server/model.py MEDIA)
 
   smoke     /v1/models · /health · chat (non-stream, greedy) · chat stream with thinking (reasoning_content / content
             split, usage chunk) · a next turn carrying the reply's reasoning · four at once · a closed stream stops the
@@ -11,12 +12,12 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,api,tools,t
   tools     OpenAI tools: tool_choice required / named (thinking on and off) / auto with typed arguments / none · a
             named tool that is not offered → 400 · streamed tool-call deltas · parallel_tool_calls false → one call
   thinking  the effort controls: thinking off by chat_template_kwargs {"enable_thinking": false}, reasoning_effort
-            none and THINK_OFF (the template's own variable, reasoning_effort, sent as none in its kwargs) ·
-            on by reasoning_effort low / medium (→ the template's high) / max and none named (reasoning tokens
-            shown) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
-  media     test media made here, sent as data: URLs: a 448×224 PNG with a code to read · a second image with another
-            code, the same question → its own code, the first image's rows not reused · a 6 s clip (224×224, 2 fps)
-            showing three digits in turn → the digits in order
+            none and THINK_OFF (MODEL: server/model.py, the template's own off forms) ·
+            on by reasoning_effort low / medium / max and none named (reasoning tokens shown: low / medium carry the
+            server's budgets) · a bad effort → 400 · include_reasoning false · thinking budgets · a loop prompt
+  media     (MODEL: only when the model takes images / video, server/model.py MEDIA) test media made here, sent as data: URLs: a 448×224
+            PNG with a code to read · a second image with another code, the same question → its own code, the first
+            image's rows not reused · a 6 s clip (224×224, 2 fps) showing three digits in turn → the digits in order
   exact     (only when named in --only) four prompts with seeds: sampled alone and alone again (a restored prefix) →
             the same text; greedy alone, all four at once, alone again → the same text (deterministic, batch-invariant)
   reuse     (only when named in --only: phase 1 keeps no prefix cache) a five-turn conversation over a ~6K-token
@@ -30,6 +31,7 @@ One line per case; exit code 1 if any case fails."""
 import argparse
 import base64
 import json
+import os
 import random
 import re
 import struct
@@ -40,9 +42,29 @@ import urllib.error
 import urllib.request
 import zlib
 
+# MODEL: the model's expectations, server/model.py (stdlib, no side effects; beside this folder in the repo):
+#   MEDIA: the media the model reads ("image", "video"); () = text only (the media case is then not in the default
+#     --only). IMAGE_ROWS: the prompt rows of the 448×224 test image (the model's processor) — "image 2" checks that
+#     reuse stops before them; 0 = not checked.
+#   THINK_OFF: the chat template's own ways to turn thinking off, as (case name, request fields), checked beside the
+#     common ones (enable_thinking false, reasoning_effort none) — e.g. ("kwargs reasoning_effort <off>",
+#     {"chat_template_kwargs": {"reasoning_effort": "<off>"}}).
+#   REUSE_SHORT: how many rows of the first turn's prompt a next turn (the reply sent back) may read again — 1 when the
+#     template renders the earlier reply otherwise than it was generated (P146's checkpoint before a prompt's last row),
+#     0 when it keeps the reply as generated (the history continues past the prompt's end).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
+try:
+    import model as _model
+except ImportError:  # (this file alone, outside the repo: the text-only defaults)
+    _model = None
+MEDIA = tuple(getattr(_model, "MEDIA", ()))
+IMAGE_ROWS = int(getattr(_model, "IMAGE_ROWS", 0))
+THINK_OFF = tuple(getattr(_model, "THINK_OFF", ()))
+REUSE_SHORT = int(getattr(_model, "REUSE_SHORT", 1))
+
 ap = argparse.ArgumentParser()
 ap.add_argument("url", nargs="?", default="http://127.0.0.1:8888/v1")
-ap.add_argument("--only", default="smoke,api,tools,thinking,media,needle")
+ap.add_argument("--only", default="smoke,api,tools,thinking," + ("media," if MEDIA else "") + "needle")
 ap.add_argument("--needle", default="1000000", help="prompt lengths in tokens (approximate; cut to the context)")
 ap.add_argument("--key", default=None, help="the server's API key (server.api_key); sent with every request")
 a = ap.parse_args()
@@ -53,11 +75,6 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "description":
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}},
          {"type": "function", "function": {"name": "add", "description": "Add two integers", "parameters": {
              "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}}}]
-# The chat template's own ways to turn thinking off, as (case name, request fields), checked beside the common ones
-# (enable_thinking false, reasoning_effort none). GLM-5.3's template has no off switch (its reasoning_effort is low /
-# high / max, anything else renders as max): the server's off is the closed think block, so the template's own variable
-# carrying none is the one more form.
-THINK_OFF = (("kwargs reasoning_effort none", {"chat_template_kwargs": {"reasoning_effort": "none"}}),)
 
 
 def say(ok, tag, msg):
@@ -175,18 +192,18 @@ def smoke():
         f"{usage and usage['completion_tokens']} tokens · "
         f"{(usage['completion_tokens'] if usage else 0) / max(dt - (first or 0), 1e-6):.1f} tok/s")
 
-    # the next turn sends the reply back with its reasoning: the template keeps it (clear_thinking false, its default)
-    # but strips the answer and the reply's reasoning comes back without its trailing whitespace, so the history may be
-    # left near the reply's end — reused: at least the first prompt (P146's prompt-end checkpoint)
+    # the next turn sends the reply back with its reasoning — reused: at least the first prompt but REUSE_SHORT rows
+    # (MODEL: a template that renders the earlier reply otherwise, e.g. with an empty think block, leaves the history at
+    # the first prompt's end: P146's checkpoint before its last row; one that keeps it: the prompt-end checkpoint)
     turn2 = b["messages"] + [{"role": "assistant", "content": content, "reasoning_content": reasoning},
                              {"role": "user", "content": "And 97?"}]
     t0 = time.time()
     u = chat(turn2, reasoning_effort="low", max_tokens=1)["usage"]
     cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     p1 = usage["prompt_tokens"] if usage else 0
-    say(u["prompt_tokens"] > 0 and p1 > 0 and cached >= p1, "next turn",
+    say(u["prompt_tokens"] > 0 and p1 > 0 and cached >= p1 - REUSE_SHORT, "next turn",
         f"prompt {u['prompt_tokens']} · reused {cached} ({100 * cached / max(u['prompt_tokens'], 1):.0f}%; needs ≥ the "
-        f"first turn's {p1}) · first token {time.time() - t0:.2f} s")
+        f"first turn's {p1}{f' − {REUSE_SHORT}' if REUSE_SHORT else ''}) · first token {time.time() - t0:.2f} s")
 
     res = [None] * 4
 
@@ -319,7 +336,8 @@ def tools():
         f"{args} · finish {j['choices'][0]['finish_reason'] if c == 200 else c}")
     # the next turn: the call sent back as generated (with its reasoning: with tools the template keeps it) + the tool's
     # result — the slot's history continues (reused: the first prompt + the reply but its end token), at least the
-    # first prompt (P146's prompt-end checkpoint) when the re-rendered reply is not token for token the generated one
+    # first prompt but REUSE_SHORT rows (P146's checkpoints) when the re-rendered reply is not token for token the
+    # generated one
     if c == 200 and m.get("tool_calls"):
         u1 = j["usage"]
         back = [{"role": "user", "content": "Add 2 and 40 using the tool."},
@@ -332,8 +350,8 @@ def tools():
         p1, n2 = u1["prompt_tokens"], u.get("prompt_tokens", 0)
         hist = p1 + u1["completion_tokens"] - 1
         where = "the whole history" if cached == hist else f"history {hist}, first prompt {p1}"
-        say(c2 == 200 and cached >= p1, "tool turn",
-            f"prompt {n2} · reused {cached} ({100 * cached / max(n2, 1):.0f}%; {where}) · needs ≥ {p1}")
+        say(c2 == 200 and cached >= p1 - REUSE_SHORT, "tool turn",
+            f"prompt {n2} · reused {cached} ({100 * cached / max(n2, 1):.0f}%; {where}) · needs ≥ {p1 - REUSE_SHORT}")
     c, j = ask([{"role": "user", "content": "Add 2 and 40 using the tool."}], tools=TOOLS, tool_choice="none",
                max_tokens=1500, seed=3)
     m = j["choices"][0]["message"] if c == 200 else {}
@@ -344,7 +362,7 @@ def tools():
         f"{c} {j.get('error', {}).get('message')}")
 
     # streaming: reasoning field, tool deltas, usage
-    # (effort high: at low the model may leave the thinking empty)
+    # (the template's default effort: at low the model may leave the thinking empty)
     b = body([{"role": "user", "content": "Add 5 and 6 with the tool."}], tools=TOOLS, reasoning_effort="high",
              stream_options={"include_usage": True}, max_tokens=1500)
     keys, fin, usage, tdel = set(), None, None, []
@@ -379,7 +397,7 @@ def tools():
 # ---- thinking -----------------------------------------------------------------------------------------------------
 def thinking():
     def think(content, **kw):
-        """A request with only what the case names (no effort named: the template's default, max)."""
+        """A request with only what the case names (no effort named: the template's default)."""
         b = {"model": MODEL, "messages": [{"role": "user", "content": content}], "max_tokens": 2000, "seed": 7}
         b.update(kw)
         c, j = call("/chat/completions", b)
@@ -429,8 +447,9 @@ def thinking():
 
 
 # ---- media --------------------------------------------------------------------------------------------------------
-# Test media made here: an RGB PNG, and an MP4 clip of H.264 Baseline whose every frame is an IDR picture of I_PCM
-# macroblocks (the samples as they are: no prediction, no transform — the simplest stream a decoder reads).
+# (MODEL: MEDIA — only when the model takes images / video.) Test media made here: an RGB PNG, and an MP4 clip of
+# H.264 Baseline whose every frame is an IDR picture of I_PCM macroblocks (the samples as they are: no prediction, no
+# transform — the simplest stream a decoder reads).
 GLYPHS = {"0": "01110 10001 10011 10101 11001 10001 01110", "1": "00100 01100 00100 00100 00100 00100 01110",
           "2": "01110 10001 00001 00010 00100 01000 11111", "3": "01110 10001 00001 00110 00001 10001 01110",
           "4": "00010 00110 01010 10010 11111 00010 00010", "5": "11111 10000 11110 00001 00001 10001 01110",
@@ -554,6 +573,10 @@ def clip(w, h, texts, fps=2, each=4, scale=20):
 
 
 def media():
+    if not MEDIA:
+        say(True, "media", "skipped: the model reads text only (MEDIA)")
+        return
+
     def look(part, question):
         t0 = time.time()
         c, j = ask([{"role": "user", "content": [part, {"type": "text", "text": question}]}], max_tokens=48,
@@ -564,16 +587,19 @@ def media():
             (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0), time.time() - t0
 
     q = "What is the code written in the image? Reply with the code only."
-    for k, code in enumerate(("4719", "2583")):
+    for k, code in enumerate(("4719", "2583") if "image" in MEDIA else ()):
         url = "data:image/png;base64," + base64.b64encode(png(448, 224, "CODE " + code)).decode()
         c, txt, n, cached, dt = look({"type": "image_url", "image_url": {"url": url}}, q)
         if not k:
             say(c == 200 and code in txt, "image",
                 f"448×224 PNG 'CODE {code}': {c} · {txt!r} · prompt {n} · {dt:.2f} s")
-        else:  # the same tokens but the image's 128 rows: reuse must stop before them (its prompt ends after them)
-            say(c == 200 and code in txt and "4719" not in txt and cached <= n - 128, "image 2",
-                f"'CODE {code}', the same question: {c} · {txt!r} · reused {cached} of {n} (≤ {n - 128}: not the first "
-                f"image's rows) · {dt:.2f} s")
+        else:  # the same tokens but the image's IMAGE_ROWS rows: reuse stops before them (its prompt ends after them)
+            lim = n - IMAGE_ROWS if IMAGE_ROWS else n
+            say(c == 200 and code in txt and "4719" not in txt and cached <= lim, "image 2",
+                f"'CODE {code}', the same question: {c} · {txt!r} · reused {cached} of {n}" +
+                (f" (≤ {lim}: not the first image's rows)" if IMAGE_ROWS else "") + f" · {dt:.2f} s")
+    if "video" not in MEDIA:
+        return
     digits = "386"
     mp4 = clip(224, 224, digits)
     url = "data:video/mp4;base64," + base64.b64encode(mp4).decode()
@@ -587,16 +613,20 @@ def media():
         f"{dt:.2f} s")
 
 
+
+
 # ---- exact --------------------------------------------------------------------------------------------------------
 def exact():
     """the same request gives the same text: sampled with a seed, alone and alone again (a cold read, then a restored
-    prefix); greedy, also four at once (batch-invariant). (Sampled at once differs by design: a lone sequence's rounds
-    draft by P684's rule, rounds of several a fixed 2 — the same distribution, other random draws.)"""
+    prefix); greedy, also four at once (batch-invariant). (Sampled at once is not compared: a drafter may draft a lone
+    sequence's rounds otherwise than rounds of several — e.g. a chain that stops by its own rule — the same
+    distribution, other random draws.)"""
     prompts = ["Describe a lighthouse at night in four sentences.", "List five uses of copper and explain one.",
                "Write a short dialogue between a cat and a clock.", "Explain why ice floats, step by step."]
 
     def run(i, out, **kw):
-        out[i] = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, seed=100 + i, **kw)["choices"][0]["message"]["content"]
+        r = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, seed=100 + i, **kw)
+        out[i] = r["choices"][0]["message"]["content"]
     for name, kw in (("sampled", {}), ("greedy", {"temperature": 0})):
         alone, together, again = [None] * 4, [None] * 4, [None] * 4
         for i in range(4):
@@ -608,8 +638,9 @@ def exact():
         for i in range(4):
             run(i, again, **kw)
         same = [alone[i] == again[i] and (not kw or alone[i] == together[i]) for i in range(4)]
-        say(all(same), "exact", f"{name}: 4 prompts × (alone, {'at once, ' if kw else ''}alone again): {sum(same)}/4 identical"
-                                + ("" if all(same) else f" · differs: {[i for i in range(4) if not same[i]]}"))
+        diff = [i for i in range(4) if not same[i]]
+        say(all(same), "exact", f"{name}: 4 prompts × (alone, {'at once, ' if kw else ''}alone again): {sum(same)}/4 "
+                                "identical" + (f" · differs: {diff}" if diff else ""))
 
 
 # ---- filler text --------------------------------------------------------------------------------------------------
@@ -674,8 +705,7 @@ def needle():
                 break
             k = int(k * n / got * 0.999)
         t0 = time.time()
-        # thinking off, yet at ~1M the model may reason in its reply before the codes (GLM: thinking is always on
-        # officially) — room for that
+        # thinking off, yet at ~1M a model may reason in its reply before the codes — room for that
         r = chat(msgs, max_tokens=1024, temperature=0)
         ans = r["choices"][0]["message"]["content"] or ""
         found = [code in ans for _, _, code in facts]
