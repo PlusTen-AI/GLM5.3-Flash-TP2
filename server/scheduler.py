@@ -458,7 +458,8 @@ class Scheduler:
         continues, or (P146) one's longest checkpoint at or below the common prefix of its history and the prompt
         (restored; a continuation wins a tie, then the slot idle longest); else a busy slot's longer such checkpoint,
         taken over by the free slot idle longest (emptied first; ckpt_share maps the busy slot's caches below it); else
-        that slot starts over (also when the pool has no chunks for a restore's or a share's copies). False: no free
+        that slot starts over (also when the pool has no chunks for a restore's or a share's copies — admitted again
+        for that — or, nothing running, cannot hold the request beside the checkpoint it would restore). False: no free
         slot yet (or no memory: kvguard); None: refused (it got its error). Image / video rows: the common prefix ends
         at the first feature run whose media differ (their placeholder ids are the same; each slot keeps its runs)."""
         free = [s for s in self.slots if s.req is None]
@@ -486,6 +487,12 @@ class Scheduler:
             best = min(free, key=lambda s: s.used)
         if self.kv is not None:
             ok = self.kv.admit(self, r, best, n, src, k)
+            if ok is False and n and not self.running and not self.kv.low:
+                # nothing runs that could give chunks back and what the slot keeps (its checkpoint restored) leaves no
+                # room: it starts over (the pool holds any request alone) instead of waiting forever
+                n = cont = 0
+                src = k = None
+                ok = self.kv.admit(self, r, best, 0)
             if not ok:
                 return ok
         r.cached = 0
@@ -498,6 +505,10 @@ class Scheduler:
                 best.media = {kk: v for kk, v in src.media.items() if kk < n}
                 self.ck_t[k] = time.time()
                 r.cached, r.reuse = n, f"shared from slot {src.i}"
+            else:  # (−1: no chunks for its copies — the slot is empty, r admitted for the shared part: again)
+                ok = self._readmit(r, best)
+                if not ok:
+                    return ok
         elif n:
             if self.eng.ckpt_restore(best.i, k) == n:
                 best.hist = best.hist[:n]
@@ -506,7 +517,10 @@ class Scheduler:
                     self._ck_gone(best, kk)
                 self.ck_t[k] = time.time()
                 r.cached, r.reuse = n, "via checkpoint"
-            else:
+            else:  # (−1: no chunks for its copies, nothing changed — r admitted for the kept part: again, from 0)
+                ok = self._readmit(r, best)
+                if not ok:
+                    return ok
                 self._reset(best)
         else:
             self._reset(best)
@@ -518,6 +532,11 @@ class Scheduler:
             self.eng.pen_begin(s.i, r.prompt[:r.n_prompt])
         r.state, r.t_place = "prefill", time.time()
         return True
+
+    def _readmit(self, r, s):
+        """A restore or share that found no chunks for its copies (−1): r was admitted for the positions it would have
+        kept — admitted again for slot s starting over (kvguard: False = wait, None = refused)."""
+        return True if self.kv is None else self.kv.admit(self, r, s, 0)
 
     def _reset(self, s):
         """slot s starts over (its caches and checkpoints back to the pool)"""
@@ -644,7 +663,8 @@ class Scheduler:
         end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
         if end1 and c1 - c0 >= 2:
             c1 = len(P) - 1
-        plan = min((d for d in r.ck_plan if c0 < d < c1), default=0)  # P146: a planned point inside: the fill ends there
+        # P146: a planned point inside the chunk or at its end: the fill ends there (a point is before the last row)
+        plan = min((d for d in r.ck_plan if c0 < d <= c1 and d < len(P) - 1), default=0)
         if plan:
             c1, end1 = plan, False
         n = c1 - c0

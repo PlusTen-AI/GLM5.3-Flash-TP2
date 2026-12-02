@@ -23,6 +23,7 @@
 // All-reduces bf16 (a two-rank sum is order-free). Every kernel is deterministic and batch-invariant; a step's kind
 // (decode / verify / draft source vs prefill chunk) is the caller's flag, never inferred from M.
 #pragma once
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -168,6 +169,7 @@ class Engine {
   std::string table() const { return prog_.table(); }
   // P125: the pool after the warm-up (free memory less reserve_gib) — chunks
   size_t kv_pool_init(double reserve_gib, double max_gib);
+  std::array<float, 2> mem_free_gib();  // [rank 0, rank 1] MemFree GiB (a collective: both ranks call it)
   size_t kv_free() const { return cache_->free_chunks(); }
   size_t kv_total() const { return cache_->total_chunks(); }
   size_t kv_held(int slot) const { return cache_->held(slot); }

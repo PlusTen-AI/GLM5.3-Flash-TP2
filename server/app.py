@@ -335,8 +335,9 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
     @app.post("/detokenize")
     async def detokenize(req: Request):
         try:
-            b = await req.json()
-            return {"prompt": chat.tok.decode([int(x) for x in b["tokens"]], skip_special_tokens=False)}
+            b = await parse(await req.body())
+            ids = [int(x) for x in b["tokens"]]
+            return {"prompt": await off(chat.tok.decode, ids, skip_special_tokens=False)}
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e))
 
@@ -496,7 +497,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
 
     @app.post("/v1/completions")
     async def completions(req: Request):
-        b = await req.json()
+        try:
+            b = await parse(await req.body())
+        except ValueError as e:
+            return err(400, f"invalid JSON body: {e}")
         try:
             p = b["prompt"]
             given = isinstance(p, list) and all(isinstance(x, int) for x in p)  # token ids already
@@ -531,7 +535,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0):
                     fin = "stop" if f == "abort" else f
         except EngineGone as e:
             return err(503, str(e))
-        out = chunk(chat.decode(ids), fin)
+        out = chunk(await off(chat.decode, ids), fin)
         out["usage"] = usage(r, len(ids))
         return out
 

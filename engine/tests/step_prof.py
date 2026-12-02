@@ -88,7 +88,7 @@ for f in M.INIT_CALLS + (("draft_init",) if DRAFTS else ()):  # MODEL: server/mo
     getattr(E, f)()
     mf.append((f, E.mem_free()))
 say("[mem] MemFree GiB rank0/rank1 · " + " · ".join(f"after {k} {v[0]:.1f}/{v[1]:.1f}" for k, v in mf))
-if a.pool >= 0:  # the server's pool (P125): min MemAvailable of both nodes − the reserve
+if a.pool >= 0:  # the server's pool (P125): min MemFree (+ its pool) of both nodes − the reserve
     tot = E.kv_pool_init(a.pool, 0.0, True)
     say(f"[mem] {a.slots} slots × {CTX} positions, KV pool with {a.pool} GiB kept free: {tot} chunks = "
         f"{tot * 2 / 1024:.2f} GiB a rank ≈ {tot * 2 ** 21 / (M.TOKEN_BYTES or 1.0) / 1e6:.2f}M tokens")

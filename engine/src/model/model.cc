@@ -32,6 +32,7 @@
 #include "model/model.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -60,13 +61,26 @@ T* dmalloc(size_t n) {
   return static_cast<T*>(p);
 }
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
-double mem_avail_gib() {
+double mem_free_local() {  // MemFree (GiB): GB10's CUDA allocations come from free pages only, not the page cache
   std::ifstream f("/proc/meminfo");
   std::string k, unit;
   long v = 0;
   while (f >> k >> v >> unit)
-    if (k == "MemAvailable:") return double(v) / (1 << 20);
+    if (k == "MemFree:") return double(v) / (1 << 20);
   return 0.0;
+}
+// [rank 0's v, rank 1's v]: one 4-byte all-gather on s (both ranks call it; the copies on s too — a legacy-stream copy
+// does not order with the non-blocking stream)
+std::array<float, 2> both_ranks(Comm& c, float v, cudaStream_t s) {
+  std::array<float, 2> h{v, v};
+  float* d = nullptr;
+  CUDA_CHECK(cudaMalloc(&d, 3 * sizeof(float)));
+  CUDA_CHECK(cudaMemcpyAsync(d + 2, &v, sizeof v, cudaMemcpyHostToDevice, s));
+  c.all_gather_f32(d + 2, d, 1, s);
+  CUDA_CHECK(cudaMemcpyAsync(h.data(), d, 2 * sizeof(float), cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  CUDA_CHECK(cudaFree(d));
+  return h;
 }
 // idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
 // bound only sizes the grid / workspace)
@@ -144,10 +158,11 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     idx_ws_bytes_ = std::max(dec, pf);
     k_idxws_ = cache_->workspace("idx_select", idx_ws_bytes_, 1, 1);
   }
-  if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room; kv_pool_init sizes it by the
-                // free memory (the server)
+  if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same choice on both ranks
+                // (the node with less free memory decides); kv_pool_init sizes it by the free memory (the server)
+    const auto f = both_ranks(*comm_, float(mem_free_local()), s_);
     size_t want = cache_->need(c_.ctx) * c_.slots + 16;
-    if (double(want) * 2 / 1024 > mem_avail_gib() - 20.0)
+    if (double(want) * 2 / 1024 > double(std::min(f[0], f[1])) - 20.0)
       want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 16;
     if (!pool_->resize(want)) qlog::fail("kv pool", "%zu chunks", want);
   }
@@ -683,25 +698,26 @@ long Engine::ckpt_share(int dst, int id) {
   hist_[dst] = q, hold_pos_[dst] = -1;
   drop_mrows(dst);
 #if GLM53F_MTP
-  if (mtp_) mtp_->reset(dst), mtp_->rewind(dst, q);
+  if (mtp_) mtp_->reset(dst, q);  // (its rows below q are the holder's: the next feed continues at q, no gap)
 #endif
   return q;
 }
 
+std::array<float, 2> Engine::mem_free_gib() { return both_ranks(*comm_, float(mem_free_local()), s_); }
+
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (!pool_) return 0;
-  float a = float(mem_avail_gib()), both[2] = {a, a};
-  float* d = dmalloc<float>(3);
-  CUDA_CHECK(cudaMemcpy(d + 2, &a, 4, cudaMemcpyHostToDevice));
-  comm_->all_gather_f32(d + 2, d, 1, s_);
-  CUDA_CHECK(cudaStreamSynchronize(s_));
-  CUDA_CHECK(cudaMemcpy(both, d, 8, cudaMemcpyDeviceToHost));
-  cudaFree(d);
-  double gib = std::min(both[0], both[1]) - reserve_gib + double(cache_->total_chunks()) * 2 / 1024;
+  // each rank's room for the caches: its MemFree + the pool it holds now; the smaller one decides on both ranks (the
+  // same numbers there), so both take the same chunk count whatever pool each started with
+  const auto f = both_ranks(*comm_, float(mem_free_local() + double(cache_->total_chunks()) * 2 / 1024), s_);
+  double gib = double(std::min(f[0], f[1])) - reserve_gib;
   if (max_gib > 0) gib = std::min(gib, max_gib);
   const size_t want = size_t(std::max(0.0, gib) * 512);
   if (!pool_->resize(std::max(want, cache_->total_chunks() - cache_->free_chunks())))
     qlog::warn("kv pool", "resize to %zu chunks refused", want);
+  qlog::ok("kv pool", "rank %d · %zu chunks · %.1f GiB (MemFree + pool: rank0 %.1f, rank1 %.1f GiB; %.0f GiB kept free%s)",
+           c_.rank, cache_->total_chunks(), double(cache_->total_chunks()) * 2 / 1024, f[0], f[1], reserve_gib,
+           max_gib > 0 ? ", capped" : "");
   return cache_->total_chunks();
 }
 

@@ -32,8 +32,9 @@
 //     prompt). A copy round's commit is the same.
 //   · the shared pieces (MtpShared): this rank's embed_tokens rows (vocab-parallel half), the lm_head half, the PComm,
 //     the stream. The caches: declare() before Caches::ready, bind() after; Caches::reserve of the target covers them
-//     (the drafter writes positions < q.pos only), reset(slot) when the slot starts over (with Caches::reset), rewind(slot,
-//     q) after a prefix checkpoint restore (its row q − 1 keeps the earlier continuation's next token: draft quality only).
+//     (the drafter writes positions < q.pos only), reset(slot) when the slot starts over (with Caches::reset), reset(slot,
+//     q) when it takes over another slot's checkpoint at q (Caches::ckpt_share), rewind(slot, q) after a prefix checkpoint
+//     restore (its row q − 1 keeps the earlier continuation's next token: draft quality only).
 //   · core/spec's Spec built with ndraft = MtpCfg::ndraft (spec.qs is [slots][ndraft][vocab]).
 //   · open (kernels/indexer): IdxCache addresses a slot's pages as slot · slot_pages · kIdxPage, but core/cache's pooled
 //     kinds (P125) give 2 MiB-chunk slot strides, not whole pages (8448 B) — bind() then keeps the drafter's indexer pool
@@ -143,8 +144,9 @@ class Mtp {
   // The drafts of every sequence at its anchor (q.last at q.pos): step 0 over rows[b] (or its held row), then the
   // chain. Writes q.drafts (q.conf cleared) and, temp > 0, spec.qd / spec.qs. seqs[b] ↔ rows[b] (same slot).
   void draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, const std::vector<MtpRows>& rows, Spec& spec);
-  // The slot starts over (with Caches::reset): held row dropped, draw nonce back to 0, positions forgotten.
-  void reset(int slot);
+  // The slot starts over (with Caches::reset): held row dropped, draw nonce back to 0, positions forgotten — or, q > 0,
+  // takes over another slot's checkpoint at q (Caches::ckpt_share: the drafter's rows below q are the holder's).
+  void reset(int slot, long q = 0);
   // A prefix checkpoint restored the slot to history q: the drafter's rows ≥ q are gone (a held row is dropped).
   void rewind(int slot, long q);
 

@@ -153,7 +153,7 @@ class Caches {
   // back first) → false: the pool has too few chunks (the buffer is then empty)
   bool ckpt_save(int slot, int id, long q, cudaStream_t s);
   // slot back to its checkpoint in buffer id → q, the slot's new history; −1: going back below a shared chunk needs
-  // copies the pool has no chunks for (nothing changed)
+  // copies the pool has no chunks for, with what the restore gives back first (nothing changed)
   long ckpt_restore(int slot, int id, long hist, cudaStream_t s);
   // empty slot dst (reset) continues from another slot's checkpoint in buffer id (its holder's history src_hist) → q;
   // −1: the pool has too few chunks for the copies (nothing changed)

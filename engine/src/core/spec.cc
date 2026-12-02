@@ -13,11 +13,14 @@
 namespace glm53f {
 
 namespace {
+// zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
+// streams: wait for it, so work issued later (qs_alloc's first use: the drafter's q rows) never races the zeroing.
 template <typename T>
 T* dmalloc(size_t n) {
   T* p = nullptr;
   CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
   CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaStreamSynchronize(nullptr));
   return p;
 }
 }  // namespace

@@ -2,6 +2,16 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.5 — 2026-12-02
+- server: a long session continued alone no longer waits forever when its own prefix checkpoints fill the KV pool — they give their chunks back after everything else (least recently used first, its newest last), and when nothing runs and the request does not fit beside the checkpoint it would restore, the slot starts over
+- server: a checkpoint restore or takeover that finds no chunks for its copies is admitted again as a start over (it went on with the restore's smaller reservation and could meet "KV pool full" while reading); the engine's restore counts what it gives back (the chunks past the checkpoint, the slot's later checkpoints) before it decides there is no room
+- server: a planned checkpoint point that falls on a prefill chunk's end is taken (it was skipped)
+- server: /v1/completions and /detokenize parse and decode off the event loop (a bad JSON body to /v1/completions is a 400)
+- engine: the KV pool is the same size on both ranks — the start pool chosen by the node with less free memory, kv_pool_init from each rank's MemFree + its pool (two different start pools gave two final ones: one rank's "KV pool full" while the other went on); the pool and the memory watch read MemFree, as `server.memory_free_gib` says (GB10's CUDA allocates from free pages, not the page cache)
+- engine: the drafter's buffers are zeroed before first use (the zeroing ran on the legacy stream, unordered with the first sampled round writing its q rows)
+- engine: a takeover (ckpt_share) leaves the MTP drafter at the checkpoint's position (each one logged an "[mtp] … (gap)" warning)
+- tools: test modules are rebuilt by their inputs' content (inputs.json beside each; rsync keeps the Mac's times, so an edit older than the last build was skipped); rank 0 stops after G53_BOOT_TIMEOUT_S (900 s) when rank 1 never connects, and after 300 s at the RDMA bootstrap, instead of waiting forever
+
 ## 0.1.4 — 2026-12-02
 - server: prefix checkpoints in one pool all slots share (128, least recently used out; never a slot's newest), kept also at the start of a prompt's last message and 1,024 tokens before its end — the same document with another question, or an edited last message, reads ~1K tokens again instead of up to 8K; a free slot takes over a busy slot's checkpoint with the caches below it mapped again (no copy, no second read)
 - server: /metrics' num_drafts counts the drafts each sequence verified from the engine's own count (spec_verified), not a Python copy of its rule
