@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.0 — 2026-12-04
+- vision: the tower's attention (bidirectional within each image and each video temporal group, 16 heads × 64) runs on the common layer's vision library (`engine/src/kernels/vision/vit.{h,cu}`, `vit::attn` with this tower's row layout as its shape) — this engine's kernel moved there with its shape constants as arguments, the same loads, MMAs and float operations in the same order; the copy in `kernels/vision/vision.cu` is gone. The same bits: the tower's output and every intermediate it taps, for an image and a two-group video in one call, bitwise 1.4.0's
+- server: a request's decoded images and clips (the patch bytes the tower reads, host memory that GB10 shares with the GPU) are let go once the prefill has fed all their rows — a video's after its last temporal group — instead of when the request ends; prefix reuse is unchanged (it compares the media by digest). New setting `server.max_media_tokens`: a request's image / video tokens at most, a 400 above it; 0, the default here, = no cap beyond the 64 images and 2 videos a request
+- memory: NCCL's 2 channels (1.4.0) now need P076 `rdma_gather` on as well as P001 `rdma_ar` — both on by default here, so unchanged; with P076 off NCCL keeps its default channels (its all-gathers' speed)
+- the common layer from `common-1.4.1` to `common-1.5.0` (the vision library, the media release and cap, the NCCL rule above): the same output — patch_check's golden stages bitwise (14 of 14); a server check passed (smoke, images and video)
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.0 — 2026-12-03
 - memory: NCCL sets up 2 channels instead of its default (up to 64) while P001 `rdma_ar` is on (the default): the all-reduces and the row gathers go over RDMA, and NCCL carries only the start's small gathers and an odd-sized all-gather. About 1.5 GiB a rank less pinned host, device and heap memory (measured with NCCL 2.30 on another engine of the same common layer), which the KV pool takes; the same sums and bytes. A `NCCL_MAX_NCHANNELS` already set wins
 - fix (server): a streamed reply's first chunk (the role chunk) goes out with the first generated token, as vLLM's, not before the prefill — a client that timed the first chunk read a time to first token of about 0 s; `bench_lite.py` read: a reply whose first token the parser hides gets its first token at its end (the bench's rule); `checks/server_check.py`: the model hook ANSWER_FRAME (default 0, as here)

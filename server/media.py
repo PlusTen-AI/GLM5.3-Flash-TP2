@@ -581,16 +581,18 @@ def fetch(url: str, cap: int, timeout: float, allow_private: bool = False) -> by
 # ----------------------------------------------------------------------------------------------------------- API
 @dataclass
 class Item:
-    """One image or video part, preprocessed."""
+    """One image or video part, preprocessed. The patch bytes are let go (patches = None, the common scheduler's
+    _release) once the prefill has fed all the item's rows — a video's after its last temporal group; kind, grid,
+    seconds and digest stay (prefix reuse), and tokens / group_tokens read the grid."""
     kind: str               # "image" | "video"
-    patches: np.ndarray     # uint8 [P, 1176], P = t·h·w
+    patches: np.ndarray     # uint8 [P, 1176], P = t·h·w; None once fed
     grid: tuple             # (t, h, w) in patches; a video's t = its temporal groups
     seconds: list           # video: one stamp a group; image: []
     digest: str             # sha256 over kind, grid and the patch bytes
 
     @property
     def tokens(self) -> int:
-        return self.patches.shape[0] // 4
+        return self.grid[0] * self.grid[1] * self.grid[2] // 4
 
     @property
     def group_tokens(self) -> int:
@@ -747,7 +749,10 @@ class Plan:
         return k
 
 
-_HELD = [None]  # (digest, group) whose embeddings the tower's out() holds (the engine's one buffer, all requests)
+# (digest, group) whose embeddings the tower's out() holds (the engine's one buffer, all requests). A group whose rows
+# run across a chunk boundary is encoded once: its item keeps its patches until its last row is fed (the scheduler's
+# _media_fed after this chunk), so a group another request's encode displaced in between is encoded again from them.
+_HELD = [None]
 
 
 def feed(eng, plan, c0, c1):
