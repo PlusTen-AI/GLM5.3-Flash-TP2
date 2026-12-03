@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.3.1 — 2026-12-03
+- the KV pool, the start's room check and the memory watch (the admission floor, `/health`, `/metrics`) go by MemAvailable, not MemFree: GB10's driver takes page cache back for CUDA memory (measured: 82.7 GiB allocated with 29.6 GiB free and 89.5 GiB cached), so page cache left by builds or other readers no longer shrinks the pool or stops a start; `/health` names the node memory `available_gib`
+- measured: the KV pool 10.5 GiB after a start with an empty page cache (8.5–10.2 GiB by MemFree); an answer right
+
 ## 1.3.0 — 2026-12-03
 - `cluster.weights_on` (new; default `both` = as before): `head` / `worker` keeps the checkpoint's weight files on that node only — the other node reads its half from it over the CX7 link while the engine loads (TCP on the CX7 address, `cluster.weights_port` 29651) and keeps only the small files (config, tokenizer, template). The same bytes land in memory (rank 1's 87.5 GiB compared byte for byte with its own copy); serving is the same. The node with the files keeps what it read in the page cache while the next 16 GiB are read (both ranks load layer by layer and much of what one reads the other reads too), so its disk is read about once and the start takes about as long as with a copy on each node. After loading the reader closes its connections and the node with the files drops their pages; nothing stays busy (idle CPU 0.5 % / 0.3 %)
 - measured (GLM, files on the worker): loading 36 → 36 s on the node that reads over the link and 35 → 37 s on the one with the files; the KV pool 9.7 GiB, within what the same start gives from run to run (8.5–10.2 GiB)
