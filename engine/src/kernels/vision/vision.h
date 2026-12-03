@@ -1,7 +1,8 @@
 // vision.h — GLM-5.3-Flash vision tower kernels (model/vision.cc runs them): the W4A16 NVFP4 / bf16 prefill GEMM with
-// bias / scale / SwiGLU epilogues, the bidirectional varlen attention (head 64), the q/k RMSNorm + 2-D RoPE, RMSNorm with
-// the residual add, LayerNorm + GELU, the pixel normalization, and the engine hook that puts given embeddings into a
-// step's embedding rows. The MXFP8 W8A8 attention projections run on kernels/gemm (kGemmMxfp8A8).
+// bias / scale / SwiGLU epilogues, the q/k RMSNorm + 2-D RoPE, RMSNorm with the residual add, LayerNorm + GELU, the pixel
+// normalization, and the engine hook that puts given embeddings into a step's embedding rows. The MXFP8 W8A8 attention
+// projections run on kernels/gemm (kGemmMxfp8A8), the bidirectional per-sequence attention (16 heads × 64) on the common
+// vision library (kernels/vision/vit.h vit::attn with kVitShape below: this kernel's former k_attn, the same bits).
 //
 // Behaviour = zai upstream vLLM @1b9e16f vllm/models/glm5next/common/multimodal.py (Glm5NextVisionTransformer); the
 // formats as the checkpoint labels them (config quantization_config: visual attn qkv / proj MXFP8 → W8A8, mlp + merger
@@ -13,8 +14,8 @@
 //              (e2m1 · 2^-126) · (s · 2^119) = w · 2^-7, α = 128 · weight_scale_2), bf16 w as stored (α = 1)
 //              epi: bf16 | SwiGLU with the clamp (SiluAndMulWithClamp, limit 10): g = bf16(v_g), u = bf16(v_u),
 //              y = bf16(bf16(silu(min(g, 10))) · clamp(u, ±10))
-//   vis_attn   per sequence (one image / one video temporal group), per head h of 16: o = softmax(q kᵀ / 8) v —
-//              S fp32, the online softmax fp32 (exp2), P bf16 for the PV MMA (FlashAttention-2's form), o = bf16(acc / l)
+//   attention  (vit::attn) per sequence (one image / one video temporal group), per head h of 16: o = softmax(q kᵀ / 8) v
+//              — S fp32, the online softmax fp32 (exp2), P bf16 for the PV MMA (FlashAttention-2's form), o = bf16(acc / l)
 //   vis_qk_rope   q, k per head (64): x̂ = x · rsqrt(mean(x²) + 1e-5) · w (fp32), then NeoX RoPE over all 64 dims
 //              (pairs i, i + 32; cos / sin bf16 from the table: dims 0–15 the patch row's frequencies, 16–31 its
 //              column's — upstream rot_pos_emb + fused_qk_norm_rope), one bf16 rounding
@@ -25,6 +26,7 @@
 #include <cstdint>
 
 #include "core/common.h"
+#include "kernels/vision/vit.h"
 
 namespace glm53f::vis {
 
@@ -61,11 +63,9 @@ void vlin_pack_bf16(int n, int k, int k_src, const uint16_t* src, uint8_t* w);
 // y [M][ldy] bf16 (glu: N/2 features), x [M][ldx] bf16 (ldx ≥ k, multiple of 8). M any.
 void vis_gemm(const VLin& L, const bf16* x, int ldx, int M, bf16* y, int ldy, int epi, cudaStream_t s);
 
-// ---- attention ------------------------------------------------------------------------------------------------------
-// qkv [P][3072] bf16 (q ‖ k ‖ v, head-major 64), o [P][1024]; tiles int4 [n] = {seq start row, seq rows, q0, 0}
-// (one per 64 query rows of a sequence, host-built by vis_attn_tiles).
-int vis_attn_tiles(const int* seq_rows, int nseq, int* tiles_host /* 4 × cap */, int cap);
-void vis_attn(const bf16* qkv, bf16* o, const int* tiles, int ntiles, cudaStream_t s);
+// ---- attention (the common library: vit::attn_tiles, vit::attn) ------------------------------------------------------
+// qkv [P][3072] bf16 (q ‖ k ‖ v, head-major 64), o [P][1024]: the tower's one GPU holds all 16 heads
+inline constexpr vit::AttnShape kVitShape{kHeads, 3 * kDim, kDim, 2 * kDim, kDim};
 
 // ---- small ops ------------------------------------------------------------------------------------------------------
 // cos / sin [kRopeMax][16] bf16 each: bf16(cos(fp32(t) · inv_freq_j)), inv_freq_j = 1 / 10000^(2j / 32) (fp32)

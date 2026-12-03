@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.4.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -330,7 +330,9 @@ encoded as text, so only the template's own markers are control tokens.
 **Images and video** come as `image_url` / `video_url` parts of user messages (data URLs, or http(s) URLs of public
 addresses), at most 64 images and 2 videos a request. They are prepared by the rules of Z.ai's serving frontend
 (smg's `llm-multimodal`: resize, patch layout, normalization, placeholders; video sampled at 2 fps, decoded on
-NVDEC) and encoded by the vision tower on rank 0 before the prompt's chunks.
+NVDEC) and encoded by the vision tower on rank 0 before the prompt's chunks. A request's decoded media are let go
+once the prefill has fed their rows. `server.max_media_tokens` caps a request's image / video tokens (0, the default:
+no cap beyond those limits).
 
 ## Engine patches
 

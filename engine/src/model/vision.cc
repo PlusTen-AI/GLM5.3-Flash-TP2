@@ -249,7 +249,7 @@ void Vision::encode(const uint8_t* patches, const std::vector<VisGrid>& g) {
               for (int mw = 0; mw < 2; mw++) pos[i++] = make_short2(short(2 * br + mh), short(2 * bc + mw));
   }
   std::vector<int> tiles(size_t(tiles_cap_) * 4);
-  const int nt = vis::vis_attn_tiles(seq.data(), int(seq.size()), tiles.data(), tiles_cap_);
+  const int nt = vit::attn_tiles(seq.data(), int(seq.size()), tiles.data(), tiles_cap_);
   CUDA_CHECK(cudaMemcpyAsync(d_patch_, patches, size_t(P) * vis::kPatch, cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos.data(), size_t(P) * sizeof(short2), cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d_tiles_, tiles.data(), size_t(nt) * 16, cudaMemcpyHostToDevice, s_));
@@ -272,7 +272,7 @@ void Vision::encode(const uint8_t* patches, const std::vector<VisGrid>& g) {
       gemm(kGemmPrefill, o, a, Pi, gws_, s_);
     }
     vis::vis_qk_rope(Q3_, Pi, b.qn, b.kn, d_pos_, cos_, sin_, s_);
-    vis::vis_attn(Q3_, N_, d_tiles_, nt, s_);
+    vit::attn(vis::kVitShape, Q3_, N_, d_tiles_, nt, s_);
     {
       GemmOut o;
       o.L = &b.proj, o.y = A, o.ldy = D, o.epi = kEpiAdd, o.e = b.proj_b, o.lde = 0;

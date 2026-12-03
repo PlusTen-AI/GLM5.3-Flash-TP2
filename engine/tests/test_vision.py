@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""test_vision.py — the vision tower (engine/src/model/vision.{h,cc}, kernels/vision) on rank 0's weights, one GPU.
+"""test_vision.py — the vision tower (engine/src/model/vision.{h,cc}, kernels/vision: vision.cu and the common vit.cu)
+on rank 0's weights, one GPU.
 
   python3 engine/tests/test_vision.py build   compile the binding only
   python3 engine/tests/test_vision.py check   one run of what decides:
@@ -32,8 +33,8 @@ WD = "/work/dev/vision" if os.path.isdir("/work/dev/vision") else "/tmp"
 TABLE = os.environ.get("G53_TABLE", f"{WD}/table.tsv")
 if os.path.isdir(f"{WD}/upstream"):  # upstream vLLM's multimodal.py copied beside the run (ref/ is not synced)
     os.environ.setdefault("G53_UPSTREAM", f"{WD}/upstream")
-SRC = ["src/model/vision.cc", "src/kernels/vision/vision.cu", "src/kernels/gemm/gemm.cu", "src/core/weights.cc",
-       "src/model/patches.cc"]
+SRC = ["src/model/vision.cc", "src/kernels/vision/vision.cu", "src/kernels/vision/vit.cu", "src/kernels/gemm/gemm.cu",
+       "src/core/weights.cc", "src/model/patches.cc"]
 BF = torch.bfloat16
 
 
