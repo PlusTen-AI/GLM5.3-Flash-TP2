@@ -61,12 +61,12 @@ T* dmalloc(size_t n) {
   return static_cast<T*>(p);
 }
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
-double mem_free_local() {  // MemFree (GiB): GB10's CUDA allocations come from free pages only, not the page cache
+double mem_free_local() {  // MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
   std::ifstream f("/proc/meminfo");
   std::string k, unit;
   long v = 0;
   while (f >> k >> v >> unit)
-    if (k == "MemFree:") return double(v) / (1 << 20);
+    if (k == "MemAvailable:") return double(v) / (1 << 20);
   return 0.0;
 }
 // [rank 0's v, rank 1's v]: one 4-byte all-gather on s (both ranks call it; the copies on s too — a legacy-stream copy
@@ -707,7 +707,7 @@ std::array<float, 2> Engine::mem_free_gib() { return both_ranks(*comm_, float(me
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (!pool_) return 0;
-  // each rank's room for the caches: its MemFree + the pool it holds now; the smaller one decides on both ranks (the
+  // each rank's room for the caches: its MemAvailable + the pool it holds now; the smaller one decides on both ranks (the
   // same numbers there), so both take the same chunk count whatever pool each started with
   const auto f = both_ranks(*comm_, float(mem_free_local() + double(cache_->total_chunks()) * 2 / 1024), s_);
   double gib = double(std::min(f[0], f[1])) - reserve_gib;
@@ -715,7 +715,7 @@ size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   const size_t want = size_t(std::max(0.0, gib) * 512);
   if (!pool_->resize(std::max(want, cache_->total_chunks() - cache_->free_chunks())))
     qlog::warn("kv pool", "resize to %zu chunks refused", want);
-  qlog::ok("kv pool", "rank %d · %zu chunks · %.1f GiB (MemFree + pool: rank0 %.1f, rank1 %.1f GiB; %.0f GiB kept free%s)",
+  qlog::ok("kv pool", "rank %d · %zu chunks · %.1f GiB (MemAvailable + pool: rank0 %.1f, rank1 %.1f GiB; %.0f GiB kept free%s)",
            c_.rank, cache_->total_chunks(), double(cache_->total_chunks()) * 2 / 1024, f[0], f[1], reserve_gib,
            max_gib > 0 ? ", capped" : "");
   return cache_->total_chunks();
