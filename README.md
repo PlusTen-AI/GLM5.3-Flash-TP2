@@ -197,7 +197,7 @@ Prefill by prompt length, from one cold read of a 994,868-token prompt (the serv
 - **Python ≥ 3.11** on both hosts (standard library only; nothing is installed on the hosts).
 - **The whole machine**: no other GPU process and ~100 GiB available on each Spark (`./start.sh check` says). Each
   rank holds ~87 GiB of weights (rank 0 also the vision tower); the KV pool takes the rest down to `memory_free_gib`.
-- **Disk**: the checkpoint (165 GiB) at the same path on both, and ~25 GB for the image on each.
+- **Disk**: the checkpoint (165 GiB) at the same path on both (or its weight files on one only: `cluster.weights_on`), and ~25 GB for the image on each.
 
 ## Quick start (on the head)
 
@@ -235,7 +235,7 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
    GID; the port's other half is found on both nodes and used as a second rail.
 4. **Image**: `glm53f-plus:<first 8 of the Dockerfile's sha256>` (NGC PyTorch 26.07, CUDA 13.3), built on the head
    when missing and sent to the worker (`docker save | load`), so both run the very same image. A tensor table is made
-   once per checkpoint; the checkpoint must be the same files on both nodes.
+   once per checkpoint; the checkpoint must be the same files on both nodes (with `cluster.weights_on`: its weight files on one).
 5. **Launch**: rank 1, then rank 0, as containers `glm53f-tp2-plus`. The first start on a machine compiles the engine
    into `<work>/cache`. Loading, the MTP drafter, the vision tower, a warm-up of the serving paths and the KV pool
    take ~1 min.
@@ -284,6 +284,7 @@ defaults; put only what differs in `serve.local.toml` ([serve.local.toml.example
 | `cluster.worker_addr` | the host of `worker` | The worker's address on the CX7 cable; one address is enough (the second rail is found) |
 | `cluster.world` | `2` | Ranks; this model's engine runs on two (the common layer also runs a ring of more nodes) |
 | `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
+| `cluster.weights_on` | `both` | Where the checkpoint's weight files are: `both` = a copy on each node; `head` / `worker` = on that node only — the other reads its half from it over the CX7 link while loading (`cluster.weights_port`, `29651`; the start takes longer, serving is the same) and keeps only the small files (config, tokenizer, template) |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
 | `server.served_name` | `zai-org/GLM-5.3-Flash` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time (1 … 16) |
@@ -389,7 +390,7 @@ Off by default (measured, not faster here, or a part not in use): 230, 750, 772,
 | `set ... in serve.local.toml` | `cluster.worker` or `paths.weights` is missing |
 | `ssh <worker> failed` | Key login from the head to the worker is needed (`ssh -o BatchMode=yes <worker> true`) |
 | `[link] ... are not on one subnet` | The CX7 addresses of a rail are on different subnets; check the cable and the addresses |
-| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both (`./start.sh download` copies them) |
+| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both (with `cluster.weights_on`: the weight files on that node, the small files on the other) (`./start.sh download` copies them) |
 | `rank N stopped — both ranks are down` | See the rank's log in `<work>/results/serve/` |
 | `not ready in 900 s` | Another process holds memory or the GPU; or raise `server.start_timeout` |
 | A request waits a long time | The KV pool is full of other requests' reservations, or memory is under `memory_floor_gib` (`/health` says which) |
