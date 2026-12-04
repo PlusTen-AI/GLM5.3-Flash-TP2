@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.1 — 2026-12-04
+- prefill after the first answer: P708 `rdma_replay_seq` (new, on) — the CUDA-graph cache counts the RDMA transport's calls each captured graph holds and adds them at every replay, so the host keeps the transport's call count and the copy-engine path of large all-reduces (P131 `rdma_ce`) stays on after the first decode graph is captured; before, a server's prefill fell back to the SM-kernel all-reduces for the rest of the process once its first answer had decoded. The same bytes and the same sums; measured (TP2, an 8192-row chunk after a capture, at position 0 / 8192): 2349.4 / 2404.4 → 2294.4 / 2321.5 ms, the time before any capture
+- the common layer from `common-1.5.0` to `common-1.5.1` (P708 only): the same output — with P708 on, off and before any capture, a prompt chunk's logits after a decode graph are bitwise identical
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.0 — 2026-12-04
 - vision: the tower's attention (bidirectional within each image and each video temporal group, 16 heads × 64) runs on the common layer's vision library (`engine/src/kernels/vision/vit.{h,cu}`, `vit::attn` with this tower's row layout as its shape) — this engine's kernel moved there with its shape constants as arguments, the same loads, MMAs and float operations in the same order; the copy in `kernels/vision/vision.cu` is gone. The same bits: the tower's output and every intermediate it taps, for an image and a two-group video in one call, bitwise 1.4.0's
 - server: a request's decoded images and clips (the patch bytes the tower reads, host memory that GB10 shares with the GPU) are let go once the prefill has fed all their rows — a video's after its last temporal group — instead of when the request ends; prefix reuse is unchanged (it compares the media by digest). New setting `server.max_media_tokens`: a request's image / video tokens at most, a 400 above it; 0, the default here, = no cap beyond the 64 images and 2 videos a request

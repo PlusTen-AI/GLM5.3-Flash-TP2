@@ -50,7 +50,7 @@ CHAT_THINKING = True
 PATCH_FIXED = {
     "rdma_ar": "init (core/comm: the transport chosen at start)",
     "ar_staging": "init (core/comm: the RDMA staging sized at start)",
-    "rdma_ce": "init in effect (kernels/comm/rdma_ar ce_ok: off for the process once a stream is captured)",
+    "rdma_ce": "init in effect without P708 (kernels/comm/rdma_ar ce_ok: off for the process once a stream is captured)",
     "kv_pool": "init (model.cc: the pool made at start)",
     "lin12_prefill": "load (the prefill linears' bf16 copy is not uploaded)",
     "lin12_dec": "load (weights_glm.cc: which projections get a 12-bit copy; P013 switches the reads)",
