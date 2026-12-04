@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -336,7 +336,7 @@ no cap beyond those limits).
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 72 numbered patches, one line each, 67 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 73 numbered patches, one line each, 68 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -349,6 +349,7 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, the KV pool, prefix checkpoints, copy drafts |
 | 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
 | 670–684 | Grouped small projections, side chains, the MoE reduce-scatter by lane; the drafts of a round by a stopping rule |
+| 708 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph |
 | 750–753 | Decode side streams; the MTP graph in two parts and its L2 prefetch |
 | 770, 772–773 | 12-bit copies of the small projections; small-step linears up to 64 rows (a common-layer kernel); another decode-linear PDL order (P773, off here) |
 | 801 | The MTP's NVFP4 draft head |
