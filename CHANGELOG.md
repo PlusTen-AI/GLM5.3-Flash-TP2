@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.2 — 2026-12-06
+- common: the latest common layer — engines are no longer pinned to a common version; outputs at the defaults unchanged
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.1 — 2026-12-04
 - prefill after the first answer: P708 `rdma_replay_seq` (new, on) — the CUDA-graph cache counts the RDMA transport's calls each captured graph holds and adds them at every replay, so the host keeps the transport's call count and the copy-engine path of large all-reduces (P131 `rdma_ce`) stays on after the first decode graph is captured; before, a server's prefill fell back to the SM-kernel all-reduces for the rest of the process once its first answer had decoded. The same bytes and the same sums; measured (TP2, an 8192-row chunk after a capture, at position 0 / 8192): 2349.4 / 2404.4 → 2294.4 / 2321.5 ms, the time before any capture
 - the common layer from `common-1.5.0` to `common-1.5.1` (P708 only): the same output — with P708 on, off and before any capture, a prompt chunk's logits after a decode graph are bitwise identical

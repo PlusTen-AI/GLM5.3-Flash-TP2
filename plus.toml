@@ -10,8 +10,11 @@ image = "glm53f-plus"               # image name: glm53f-plus:dev (development),
 container = "glm53f-tp2-plus"       # the server's container (the development server: glm53f-tp2-plus-dev)
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
-# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = "common-1.5.1"
+# with: "" = the tree's current common/ (every engine — common is a library); a plus tag only for a stopped engine
+common = ""
+# the plus tree only (tools/release.sh): the public GitHub repo and the ops folder's name
+repo = "PlusTen-AI/GLM5.3-Flash-TP2"
+folder = "GLM-5.3-Flash-Plus"
 # model files that replace a common file of the same path (each with its reason). None since iface 1: the tests, the
 # chat frame and server_check are common, the model's part is in its hooks (docs/iface.md §2).
 overrides = [
