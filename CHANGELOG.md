@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.9 — 2026-12-09
+- common: 8-bit prompt chunks setting (server.prefill_8bit int8 | fp8, server.prefill_attn_fp8; off unless an engine turns them on); /v1/completions streams the usage chunk; README number tables as markdown
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.8 — 2026-12-07
 - common: log lines: only the [tag] is colored; OK text is plain (warnings yellow and failures red as before)
 - image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
