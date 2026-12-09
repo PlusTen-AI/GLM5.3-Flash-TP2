@@ -21,21 +21,25 @@ two-rail RDMA between them. No quality is traded for speed.
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-```
-┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ GLM-5.3-Flash on 2x DGX Spark · 128K-token context               │            plus 1.2.0 │
-├──────────────────────────────────────────────────────────────────┼───────────────────────┤
-│ one agent writing                                                │            47.1 tok/s │
-│   code · JSON · counting (8K context)                            │    45.0 · 50.3 · 67.8 │
-│ four agents at once, total                                       │            84.8 tok/s │
-│   code · JSON · counting (8K context)                            │   83.0 · 90.2 · 116.3 │
-│ reading a 128K prompt                                            │  3,427 tok/s · 38.7 s │
-│ reading a 995K prompt                                            │   3,048 tok/s · 326 s │
-│ an agent's next turn at 995K (+6.5K new tokens)                  │  4.3 s to first token │
-│ context a request · in the shared KV pool (12 GiB kept free)     │            1M · ~3.2M │
-└──────────────────────────────────────────────────────────────────┴───────────────────────┘
-  effort max (the template's default) · default sampling (T 1.0, top_p 0.95) · seed 1 · weights FP4-Local
-```
+**Decode on 2x DGX Spark, tok/s** (plus 1.2.0 · effort max, the template's default · default sampling T 1.0,
+top_p 0.95 · seed 1 · weights FP4-Local)
+
+| | context | one agent | four agents at once, total |
+| --- | ---: | ---: | ---: |
+| writing | 128K | **47.1** | **84.8** |
+| code | 8K | 45.0 | 83.0 |
+| JSON | 8K | 50.3 | 90.2 |
+| counting | 8K | 67.8 | 116.3 |
+
+**Prompts** (plus 1.2.0 · weights FP4-Local)
+
+| | tok/s | first token |
+| --- | ---: | ---: |
+| reading a 128K prompt | **3,427** | 38.7 s |
+| reading a 995K prompt | 3,048 | 326 s |
+| an agent's next turn at 995K (+6.5K new tokens) | | **4.3 s** |
+
+Context: **1M** tokens a request · **~3.2M** in the shared KV pool (12 GiB kept free).
 
 ```sh
 git clone https://github.com/PlusTen-AI/GLM5.3-Flash-TP2.git && cd GLM5.3-Flash-TP2
@@ -47,7 +51,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.9** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -95,17 +99,16 @@ here it was slower than the checkpoint's MTP (more tokens a round, but every ext
 
 ## Weights
 
-```
-┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
-│ weights (NVIDIA, ModelOpt)            │  download │    experts · KDA · DSA │      as run │
-├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
-│ GLM-5.3-Flash-FP4-Local · 76348dd     │   165 GiB │    NVFP4 · MXFP8 · FP8 │ W4A4 · W8A8 │
-│ ablit (Piecrust) · 5c15d09            │ + 8.2 GiB │                   same │        same │
-└───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
-  routed experts NVFP4 W4A4 · KDA, dense MLP, lm_head MXFP8 W8A8 · DSA and shared experts FP8 128×128
-  blocks W8A8 · MTP experts NVFP4 W4A16 · the rest bf16 · the MTP drafter is in the checkpoint · ablit: 2 of its
-  42 files differ from the stock ones (the rest hardlinked from the stock folder)
-```
+**Weights** (NVIDIA, ModelOpt)
+
+| checkpoint | download | experts · KDA · DSA | as run |
+| --- | ---: | --- | --- |
+| GLM-5.3-Flash-FP4-Local · 76348dd | **165 GiB** | NVFP4 · MXFP8 · FP8 | W4A4 · W8A8 |
+| ablit (Piecrust) · 5c15d09 | + 8.2 GiB | same | same |
+
+Routed experts NVFP4 W4A4 · KDA, dense MLP, lm_head MXFP8 W8A8 · DSA and shared experts FP8 128×128 blocks W8A8 ·
+MTP experts NVFP4 W4A16 · the rest bf16 · the MTP drafter is in the checkpoint · ablit: 2 of its 42 files differ
+from the stock ones (the rest hardlinked from the stock folder).
 
 - [`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local) at `76348dd`, NVIDIA's
   ModelOpt quantization of [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash). The engine computes
@@ -127,43 +130,38 @@ weights FP4-Local. Decode is tokens written after the first over the writing tim
 
 The summary is at the top. In detail:
 
-```
-┌──────────────────────────────────────────────────┬─────────┬─────────┬─────────┬─────────┐
-│ 1 to 4 at once                                   │       1 │       2 │       3 │       4 │
-├──────────────────────────────────────────────────┼─────────┼─────────┼─────────┼─────────┤
-│ decode, total tok/s                              │    47.1 │    61.5 │    76.0 │    84.8 │
-│ prefill, total tok/s (cold 128K prompts)         │   3,427 │   3,358 │   3,360 │   3,368 │
-│ slowest first token                              │  38.7 s │  79.0 s │ 118.4 s │ 157.5 s │
-└──────────────────────────────────────────────────┴─────────┴─────────┴─────────┴─────────┘
-```
+**1 to 4 at once** (128K-token context · effort max · T 1.0, top_p 0.95 · seed 1)
 
-Decode depends on how predictable the text is (an 8K-token context, 2,048 tokens a stream; accepted = drafts the
-model kept):
+| | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: |
+| decode, total tok/s | **47.1** | 61.5 | 76.0 | **84.8** |
+| prefill, total tok/s (cold 128K prompts) | **3,427** | 3,358 | 3,360 | 3,368 |
+| slowest first token | 38.7 s | 79.0 s | 118.4 s | 157.5 s |
 
-```
-┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
-│ decode by item, tok/s                      │ 1 at once │ accepted │ 4 at once │ accepted │
-├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
-│ coding                                     │      45.0 │      62% │      83.0 │      74% │
-│ JSON                                       │      50.3 │      68% │      90.2 │      80% │
-│ reasoning                                  │      50.3 │      70% │      86.8 │      77% │
-│ summary                                    │      50.0 │      68% │      88.9 │      81% │
-│ prose                                      │      39.5 │      54% │      75.4 │      55% │
-│ prose (Korean)                             │      42.4 │      57% │      82.2 │      61% │
-│ counting                                   │      67.8 │      86% │     116.3 │      96% │
-└────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
-```
+Decode depends on how predictable the text is (accepted = drafts the model kept):
 
-Prefill by prompt length, from one cold read of a 994,868-token prompt (the server's `prefill_marks`):
+**Decode by item, tok/s** (8K-token context · 2,048 tokens a stream · effort max · T 1.0, top_p 0.95 · seed 1)
 
-```
-┌──────────────────────────────────┬───────┬────────┬────────┬─────────┬─────────┬─────────┐
-│ prefill by prompt length         │    8K │    32K │   128K │    256K │    512K │    995K │
-├──────────────────────────────────┼───────┼────────┼────────┼─────────┼─────────┼─────────┤
-│ first token                      │ 2.3 s │  9.5 s │ 38.5 s │  78.1 s │ 161.3 s │ 326.4 s │
-│ tok/s                            │ 3,511 │  3,460 │  3,401 │   3,358 │   3,251 │   3,048 │
-└──────────────────────────────────┴───────┴────────┴────────┴─────────┴─────────┴─────────┘
-```
+| | 1 at once | accepted | 4 at once | accepted |
+| --- | ---: | ---: | ---: | ---: |
+| coding | **45.0** | 62% | **83.0** | 74% |
+| JSON | 50.3 | 68% | 90.2 | 80% |
+| reasoning | 50.3 | 70% | 86.8 | 77% |
+| summary | 50.0 | 68% | 88.9 | 81% |
+| prose | 39.5 | 54% | 75.4 | 55% |
+| prose (Korean) | 42.4 | 57% | 82.2 | 61% |
+| counting | 67.8 | 86% | 116.3 | 96% |
+
+**Prefill by prompt length** (one cold read of a 994,868-token prompt · the server's `prefill_marks`)
+
+| prompt | first token | tok/s |
+| ---: | ---: | ---: |
+| 8K | 2.3 s | 3,511 |
+| 32K | 9.5 s | 3,460 |
+| 128K | **38.5 s** | **3,401** |
+| 256K | 78.1 s | 3,358 |
+| 512K | 161.3 s | 3,251 |
+| 995K | **326.4 s** | **3,048** |
 
 - Prompts are read one at a time in 8,192-row chunks (2.3 s each at the start of a prompt); requests that are decoding
   run a round between chunks.
@@ -252,13 +250,11 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - After the warm-up the pool takes what is left on the node with less of it, less `memory_free_gib`, at most
   `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the 4 slots.
 
-```
-┌──────────────────────────────┬────────────────┬────────────────────┬─────────────────────┐
-│ weights (memory_free_gib 12) │ KV pool a node │ tokens in the pool │ 1M requests at once │
-├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
-│ FP4-Local                    │       10.2 GiB │              ~3.2M │                   3 │
-└──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
-```
+**KV pool** (memory_free_gib 12)
+
+| weights | KV pool a node | tokens in the pool | 1M requests at once |
+| --- | ---: | ---: | ---: |
+| FP4-Local | 10.2 GiB | **~3.2M** | **3** |
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
