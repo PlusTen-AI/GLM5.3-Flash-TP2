@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.17 — 2026-12-12
+- common: a model can own ./start.sh download when its nodes hold one rank part each (hook download_rank); GEMM library format MXFP4 weights with FP8 activations (kGemmMx4A8) and the expert format file for it — other engines' kernels and output unchanged
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.16 — 2026-12-12
 - README: how prompts are read — prompts that arrive together take turns, one chunk each, so their first tokens come close together (the sentence said one at a time)
 - image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag)
