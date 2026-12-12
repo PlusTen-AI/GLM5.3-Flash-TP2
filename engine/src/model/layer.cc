@@ -536,7 +536,7 @@ void Engine::build_program() {
         Bufs& b = *b_;
         const bool t = tapping(c);
         moe::moe_route(W(c).experts, msc_, b.X + size_t(c.r0) * H, H, c.n, t ? b.IDS_T : nullptr, t ? b.WTS_T : nullptr,
-                       c.s);
+                       c.s, a16_);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
         if (patch::on(patch::moe_route_first)) v.push_back(L2Range{L_[L]->router, moe::kRouterBytes});
@@ -574,11 +574,11 @@ void Engine::build_program() {
         Bufs& b = *b_;
         const bool t = tapping(c);
         if (route_first())  // P2609: the routing ran before the shared expert (moe.route)
-          moe::moe_experts(W(c).experts, msc_, c.n, b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, c.s);
-        else
-          moe::moe_forward(W(c).experts, msc_, prefill_ ? moe::kPrefill : moe::kDec, b.X + size_t(c.r0) * H, H, c.n,
-                           b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, t ? b.IDS_T : nullptr,
-                           t ? b.WTS_T : nullptr, c.s);
+          moe::moe_experts(W(c).experts, msc_, c.n, b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, c.s, a16_);
+        else  // P4004: rows that are not prompt rows W4A16 (kDecA16, also under prefill kernels: forced tokens)
+          moe::moe_forward(W(c).experts, msc_, a16_ ? moe::kDecA16 : prefill_ ? moe::kPrefill : moe::kDec,
+                           b.X + size_t(c.r0) * H, H, c.n, b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H,
+                           t ? b.IDS_T : nullptr, t ? b.WTS_T : nullptr, c.s);
         if (t) {
           tap("moe.ids", c.layer, b.IDS_T, 32, {8}, c.r0, c.n, c.s);
           tap("moe.w", c.layer, b.WTS_T, 32, {8}, c.r0, c.n, c.s);

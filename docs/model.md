@@ -331,14 +331,56 @@ computes something different, and what the engine follows.
 | MLA KV cache | bf16 (`kv_cache_dtype` auto) | `fp8_ds_mla` required by b12x (`F:v1/attention/backends/mla/b12x_mla_sparse.py:1277-1282`) | `fp8_ds_mla` (Z.ai's Blackwell recipe, `--kv-cache-dtype fp8`): 512 e4m3 + 4 fp32 scales |
 | indexer scale | `amax · (1/448)` | `amax / 448` | upstream (differs only at exact power-of-two boundaries) |
 | indexer logits | `Σ_h w_h relu(q8·k8·sk)` (DeepGEMM) | `sk · Σ_h w_h relu(q8·k8)` (b12x) | same math; any fixed order |
-| NVFP4 expert activation scale | one `G₁`, one `G₂` per layer (max over experts; FlashInfer CUTLASS on sm12x) | per expert (b12x A4 prefill; W4A16 decode) | upstream: W4A4, one per layer |
+| NVFP4 expert activation scale | one `G₁`, one `G₂` per layer (max over experts; FlashInfer CUTLASS on sm12x) | NVIDIA's recipe (`FORCE_A16` + `W4A16_A4_PREFILL`): prompt rows A4 with one `G₁` per layer (= upstream's) and `G₂` per expert; every other row W4A16, no activation scale (below) | upstream: W4A4, one per layer; P4004 `moe_dec_a16` (off): the recipe's W4A16 for rows that are not prompt rows |
+| NVFP4 expert activation precision by row | W4A4 every row | W4A16 for decode / verify / padding rows, W4A4 for prompt-token rows only (the request's rows with `num_computed < prompt_len`); token count does not decide | W4A4 (default) · P4004: W4A16 for every step whose iface kind is not PROMPT / LAST |
 | MoE combine | FusedMoE kernel | b12x default `bf16(w·gs)` × bf16 store, atomic sum | `bf16(Σ_k w_k·bf16(y_k))` fp32 sum, fixed order |
 | projections | merged q/k/v/b/f_a/g_a GEMM; FP8/Quark MLA in bf16 | split GEMMs by format; ModelOpt formats | ModelOpt formats as the table above (exact dequant) |
+
+### NVFP4 W4A16 decode (NVIDIA's recipe for this checkpoint; engine P4004 `moe_dec_a16`)
+
+The NVIDIA card's serving recipe (`eugr/spark-vllm-docker` @ 622cb106 `glm-5.3-flash.yaml:47-48`) sets
+`VLLM_B12X_MOE_FP4_FORCE_A16=1` and `B12X_W4A16_A4_PREFILL=1`. What they select, in the fork @ 8244d1c4 and b12x @
+9873d7a3 (`B:` = `flashinfer/experimental/b12x/`):
+- `FORCE_A16`: the NVFP4-CSF MoE method runs `use_a16` (`F:model_executor/layers/quantization/nvfp4_csf.py:66`); the
+  experts' `input_scale` is not required (`:265-266`) and the quant config is `nvfp4_w4a16_moe_quant_config` with only
+  `g1_alphas` / `g2_alphas` = the per-expert `weight_scale_2` (`:363-375`; gate and up must be equal,
+  `F:…/utils/nvfp4_csf_utils.py:164-165`). The plan is `ActivationSpec(mode="a16")` with `a16_max_tokens = 0` when A4
+  prefill is on (`nvfp4_csf.py:346-356`); b12x replaces the A16 plan's activation scales by ones
+  (`B:moe/fused_moe/planning.py:496-502`).
+- `W4A16_A4_PREFILL`: b12x keeps the calibrated scales for an A4 prefill path (`B:moe/fused_moe/planning.py:467-495`):
+  the FC1 input scale shared, `amin` over experts of `1 / max(gate, up input_scale)` (= upstream's `G₁`), FC2's per
+  expert (`B:moe/fused_moe/README.md:14-20`). Which rows take it: the request's prompt rows — `build_moe_prefill_metadata`
+  marks, per request with `num_computed_tokens < prompt_len`, the scheduled rows up to the prompt's end
+  (`F:utils/b12x.py:332-356`); `get_b12x_a4_prefill_parts` splits the forward into A4 spans (those) and A16 spans (all
+  other rows; everything during CUDA-graph capture, i.e. decode / verify graphs: `:301-329`); the MoE applies it per span
+  (`F:model_executor/layers/fused_moe/b12x.py:846-852`). "Token count does not select hybrid precision"
+  (`B:moe/fused_moe/README.md:36-41`). The MTP drafter's experts run on their own backend (`moe_backend: humming`).
+
+A decode row's expert e on this rank (gate / up rows: this rank's inter half):
+
+```
+x   = the bf16 MoE input row, as is (no quantization; input_scale unused)
+W   = e2m1 · e4m3[n, k/16]   exact in bf16 (the csf-decoded scale bytes, the same stored weights as W4A4)
+g   = (x · W_gateᵀ) · ws2_e,  u = (x · W_upᵀ) · ws2_e        fp32 sums, ws2_e = weight_scale_2 (gate = up)
+h   = silu(min(g, 10)) · clamp(u, −10, 10) → bf16            (no NVFP4 h)
+y_e = (h · W_downᵀ) · ws2_down,e → bf16
+```
+
+b12x's own placement (information, not bits to mirror): the weights decode to bf16 as `e2m1 · 2^-126` × the scale
+lifted by `2^119`, the fp32 sum carries `2^-7` and the global scale is applied as `acc · (ws2 · 128)`
+(`B:moe/_shared/kernels/w4a16/kernel.py:2620-2623`, `prepare.py:395-408`); the FC1 output is stored bf16, the gate
+clamped above and the up to ±limit, `h = bf16(bf16(silu(g)) · bf16(u))` (`kernel.py:7077-7091, 8920-8945`); by default
+FC2 multiplies each routed row by `bf16(w · gs)` after its bf16 store (`kernel.py:283-289`). The engine (P4004,
+`kernels/moe` kDecA16) reads the stored W4A4 pair fragments a byte at a time into m16n8k16 bf16 fragments (exact,
+the same `2^-7` lift), rounds g and u to bf16, h once (`moe.h`), and keeps its fp32 FMA combine. Contradiction with the
+fork column above as it stood before 12-12: the recipe's A4 prefill shares the FC1 input scale (only FC2's is per
+expert), and its W4A16 decode has no activation scale at all — "per-expert scales" there are only the weights'.
 
 ## Reference dumps
 
 `tools/ref/glm53f_ref.py` (one GB10, full weights, formats as labelled — decoder experts W4A4, MTP experts W4A16,
-MXFP8 W8A8, FP8 block W8A8 — TP2 rounding emulated: rank partials rounded to bf16 before the sum) writes `<work>/dumps/ref/`: `meta.json` (prompt text and ids, generated ids, MTP drafts, notes), `pass00.safetensors`
+MXFP8 W8A8, FP8 block W8A8 — TP2 rounding emulated: rank partials rounded to bf16 before the sum; `--experts-decode
+a16`: the decode passes' decoder experts W4A16 as above, P4004's gate) writes `<work>/dumps/ref/`: `meta.json` (prompt text and ids, generated ids, MTP drafts, notes), `pass00.safetensors`
 (64-row prefill, positions 0–63) … `pass08.safetensors` (one decode row each, positions 64–71), `mtp.safetensors`.
 Keys per pass: `tokens`, `positions`, `embed`; per layer `L{n}.`: `attn.res` (streams in, [T,4,H]), `attn.post` [T,4],
 `attn.comb` [T,4,4] (comb[i][j]), `attn.in`, `attn.out` (after the all-reduce), `ffn.res`, `ffn.post`, `ffn.comb`,

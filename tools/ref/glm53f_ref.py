@@ -11,6 +11,8 @@ TP2 rounding is emulated (--tp 2): row-parallel partials and per-rank MoE sums a
 Dumps: <out>/meta.json, pass00.safetensors … passNN.safetensors, mtp.safetensors (keys: docs/model.md "Reference dumps").
 usage (dev container): python tools/ref/glm53f_ref.py [--weights /models/GLM-5.3-Flash-FP4-Local] [--out /work/dumps/ref]
        [--decode 8] [--tp 2] [--device cuda] [--layers 45] [--ids 1,2,3]   (--layers/--ids: smoke runs)
+       [--experts-decode a16]   (decode passes' decoder experts W4A16, NVIDIA's recipe; the engine's P4004 — its gate
+                                 run takes these dumps with G53_PATCHES=+moe_dec_a16)
 """
 import argparse
 import json
@@ -131,8 +133,9 @@ class Linear:
 
 
 class Ref:
-    def __init__(self, ck, dev, tp, nlayers, mix="engine"):
+    def __init__(self, ck, dev, tp, nlayers, mix="engine", dec_a16=False):
         self.ck, self.dev, self.tp, self.nlayers, self.mix = ck, dev, tp, nlayers, mix
+        self.dec_a16, self.decoding = dec_a16, False   # --experts-decode a16 · the pass is a decode pass
         tc = ck.cfg["text_config"]
         self.types = tc["layer_types"]
         self.mlp_types = tc["mlp_layer_types"]
@@ -432,7 +435,9 @@ class Ref:
         w = ws * (2.5 / ssum).unsqueeze(1)
         hi = 2048 // tp
         Y = torch.zeros(tp, T, 8, H, dtype=BF, device=self.dev)
-        w4a4 = L < 45                                    # decoder experts NVFP4 (W4A4); MTP experts W4A16_NVFP4
+        # decoder experts NVFP4 (W4A4); MTP experts W4A16_NVFP4; --experts-decode a16: the decoder experts of decode
+        # passes W4A16 too (NVIDIA's recipe: b12x W4A16 for every row but prompt rows — docs/model.md)
+        w4a4 = L < 45 and not (self.dec_a16 and self.decoding)
         if w4a4:
             a13, a2 = W["a13"].to(self.dev), W["a2"].to(self.dev)
             G1, G2 = 1.0 / a13, 1.0 / a2
@@ -495,6 +500,7 @@ class Ref:
         """decode: mixer policy of a decode/verify step (--mhc-mix engine: unrounded fp32 post sum; prefill and
         --mhc-mix bf16: the stored bf16 streams)."""
         g = self.globals()
+        self.decoding = decode
         e = g["embed"][tokens]
         D["tokens"], D["positions"], D["embed"] = tokens, pos, e
         R = e.unsqueeze(1).expand(-1, NS, -1).contiguous()
@@ -588,11 +594,15 @@ def main():
                     help="engine: decode steps mix from the unrounded fp32 post sum, prefill from bf16 R' (what "
                          "upstream's tilelang path does at M<=32 / M>32 for these passes); bf16: bf16 R' always")
     ap.add_argument("--ids", default="", help="comma token ids instead of the chat prompt (smoke runs)")
+    ap.add_argument("--experts-decode", choices=("a4", "a16"), default="a4",
+                    help="decoder experts in the decode passes: a4 = NVFP4 W4A4 as labelled (prefill too); a16 = W4A16 "
+                         "(bf16 x, no input_scale) as NVIDIA's recipe serves decode rows (engine P4004 moe_dec_a16); "
+                         "the prefill pass stays W4A4 either way")
     args = ap.parse_args()
     dev = torch.device(args.device)
     os.makedirs(args.out, exist_ok=True)
     ck = Ckpt(args.weights)
-    ref = Ref(ck, dev, args.tp, args.layers, args.mhc_mix)
+    ref = Ref(ck, dev, args.tp, args.layers, args.mhc_mix, args.experts_decode == "a16")
     tok = None
     if args.ids:
         ids, text = [int(t) for t in args.ids.split(",")], None
@@ -636,7 +646,7 @@ def main():
         D["share_tokens"] = share
         save_file(cpu(D), os.path.join(args.out, "mtp.safetensors"))
     meta = {"prompt": text, "prompt_ids": ids, "generated_ids": gen, "mtp_drafts": drafts, "tp": args.tp,
-            "mhc_mix": args.mhc_mix,
+            "mhc_mix": args.mhc_mix, "experts_decode": args.experts_decode,
             "layers": args.layers, "weights": args.weights, "notes": ref.notes,
             "passes": [f"pass{p:02d}.safetensors" for p in range(args.decode + 1)], "seconds": round(time.time() - t0)}
     json.dump(meta, open(os.path.join(args.out, "meta.json"), "w"), indent=1)

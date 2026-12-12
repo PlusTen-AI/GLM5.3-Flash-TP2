@@ -180,6 +180,10 @@ class Engine {
   // the tokens after each sequence's last row of the next step (optional: −1 / not given = not known yet — the drafter
   // holds the row, and the slot's next plain / prefill step writes it with its own first token) — consumed by step()
   std::vector<int> next_after;
+  // the iface kind of the next step's rows (core/iface.h kPrompt … kVerify; −1 = not given: a prefill step's rows are
+  // prompt rows, others are not) — set by the binding, consumed by step(). P4004 moe_dec_a16 runs the decoder experts
+  // W4A16 for every step whose rows are not prompt rows (kPrompt / kLast keep W4A4, whatever kernels the step uses).
+  int next_kind = -1;
   // vision hook (model/vision.h, agent vision): the next step's rows whose input embedding is given instead of the token
   // embedding (a prompt chunk's image / video rows). rows: step rows (0 ≤ r < M), emb: device bf16 [rows][4096] on the
   // rank that holds the tower, nullptr on the other (its partial is zero: the bf16 all-reduce gives the rows exactly).
@@ -294,6 +298,7 @@ class Engine {
   const bf16* vemb_ = nullptr;
   std::vector<int> vrows_;
   bool prefill_ = false, verify_ = false;
+  bool a16_ = false;  // P4004: this step's decoder experts W4A16 (moe::kDecA16; its rows are not prompt rows)
   std::vector<int> ids_, pos_, slot_, ss_, rslot_, lr_, npend_;
   std::vector<IdxSeq> iseq_, liseq_;
   std::vector<int> lss_;
