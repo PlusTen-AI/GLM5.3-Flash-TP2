@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -199,8 +199,9 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 | 512K | 161.3 s | 3,251 |
 | 995K | **326.4 s** | **3,048** |
 
-- Prompts are read one at a time in 8,192-row chunks (2.3 s each at the start of a prompt); requests that are decoding
-  run a round between chunks.
+- A prompt is read in 8,192-row chunks (2.3 s each at the start of a prompt), one chunk a step. Prompts that arrive
+  together take turns, one chunk each (the one served longest ago first), so their first tokens come close together
+  (four 128K prompts at once: 138–154 s each on 1.5.14); requests that are decoding run a round between chunks.
 - A conversation that continues at 995K tokens (+6,474 new tokens, 99% reused) gets its first token in 4.3 s (1.2.0).
 - The same prompt sent again gets its first token in ~0.05 s (only its last row runs again).
 

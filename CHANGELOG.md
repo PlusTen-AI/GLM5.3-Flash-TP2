@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.16 — 2026-12-12
+- README: how prompts are read — prompts that arrive together take turns, one chunk each, so their first tokens come close together (the sentence said one at a time)
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag)
+
 ## 1.5.15 — 2026-12-12
 - README: the 1.2.0 tables measured again on 1.5.14 with the same `server/bench_lite.py` method (two nodes, served defaults, sampled) — a 128K-token context: one stream 47.2 tok/s, four together 85.6, cold 128K prompts 3,414 tok/s (first token 38.4 s) and 3,398 with four at once; decode by item at 8K, one / four streams: JSON 52.4 / 96.2, reasoning 53.1 / 91.6, summary 54.6 / 92.8, prose (Korean) 41.9 / 83.2, counting 67.6 / 135.6; the tables' columns grouped by version. Documents only: the engine is 1.5.14's
 - image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag)
