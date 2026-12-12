@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.15 — 2026-12-12
+- README: the 1.2.0 tables measured again on 1.5.14 with the same `server/bench_lite.py` method (two nodes, served defaults, sampled) — a 128K-token context: one stream 47.2 tok/s, four together 85.6, cold 128K prompts 3,414 tok/s (first token 38.4 s) and 3,398 with four at once; decode by item at 8K, one / four streams: JSON 52.4 / 96.2, reasoning 53.1 / 91.6, summary 54.6 / 92.8, prose (Korean) 41.9 / 83.2, counting 67.6 / 135.6; the tables' columns grouped by version. Documents only: the engine is 1.5.14's
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag)
+
 ## 1.5.14 — 2026-12-12
 - decode at temperature 0, a request decoding alone: its drafts a round by the stopping rule sampled requests already had (1 … 5 drafts from the drafter's own probability of each draft) instead of a fixed 2 — patch 809 `spec_greedy`, on; the reply's tokens are identical, only the rows a round verifies change
 - decode at temperature 0, a request decoding alone: the DFlash2 block drafter (`incoai/GLM-5.3-Flash-DFlash2` @ `6cc6c48`, fetched by `./start.sh download`, 2.2 GiB; its layers run from 4-bit NVFP4 copies) is loaded beside the MTP and drafts the rounds a chooser gives it — 7 drafts from one forward, verified as far as the stopping rule keeps them; the chooser picks round by round from the request's own rounds (patches 3300 `dflash_w4`, 3301 `dflash2`, 3302 `draft_pick`, 3303 `dflash_rule` on; 3305 `draft_pick_sampled` off). Sampled requests and several requests at once draft with the MTP exactly as before; a node without the drafter's files starts with the MTP alone
