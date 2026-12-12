@@ -47,8 +47,12 @@ MSG_STARTS = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")  # t
 def prepare_message(m):
     """The template's own steps on an assistant message's content (its {% if m.reasoning_content is string %} /
     {% elif '</think>' in content %} split and content.strip()), done before marking (proto/render.py): a marked string
-    would hide its whitespace from strip() and its </think> split would cut through the marks."""
+    would hide its whitespace from strip() and its </think> split would cut through the marks. A list of text parts
+    (the template's content format "openai") is first joined as its visible_text joins it: nothing between."""
     c = m.get("content")
+    if m["role"] == "assistant" and isinstance(c, list):
+        c = "".join(p if isinstance(p, str) else p.get("text") or "" for p in c
+                    if isinstance(p, str) or isinstance(p, dict) and p.get("type") == "text")
     if m["role"] != "assistant" or not isinstance(c, str):
         return m
     m = dict(m)

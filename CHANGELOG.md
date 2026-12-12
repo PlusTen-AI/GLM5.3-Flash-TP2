@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.19 — 2026-12-12
+- chat: a message whose content is a list of text parts reaches the chat template as a list, as vLLM hands it to this template (content format "openai"), and the template joins the parts with nothing between — before, the server joined them with "\n" first; an assistant message's parts are joined the same way before its reasoning is split off (`server/chat_model.py`). Plain string messages render exactly as before
+- common: a chat template's content format ("openai" / "string") is detected from the template as vLLM does (`server/proto/render.py`); a model may name it (`chat_model.CONTENT_FORMAT`)
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.18 — 2026-12-12
 - decode: the decoder's routed experts run W4A16 for every row that is not a prompt row (decode, verify, forced tokens) — bf16 activations on the same stored 4-bit experts, the per-expert weight scale, no activation scale — as NVIDIA's serving recipe for this checkpoint does (`VLLM_B12X_MOE_FP4_FORCE_A16`, `B12X_W4A16_A4_PREFILL`); prompt chunks stay W4A4 bit for bit (patch 4004 `moe_dec_a16`, on). Higher activation precision than the label's A4 at the same speed: the MoE call 1 / 6 / 12 / 24 rows 0.314 / 1.396 / 2.584 / 4.373 → 0.311 / 1.394 / 2.581 / 4.362 ms; reference gate (decode rows W4A16) greedy tokens 9 / 9
 - image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
