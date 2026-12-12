@@ -22,26 +22,28 @@ and the DFlash2 block drafter beside it, two-rail RDMA between them. No quality 
 > stop and ask you. Agents: start there.
 
 <!-- NUMBERS: from server/bench_lite.py (the README's speed numbers come from it, nothing else): one pair, served
-     defaults; the plus 1.2.0 columns 2026-11-30, the plus 1.5.14 columns 2026-12-12. A new version adds a column and
-     keeps the earlier ones; a cell that was not measured stays empty. -->
+     defaults; the plus 1.2.0 columns 2026-11-30, the plus 1.5.14 columns the same measurement on 2026-12-12. Columns
+     are grouped by version (a version's columns together, the earlier version first); a new version adds its group
+     and keeps the earlier ones; a cell that was not measured on a version is not shown for it. -->
 **Decode on 2x DGX Spark, tok/s** (effort max, the template's default · default sampling T 1.0, top_p 0.95 · seed 1 ·
 weights FP4-Local · columns by engine version)
 
-| | one agent · 1.2.0 | one agent · 1.5.14 | four agents, total · 1.2.0 | four agents, total · 1.5.14 |
+| | 1.2.0 · one agent | 1.2.0 · four agents, total | 1.5.14 · one agent | 1.5.14 · four agents, total |
 | --- | ---: | ---: | ---: | ---: |
-| writing · 128K context | **47.1** | | **84.8** | |
-| code · 8K | 45.0 | **50.0** | 83.0 | **86.9** |
-| prose · 8K | 39.5 | **40.3** | 75.4 | **78.1** |
-| JSON · 8K | 50.3 | | 90.2 | |
-| counting · 8K | 67.8 | | 116.3 | |
+| writing · 128K context | **47.1** | **84.8** | **47.2** | **85.6** |
+| code · 8K | 45.0 | 83.0 | 50.0 | 86.9 |
+| prose · 8K | 39.5 | 75.4 | 40.3 | 78.1 |
+| JSON · 8K | 50.3 | 90.2 | 52.4 | 96.2 |
+| counting · 8K | 67.8 | 116.3 | 67.6 | 135.6 |
 
-**Prompts** (weights FP4-Local)
+**Prompts** (weights FP4-Local · rows by engine version)
 
 | | plus | tok/s | first token |
 | --- | --- | ---: | ---: |
 | reading a 128K prompt | 1.2.0 | **3,427** | 38.7 s |
 | reading a 995K prompt | 1.2.0 | 3,048 | 326 s |
 | an agent's next turn at 995K (+6.5K new tokens) | 1.2.0 | | **4.3 s** |
+| reading a 128K prompt | 1.5.14 | **3,414** | 38.4 s |
 | reading an 8K prompt (8,058 tokens, cold) | 1.5.14 | 2,833 | 2.84 s |
 | an agent's next turn at 14.5K (+6.5K new tokens) | 1.5.14 | | 2.96 s |
 
@@ -57,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -149,8 +151,9 @@ Measured on one pair (2026-11-30) with `server/bench_lite.py`: a 128K-token cont
 template, repeated), effort max (not sent: the template's
 default), default sampling (T 1.0, top_p 0.95), seed 1; served defaults (4 slots, MTP up to 5 drafts, copy drafts on),
 weights FP4-Local. Decode is tokens written after the first over the writing time. The 1.5.14 columns are the same
-script on 2026-12-12 (two nodes, the served defaults of 1.5.14): coding and prose at an 8K-token context, 2,048
-tokens a stream, one and four at once; one cold 8,058-token prompt and its next turn. These are sampled requests, which
+measurement with the same script on 2026-12-12 (two nodes, the served defaults of 1.5.14): the 128K-token context
+at one and four at once, every item at an 8K-token context, one cold 8,058-token prompt and its next turn. The read
+by prompt length up to 995K and the next turn at 995K are 1.2.0's only. These are sampled requests, which
 draft with the MTP; a request at temperature 0 decoding alone may also be drafted by the block drafter (above).
 
 The summary is at the top. In detail:
@@ -163,19 +166,27 @@ The summary is at the top. In detail:
 | prefill, total tok/s (cold 128K prompts) | **3,427** | 3,358 | 3,360 | 3,368 |
 | slowest first token | 38.7 s | 79.0 s | 118.4 s | 157.5 s |
 
+**1 and 4 at once** (plus 1.5.14 · 128K-token context · effort max · T 1.0, top_p 0.95 · seed 1)
+
+| | 1 | 4 |
+| --- | ---: | ---: |
+| decode, total tok/s | **47.2** | **85.6** |
+| prefill, total tok/s (cold 128K prompts) | **3,414** | 3,398 |
+| slowest first token | 38.4 s | 154.2 s |
+
 Decode depends on how predictable the text is (accepted = drafts the model kept):
 
 **Decode by item, tok/s · drafts accepted** (8K-token context · 2,048 tokens a stream · effort max · T 1.0, top_p 0.95 · seed 1)
 
-| | 1 at once · 1.2.0 | 1 at once · 1.5.14 | 4 at once · 1.2.0 | 4 at once · 1.5.14 |
+| | 1.2.0 · 1 at once | 1.2.0 · 4 at once | 1.5.14 · 1 at once | 1.5.14 · 4 at once |
 | --- | ---: | ---: | ---: | ---: |
-| coding | 45.0 · 62% | **50.0** · 68% | 83.0 · 74% | **86.9** · 73% |
-| JSON | 50.3 · 68% | | 90.2 · 80% | |
-| reasoning | 50.3 · 70% | | 86.8 · 77% | |
-| summary | 50.0 · 68% | | 88.9 · 81% | |
-| prose | 39.5 · 54% | **40.3** · 54% | 75.4 · 55% | **78.1** · 55% |
-| prose (Korean) | 42.4 · 57% | | 82.2 · 61% | |
-| counting | 67.8 · 86% | | 116.3 · 96% | |
+| coding | 45.0 · 62% | 83.0 · 74% | 50.0 · 68% | 86.9 · 73% |
+| JSON | 50.3 · 68% | 90.2 · 80% | 52.4 · 71% | 96.2 · 81% |
+| reasoning | 50.3 · 70% | 86.8 · 77% | 53.1 · 72% | 91.6 · 77% |
+| summary | 50.0 · 68% | 88.9 · 81% | 54.6 · 73% | 92.8 · 80% |
+| prose | 39.5 · 54% | 75.4 · 55% | 40.3 · 54% | 78.1 · 55% |
+| prose (Korean) | 42.4 · 57% | 82.2 · 61% | 41.9 · 54% | 83.2 · 58% |
+| counting | 67.8 · 86% | 116.3 · 96% | 67.6 · 84% | 135.6 · 97% |
 
 **Prefill by prompt length** (plus 1.2.0 · one cold read of a 994,868-token prompt · the server's `prefill_marks`)
 
@@ -190,7 +201,7 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 
 - Prompts are read one at a time in 8,192-row chunks (2.3 s each at the start of a prompt); requests that are decoding
   run a round between chunks.
-- A conversation that continues at 995K tokens (+6,474 new tokens, 99% reused) gets its first token in 4.3 s.
+- A conversation that continues at 995K tokens (+6,474 new tokens, 99% reused) gets its first token in 4.3 s (1.2.0).
 - The same prompt sent again gets its first token in ~0.05 s (only its last row runs again).
 
 ## What is checked
