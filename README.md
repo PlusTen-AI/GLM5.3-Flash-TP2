@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.19** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.20** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -201,7 +201,9 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 
 - A prompt is read in 8,192-row chunks (2.3 s each at the start of a prompt), one chunk a step. Prompts that arrive
   together take turns, one chunk each (the one served longest ago first), so their first tokens come close together
-  (four 128K prompts at once: 138–154 s each on 1.5.14); requests that are decoding run a round between chunks.
+  (four 128K prompts at once: 138–154 s each on 1.5.14), and the others whose rest fits in the chunk are read in the
+  same call (`server.prefill_pack`: their fills in one call, their last rows in one step, each prompt's bits as alone);
+  requests that are decoding run a round between chunks.
 - A conversation that continues at 995K tokens (+6,474 new tokens, 99% reused) gets its first token in 4.3 s (1.2.0).
 - The same prompt sent again gets its first token in ~0.05 s (only its last row runs again).
 
@@ -332,6 +334,7 @@ defaults; put only what differs in `serve.local.toml` ([serve.local.toml.example
 | `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `10`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
 | `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
+| `server.prefill_pack` | `true` | Prompts being read together share prefill calls: their fills in one call, their last rows in one step; each prompt's bits as alone |
 | `decode.draft` | `true` | Speculative decoding with the checkpoint's MTP layer and the block drafter (`false`: plain decoding, no drafter loaded) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `13`, `8` | Copy drafts for a request decoding alone; `copy_rows` 2 … 13 (the rows of one request a verify step can take back; more is refused at the start) |
 | `thinking.budget_low` / `_high` / `_max` | `0`, `0`, `0` | Thinking-token budget per template level (0 = none); a request's `thinking_budget` wins |
@@ -358,7 +361,7 @@ every prompt row, the arithmetic the decode path's logits use:
 N is at most 20. Such a request reads its prompt from position 0 (`cached_tokens` 0). `logprobs` without `echo` and
 the chat endpoint's `logprobs` fields get a 400.
 
-**Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). Turn it off with
+**Thinking.** On by default; the reasoning comes back as `reasoning`. Turn it off with
 `reasoning_effort: "none"` or `chat_template_kwargs: {"enable_thinking": false}`: the template has no off switch, so
 the server closes the generation prompt's `<think>` at once, with the empty `<think></think>` the template itself
 writes for a turn without reasoning. GLM's template has three reasoning levels (low, high, max); the effort names map
@@ -389,7 +392,7 @@ no cap beyond those limits).
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 84 numbered patches, one line each, 78 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 86 numbered patches, one line each, 79 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -402,7 +405,7 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, the KV pool, prefix checkpoints, copy drafts |
 | 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
 | 670–684, 809 | Grouped small projections, side chains, the MoE reduce-scatter by lane; the drafts of a round by a stopping rule, for requests at temperature 0 too (809; their tokens unchanged) |
-| 708 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph |
+| 708–709 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph; the ring's bulk calls (709, off: two nodes) |
 | 750–753 | Decode side streams; the MTP graph in two parts and its L2 prefetch |
 | 770, 772–773 | 12-bit copies of the small projections; small-step linears up to 64 rows (a common-layer kernel); another decode-linear PDL order (P773, off here) |
 | 801 | The MTP's NVFP4 draft head |
@@ -416,9 +419,9 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 2602, 2609, 2707–2708 | MoE W4A4: the prefill router with the activation quantization fused, the decode routing launched before the shared expert (2609), 128-row prefill tiles, grouped down inputs |
 | 3000–3001 | MTP drafting: PDL, q rows on a side stream |
 | 3300–3303, 3305 | The DFlash2 block drafter: NVFP4 copies of its layers (3300), loaded beside the MTP (3301), the drafter of a round chosen for a request at temperature 0 decoding alone (3302), its verify rows by the stopping rule (3303); sampled requests for the chooser too (3305, off) |
-| 4000–4001, 4004 | One gather a DSA layer, decode PDL of the glue kernels; the decoder experts W4A16 for every row that is not a prompt row, as NVIDIA's serving recipe for this checkpoint (4004: higher activation precision than the label's A4 at the same speed, checked by the reference gate) |
+| 4000–4001, 4004, 4006 | One gather a DSA layer, decode PDL of the glue kernels; the decoder experts W4A16 for every row that is not a prompt row, as NVIDIA's serving recipe for this checkpoint (4004: higher activation precision than the label's A4 at the same speed, checked by the reference gate); a prompt chunk without its last row's logits, which nothing reads (4006) |
 
-Off by default (measured, not faster here, or a part not in use): 230, 709, 750, 772, 773, 3305.
+Off by default (measured, not faster here, or a part not in use): 133, 230, 709, 750, 772, 773, 3305.
 
 ## Layout
 

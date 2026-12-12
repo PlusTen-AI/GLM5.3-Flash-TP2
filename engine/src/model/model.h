@@ -59,7 +59,7 @@ constexpr float kNormEps = 1e-5f;       // rms_norm_eps
 // — 16 positions less the 3 earlier members an open pool may still need (kernels/indexer/indexer.h IdxSeq: n ≤ 13).
 // A longer verify whose rows are not all kept overwrites those members' keys; the pool is then pooled from a rejected
 // row's key once it completes — a wrong pooled key, which shows once the context passes 2,048 tokens and the indexer
-// selects (found 12-12: a 16-row copy round that kept one row; results/runs/2026-12-12-glm53f-greedy/dfl/notes.md)
+// selects (found 12-12: a 16-row copy round that kept one row)
 constexpr int kMaxSeqRows = std::min(kKdaRecRows, kIdxRing - (kIdxPool - 1));
 static_assert(kMaxSeqRows == 13, "server/model.py VERIFY_ROWS and serve.model.toml copy_rows name this value");
 constexpr int kDecMaxRows = 128;        // a decode-kind step's rows (kernels' kDec limit)
@@ -135,6 +135,9 @@ class Engine {
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
   size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
+  // the binding (a LAST step split by kernels, docs/iface.md §1.3): the step's logit rows [R][kVocab] given whole
+  // (device fp32, R ≤ logit_rows) — what step_logits() / logit_rows_last() return until the next step
+  void put_logits(const float* rows, int R);
 
   // ---- the drafter (model/mtp.h): what it reads from the target ---------------------------------------------------
   // h = the final-norm rows of the last step [M][4096] bf16 (every row of the step); after a prefill / plain step the
@@ -184,6 +187,9 @@ class Engine {
   // prompt rows, others are not) — set by the binding, consumed by step(). P4004 moe_dec_a16 runs the decoder experts
   // W4A16 for every step whose rows are not prompt rows (kPrompt / kLast keep W4A4, whatever kernels the step uses).
   int next_kind = -1;
+  // P4006 fill_nologits: the next step has no logit rows (the binding's fill — iface: a step without logits); its
+  // head.lm (the lm_head over each sequence's last row and the rows' all-gather) does not run. Consumed by step().
+  bool no_logits = false;
   // vision hook (model/vision.h, agent vision): the next step's rows whose input embedding is given instead of the token
   // embedding (a prompt chunk's image / video rows). rows: step rows (0 ≤ r < M), emb: device bf16 [rows][4096] on the
   // rank that holds the tower, nullptr on the other (its partial is zero: the bf16 all-reduce gives the rows exactly).

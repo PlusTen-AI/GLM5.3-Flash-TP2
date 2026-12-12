@@ -91,8 +91,10 @@ and its verify records, ~38 MiB.
 ## Scheduler (`server/scheduler.py`)
 
 - Slots (`server.slots`, 1 … 16): each running request holds one; prompts are read in `server.chunk`-row prefill
-  chunks (optionally in `decode_chunk` pieces between decode rounds), one prompt at a time; a prompt's images run
-  through the tower before the chunk that holds them.
+  chunks (optionally in `decode_chunk` pieces between decode rounds); prompts read together share a call
+  (`server.prefill_pack`: the fills of several sequences in one step, their last rows in one step that runs each
+  sequence's rows on the kernels it gets alone); a prompt's images run through the tower before the chunk that holds
+  them.
 - Decode is a speculative round over every decoding sequence: the drafts for each (made at the end of the previous
   round) are verified in one target step, the accepted tokens plus the target's own next one are emitted, the caches
   roll back to the accepted length, and the next drafts are made. Greedy requests get plain decoding's tokens, sampled

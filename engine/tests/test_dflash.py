@@ -46,7 +46,7 @@ ap.add_argument("--mtp-nd", type=int, default=0, help="speed: the MTP's drafts a
 a = ap.parse_args()
 R0 = a.rank == 0
 EOS = (154820, 154827, 154829)
-PROMPT = (  # results/runs/2026-11-30-session2/serve/accept.py (serve's acceptance run)
+PROMPT = (  # the server's acceptance run (2026-11-30)
     "Write a complete, single-file Python 3.11 implementation of a small in-memory SQL engine. Requirements:\n"
     "1. A tokenizer for SELECT statements (identifiers, quoted strings, integers, floats, operators = != < <= > >=, "
     "commas, parentheses, keywords SELECT FROM WHERE AND OR NOT ORDER BY ASC DESC LIMIT, and COUNT/SUM/AVG/MIN/MAX).\n"

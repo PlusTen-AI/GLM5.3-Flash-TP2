@@ -153,7 +153,7 @@ Tell the person:
   may write up to 131,072.
 - Thinking is on by default. `reasoning_effort`: `none` = off; `minimal` / `low` = the template's low level;
   `medium` / `high` = high; `xhigh` / `max` or not sent = max. No thinking budget by default (a request's
-  `thinking_budget` sets one). The reasoning comes back as `reasoning_content`.
+  `thinking_budget` sets one). The reasoning comes back as `reasoning`.
 - Images and video: `image_url` / `video_url` parts in user messages (up to 64 images and 2 videos a request).
 - Up to 4 requests are served at once; more wait in line.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart`.
