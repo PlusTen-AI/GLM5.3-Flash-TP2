@@ -33,7 +33,10 @@
 // Patches (patches.def, all bitwise the base): P2707 moe_pf_t128 prefill tiles of 128 rows · P1200 moe_scale4 the W4A4
 // experts' scales compressed (fmt_nvfp4_a4.cuh cs, load-time layout, read by every kernel) · P2602 moe_pf_router2
 // prefill router 64-row CTAs + the x quantization fused · P2708 moe_pf_hg (with P2707) h rows in 128-pair groups by k
-// step (the down tile's 4-KB / 512-B stage loads contiguous).
+// step (the down tile's 4-KB / 512-B stage loads contiguous). P4004 moe_dec_a16 (not a same-bits patch: other
+// arithmetic, NVIDIA's recipe for the rows that are not prompt rows): kind kDecA16 = k_dec<true, CS, true> — the router
+// tile 0 items keep x's bf16 rows, the gate/up and down items stream the same A4 pairs through x16::chain (W4A16), h as
+// bf16 rows; routing, plan and combine as kDec.
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -147,6 +150,8 @@ struct MoeW {
 
 struct MoeScratch {
   int max_pf = 0, nblk_dec = 0, last_kind = 0, last_M = 0;
+  int nblk_x16 = 0;       // P4004's kDec launches (their own occupancy; the base's grid stays as it was)
+  bool last_a16 = false;  // the last kDec-form call was kDecA16 (moe_route / moe_experts pairs agree)
   // kDec
   DecPlan* P = nullptr;
   DecSync* S = nullptr;
@@ -213,6 +218,115 @@ __device__ __forceinline__ bf16 swiglu(float g, float u) {
   if (u < -kSwigluLimit) u = -kSwigluLimit;
   return __float2bfloat16_rn(__fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u));
 }
+// ---- P4004 moe_dec_a16: the kW4A4 experts' stored bytes read as W4A16 (kDecA16) ---------------------------------------
+// The fmt_nvfp4_a4 super-chunk (expanded or P1200 compressed scales) as it is in memory: at k64 step kk, tile T, lane
+// (g, t) holds row g's codes at k 8t … 8t+7 (word a0) and 32+8t … (a2), row g+8's in a1 / a3 (fmt_nvfp4_a4.cuh), and
+// lane (g, 2kk + T) the e4m3 scales of rows g / g+8 at the step's four k16 blocks. mma.m16n8k16 j (0 … 3) of the step
+// takes byte j of each word: k 8t+2j, +1 (a0 / a1) and 32+8t+2j, +1 (a2 / a3) as the fragment's k 2t, 2t+1 and 2t+8,
+// 2t+9 — rows g / g+8, blocks t/2 and 2 + t/2. B (bf16 rows, plain row-major) is read at the same k: lane (g, t)'s
+// 16 B at 8t and 32+8t of the step, word j each. A byte → bf16x2: (prmt: low nibble at bits 12–15, high nibble at
+// 28–31) → sign | e1 e0 m into a bf16's sign / low exponent / top mantissa = e2m1 · 2^-126, × the scale broadcast
+// s · 2^119 (cvt.rn.bf16x2.e4m3x2 × 2^119, exact, subnormal / zero scales included) = e2m1 · s · 2^-7 exactly (fmt_nvfp4
+// dq_pair's form); the fp32 sum then carries 2^-7, so the global scale is applied as acc · (gs · 128). Every k of a step
+// once, steps in k order, j = 0 … 3 inside: one fixed fp32 MMA chain an output — a row's result depends on its own data
+// only (rows alone == batch).
+namespace x16 {
+template <int NB>
+struct B16 {
+  uint4 v[NB][2][2];  // [n8][kk][k 8t … | k 32+8t …]
+};
+template <int NB>
+__device__ __forceinline__ void ldb(B16<NB>& d, const bf16* const (&src)[NB], int sc, int lane) {
+  const int t = lane & 3;
+#pragma unroll
+  for (int n = 0; n < NB; n++)
+#pragma unroll
+    for (int kk = 0; kk < 2; kk++) {
+      const int o = 64 * (2 * sc + kk) + 8 * t;
+      d.v[n][kk][0] = src[n] ? __ldcg(reinterpret_cast<const uint4*>(src[n] + o)) : make_uint4(0, 0, 0, 0);
+      d.v[n][kk][1] = src[n] ? __ldcg(reinterpret_cast<const uint4*>(src[n] + o + 32)) : make_uint4(0, 0, 0, 0);
+    }
+}
+__device__ __forceinline__ uint32_t wd(const uint4& v, int j) { return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w; }
+// a prmt'd code word (low code at bits 12–15, high code at 28–31) × a bf16x2 scale broadcast
+__device__ __forceinline__ uint32_t dq(uint32_t w, uint32_t s) {
+  return FN::hmul2((w & 0x80008000u) | ((w & 0x70007000u) >> 6), s);
+}
+template <int NB>
+__device__ __forceinline__ void mma_sc(const Super& c, const B16<NB>& b, float (&acc)[2][NB][4], int lane) {
+  const uint32_t ssel = (lane & 2) ? 0x7531u : 0x6420u;  // blocks t/2, 2 + t/2 of row g, then of row g+8
+#pragma unroll
+  for (int kk = 0; kk < 2; kk++)
+#pragma unroll
+    for (int T = 0; T < 2; T++) {
+      const int src = (lane & 28) | (2 * kk + T);
+      const uint32_t sw = __byte_perm(__shfl_sync(~0u, c.s.x, src), __shfl_sync(~0u, c.s.y, src), ssel);
+      uint32_t sa, sb;
+      asm("{ .reg .b16 l, u; mov.b32 {l, u}, %2; cvt.rn.bf16x2.e4m3x2 %0, l; cvt.rn.bf16x2.e4m3x2 %1, u; }"
+          : "=r"(sa), "=r"(sb)
+          : "r"(sw));
+      sa = FN::hmul2(sa, 0x7B007B00u);  // × 2^119
+      sb = FN::hmul2(sb, 0x7B007B00u);
+      const uint32_t s0 = __byte_perm(sa, 0, 0x1010), s2 = __byte_perm(sa, 0, 0x3232);  // row g: block t/2, 2 + t/2
+      const uint32_t s1 = __byte_perm(sb, 0, 0x1010), s3 = __byte_perm(sb, 0, 0x3232);  // row g+8
+      const uint4 w = c.w[2 * kk + T];
+      const uint4 w4 = make_uint4(w.x << 4, w.y << 4, w.z << 4, w.w << 4);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const uint32_t sel = 0x0044u + 0x1111u * uint32_t(j);  // byte 1 = (w << 4) byte j, byte 3 = w byte j
+        const uint32_t a[4] = {dq(__byte_perm(w.x, w4.x, sel), s0), dq(__byte_perm(w.y, w4.y, sel), s1),
+                               dq(__byte_perm(w.z, w4.z, sel), s2), dq(__byte_perm(w.w, w4.w, sel), s3)};
+#pragma unroll
+        for (int n = 0; n < NB; n++) mma_bf16(acc[T][n], a, wd(b.v[n][kk][0], j), wd(b.v[n][kk][1], j));
+      }
+    }
+}
+// stream NSC super-chunks of a pair (c0 / c1 loaded by the caller; CS: P1200's compressed scales through P) against NB
+// n8 rows of bf16 B rows src[n] (plain, K = 128·NSC): NB = 1 the B words requested with the weights (two in flight),
+// NB = 2 a super-chunk's B words loaded before its MMAs (registers)
+template <int NB, int NSC, bool CS>
+__device__ __forceinline__ void chain(const uint8_t* W, PairCS& P, Super& c0, Super& c1, const bf16* const (&src)[NB],
+                                      int lane, float (&acc)[2][NB][4]) {
+  auto load = [&](Super& c, int sc) {
+    if constexpr (CS) super_load_cs(c, P, sc, lane);
+    else super_load(c, W + size_t(sc) * FN::kSuperB, lane);
+  };
+  if constexpr (NB == 1) {
+    B16<1> b0, b1;
+    ldb<1>(b0, src, 0, lane);
+    ldb<1>(b1, src, 1, lane);
+#pragma unroll 1
+    for (int sc = 0; sc < NSC; sc += 2) {
+      if constexpr (CS) expert::super_scales_cs(c0, P, sc, lane);
+      mma_sc<1>(c0, b0, acc, lane);
+      if (sc + 2 < NSC) {
+        load(c0, sc + 2);
+        ldb<1>(b0, src, sc + 2, lane);
+      }
+      if constexpr (CS) expert::super_scales_cs(c1, P, sc + 1, lane);
+      mma_sc<1>(c1, b1, acc, lane);
+      if (sc + 3 < NSC) {
+        load(c1, sc + 3);
+        ldb<1>(b1, src, sc + 3, lane);
+      }
+    }
+  } else {
+#pragma unroll 1
+    for (int sc = 0; sc < NSC; sc += 2) {
+      B16<NB> b;
+      ldb<NB>(b, src, sc, lane);
+      if constexpr (CS) expert::super_scales_cs(c0, P, sc, lane);
+      mma_sc<NB>(c0, b, acc, lane);
+      if (sc + 2 < NSC) load(c0, sc + 2);
+      ldb<NB>(b, src, sc + 1, lane);
+      if constexpr (CS) expert::super_scales_cs(c1, P, sc + 1, lane);
+      mma_sc<NB>(c1, b, acc, lane);
+      if (sc + 3 < NSC) load(c1, sc + 3);
+    }
+  }
+}
+}  // namespace x16
+
 // ---- routing of one row (one warp): sigmoid, noaux_tc top-8, renormalise, ×2.5 (upstream grouped_topk semantics) ---
 // lane holds experts 32i + lane, i < 9. Slot k = k-th argmax round of s + bias (ties → lower id: moe_common
 // topk_strided); w = s · (2.5 / Σ s), Σ in slot order. Lane k < 8 returns (id, w) of slot k.
@@ -242,7 +356,7 @@ __device__ __forceinline__ void route_row(const float* lrow, const float* bias, 
 }
 
 // ---- kDec: router item ----------------------------------------------------------------------------------------------
-template <int NB, bool A4>
+template <int NB, bool A4, bool X16 = false>
 __device__ void dec_router(const DecArgs& a, int t, int p, int rg, int lane, bool first) {
   const int r = lane >> 2, q = lane & 3, M = a.M, r0 = kRG * rg;
   const uint4* A = a.rt + (size_t(t) * (kH / 16) + p * kRKS) * 32 + lane;
@@ -268,7 +382,21 @@ __device__ void dec_router(const DecArgs& a, int t, int p, int rg, int lane, boo
   for (int j = 0; j < kRKS; j++)
 #pragma unroll
     for (int n = 0; n < NB; n++) mma(acc[n], w[j].x, w[j].y, w[j].z, w[j].w, bw[n][j][0], bw[n][j][1]);
-  if (A4 && t == 0) {  // x → NVFP4 rows for the gate/up items: k-step j = one 16-k block, lane q holds 4 of its values
+  if constexpr (X16) {  // P4004: x rows as they are (bf16, plain) for the gate/up items
+    if (t == 0)
+#pragma unroll
+      for (int n = 0; n < NB; n++) {
+        const int row = r0 + 8 * n + r;
+        if (row < M)
+#pragma unroll
+          for (int j = 0; j < kRKS; j++) {
+            bf16* xr = a.xf + size_t(row) * kH + 16 * (p * kRKS + j) + 2 * q;
+            *reinterpret_cast<uint32_t*>(xr) = bw[n][j][0];      // k 2q, 2q+1
+            *reinterpret_cast<uint32_t*>(xr + 8) = bw[n][j][1];  // k 2q+8, 2q+9
+          }
+      }
+  }
+  if (A4 && !X16 && t == 0) {  // x → NVFP4 rows for the gate/up items: k-step j = one 16-k block, lane q holds 4 of its values
 #pragma unroll
     for (int n = 0; n < NB; n++) {
       const int row = r0 + 8 * n + r;
@@ -433,7 +561,7 @@ __device__ __forceinline__ void dec_tail(const DecArgs& a, int ti, int lane, int
 
 // ---- kDec: gate/up item (row group G, pair i) ----------------------------------------------------------------------
 // ---- kDec: gate/up item (row group G, pair i) ----------------------------------------------------------------------
-template <int NB, bool A4, bool CS>
+template <int NB, bool A4, bool CS, bool X16 = false>
 __device__ void dec_up(const DecArgs& a, int G, int i, int lane) {
   const int r = lane >> 2, q = lane & 3;
   const int4 gr = __ldcg(&a.P->grp[G]);
@@ -454,7 +582,27 @@ __device__ void dec_up(const DecArgs& a, int G, int i, int lane) {
   for (int t = 0; t < 2; t++)
 #pragma unroll
     for (int nn = 0; nn < NB; nn++) acc[t][nn][0] = acc[t][nn][1] = acc[t][nn][2] = acc[t][nn][3] = 0.f;
-  if constexpr (A4) {
+  if constexpr (X16) {  // P4004: bf16 x rows (plain) × the A4 pair read as W4A16; h → bf16 rows (plain), no NVFP4
+    const bf16* src[NB];
+#pragma unroll
+    for (int nn = 0; nn < NB; nn++) {
+      const int tg = 8 * nn + r;
+      src[nn] = tg < n ? a.xf + size_t(__ldcg(&a.P->prow[p0 + tg])) * kH : nullptr;
+    }
+    x16::chain<NB, F::kUpSC, CS>(W, PC, c0, c1, src, lane, acc);
+    const float gg = __fmul_rn(__ldg(a.gs + 3 * e), FN::kLift), gu = __fmul_rn(__ldg(a.gs + 3 * e + 1), FN::kLift);
+#pragma unroll
+    for (int nn = 0; nn < NB; nn++)
+#pragma unroll
+      for (int c = 0; c < 4; c++) {
+        const int tg = 8 * nn + 2 * q + (c & 1);
+        if (tg < n) {
+          const int inter = 16 * i + r + 8 * (c >> 1);
+          a.hf[size_t(p0 + tg) * kI + inter] =
+              swiglu(bf16r(__fmul_rn(acc[0][nn][c], gg)), bf16r(__fmul_rn(acc[1][nn][c], gu)));
+        }
+      }
+  } else if constexpr (A4) {
     const uint8_t *src[NB], *ssrc[NB];
 #pragma unroll
     for (int nn = 0; nn < NB; nn++) {
@@ -506,7 +654,7 @@ __device__ void dec_up(const DecArgs& a, int G, int i, int lane) {
 }
 
 // ---- kDec: down item (row group G, pair j) + combine ---------------------------------------------------------------
-template <int NB, bool A4, bool CS>
+template <int NB, bool A4, bool CS, bool X16 = false>
 __device__ void dec_down(const DecArgs& a, int G, int j, int lane) {
   const int r = lane >> 2, q = lane & 3;
   const int4 gr = __ldcg(&a.P->grp[G]);
@@ -530,7 +678,16 @@ __device__ void dec_down(const DecArgs& a, int G, int j, int lane) {
 #pragma unroll
     for (int nn = 0; nn < NB; nn++) acc[t][nn][0] = acc[t][nn][1] = acc[t][nn][2] = acc[t][nn][3] = 0.f;
   float gd;
-  if constexpr (A4) {
+  if constexpr (X16) {  // P4004: the bf16 h rows (plain) × the A4 down pair read as W4A16
+    const bf16* src[NB];
+#pragma unroll
+    for (int nn = 0; nn < NB; nn++) {
+      const int tg = 8 * nn + r;
+      src[nn] = tg < n ? a.hf + size_t(p0 + tg) * kI : nullptr;
+    }
+    x16::chain<NB, F::kDnSC, CS>(W, PC, c0, c1, src, lane, acc);
+    gd = __fmul_rn(__ldg(a.gs + 3 * e + 2), FN::kLift);
+  } else if constexpr (A4) {
     const uint8_t *src[NB], *ssrc[NB];
 #pragma unroll
     for (int nn = 0; nn < NB; nn++) {
@@ -595,7 +752,8 @@ __device__ void dec_down(const DecArgs& a, int G, int j, int lane) {
 }
 
 // ---- kDec: the persistent launch -------------------------------------------------------------------------------------
-template <bool A4, bool CS>
+// X16: P4004 (A4 layout read as W4A16; A4 true)
+template <bool A4, bool CS, bool X16 = false>
 __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
   pdl_trigger();
   const int lane = threadIdx.x & 31, nw = gridDim.x * (kThreads / 32);
@@ -612,10 +770,10 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
       const int tp = item / NRG, rg = item % NRG, t = tp / kRP, p = tp % kRP;
       const int nb = (min(kRG, M - kRG * rg) + 7) >> 3;
       switch (nb) {
-        case 1: dec_router<1, A4>(a, t, p, rg, lane, first); break;
-        case 2: dec_router<2, A4>(a, t, p, rg, lane, first); break;
-        case 3: dec_router<3, A4>(a, t, p, rg, lane, first); break;
-        default: dec_router<4, A4>(a, t, p, rg, lane, first); break;
+        case 1: dec_router<1, A4, X16>(a, t, p, rg, lane, first); break;
+        case 2: dec_router<2, A4, X16>(a, t, p, rg, lane, first); break;
+        case 3: dec_router<3, A4, X16>(a, t, p, rg, lane, first); break;
+        default: dec_router<4, A4, X16>(a, t, p, rg, lane, first); break;
       }
     } else {
       if (first) pdl_wait();
@@ -633,12 +791,12 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
         const int x = item - B2;
         if (x < ngrp * F::kUpPairs) {
           const int G = x / F::kUpPairs, n = __ldcg(&a.P->grp[G].z);
-          if (n > 8) dec_up<2, A4, CS>(a, G, x % F::kUpPairs, lane);
-          else dec_up<1, A4, CS>(a, G, x % F::kUpPairs, lane);
+          if (n > 8) dec_up<2, A4, CS, X16>(a, G, x % F::kUpPairs, lane);
+          else dec_up<1, A4, CS, X16>(a, G, x % F::kUpPairs, lane);
         } else {
           const int y = x - ngrp * F::kUpPairs, G = y / F::kDnPairs, n = __ldcg(&a.P->grp[G].z);
-          if (n > 8) dec_down<2, A4, CS>(a, G, y % F::kDnPairs, lane);
-          else dec_down<1, A4, CS>(a, G, y % F::kDnPairs, lane);
+          if (n > 8) dec_down<2, A4, CS, X16>(a, G, y % F::kDnPairs, lane);
+          else dec_down<1, A4, CS, X16>(a, G, y % F::kDnPairs, lane);
         }
       }
     }
@@ -1648,6 +1806,10 @@ MoeScratch* moe_scratch(int max_pf_rows, cudaStream_t s) {
   CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ5, k_dec<true, true>, kThreads, 0));
   occ = std::min(occ, std::min(occ4, occ5));
   sc->nblk_dec = std::max(1, std::min(occ, 2)) * g_nsm;
+  int ox = 0, oxc = 0;  // P4004
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ox, k_dec<true, false, true>, kThreads, 0));
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&oxc, k_dec<true, true, true>, kThreads, 0));
+  sc->nblk_x16 = std::max(1, std::min(std::min(ox, oxc), 2)) * g_nsm;
   sc->P = dalloc<DecPlan>(1, s, true);
   sc->S = dalloc<DecSync>(1, s, true);
   sc->rpart = dalloc<float>(size_t(kRP) * kDecMax * kE, s);
@@ -1694,16 +1856,17 @@ void moe_scratch_free(MoeScratch* sc) {
 }
 
 namespace {
-// the kDec launch: phase 0 whole, 1 the routing, 2 the experts (DecArgs::phase)
+// the kDec launch: phase 0 whole, 1 the routing, 2 the experts (DecArgs::phase); a16: P4004's form (kW4A4 experts)
 void dec_launch(const MoeW* w, MoeScratch* sc, int phase, const bf16* x, int ldx, int M, bf16* out, int ldo,
-                const bf16* shared, int* ids, float* wts, cudaStream_t s) {
+                const bf16* shared, int* ids, float* wts, cudaStream_t s, bool a16 = false) {
   {
     if (M > kDecMax) qlog::fail("moe", "kDec M %d > %d", M, kDecMax);
+    if (a16 && w->fmt != kW4A4) qlog::fail("moe", "kDecA16 needs the kW4A4 experts");
     DecArgs a{w->ex, w->gs, w->rt, w->bias, x, ldx, M, ldo, out, shared, ids, wts,
               sc->rpart, sc->dlogits, sc->xf, sc->hf, sc->dy, sc->P, sc->S,
               sc->dxq, sc->dxs, sc->dhq, sc->dhs, w->ga4, w->gs1, w->rgs1, w->pool, phase};
     cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3(sc->nblk_dec);
+    cfg.gridDim = dim3(a16 ? sc->nblk_x16 : sc->nblk_dec);
     cfg.blockDim = dim3(kThreads);
     cfg.stream = s;
     cudaLaunchAttribute at[1];
@@ -1711,23 +1874,29 @@ void dec_launch(const MoeW* w, MoeScratch* sc, int phase, const bf16* x, int ldx
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = at;
     cfg.numAttrs = 1;
-    if (w->cs) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, true>, a));
+    if (a16 && w->cs) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, true, true>, a));
+    else if (a16) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, false, true>, a));
+    else if (w->cs) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, true>, a));
     else if (w->fmt == kW4A4) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, false>, a));
     else CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<false, false>, a));
   }
 }
 }  // namespace
 
-void moe_route(const MoeW* w, MoeScratch* sc, const bf16* x, int ldx, int M, int* ids, float* wts, cudaStream_t s) {
+void moe_route(const MoeW* w, MoeScratch* sc, const bf16* x, int ldx, int M, int* ids, float* wts, cudaStream_t s,
+               bool a16) {
   if (M <= 0) return;
   sc->last_kind = kDec;
   sc->last_M = M;
-  dec_launch(w, sc, 1, x, ldx, M, nullptr, 0, nullptr, ids, wts, s);
+  sc->last_a16 = a16;
+  dec_launch(w, sc, 1, x, ldx, M, nullptr, 0, nullptr, ids, wts, s, a16);
 }
-void moe_experts(const MoeW* w, MoeScratch* sc, int M, bf16* out, int ldo, const bf16* shared, cudaStream_t s) {
+void moe_experts(const MoeW* w, MoeScratch* sc, int M, bf16* out, int ldo, const bf16* shared, cudaStream_t s,
+                 bool a16) {
   if (M <= 0) return;
-  if (sc->last_kind != kDec || sc->last_M != M) qlog::fail("moe", "moe_experts: no moe_route of %d rows before it", M);
-  dec_launch(w, sc, 2, nullptr, 0, M, out, ldo, shared, nullptr, nullptr, s);
+  if (sc->last_kind != kDec || sc->last_M != M || sc->last_a16 != a16)
+    qlog::fail("moe", "moe_experts: no moe_route of %d rows (%s) before it", M, a16 ? "a16" : "a4");
+  dec_launch(w, sc, 2, nullptr, 0, M, out, ldo, shared, nullptr, nullptr, s, a16);
 }
 
 void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ldx, int M, bf16* out, int ldo,
@@ -1736,7 +1905,21 @@ void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ld
   sc->last_kind = kind;
   sc->last_M = M;
   if (kind == kDec) {
+    sc->last_a16 = false;
     dec_launch(w, sc, 0, x, ldx, M, out, ldo, shared, ids, wts, s);
+    return;
+  }
+  if (kind == kDecA16) {  // P4004: passes of kDecMax rows (rows are independent: the same bits as one call)
+    sc->last_kind = kDec;  // (the tests' last-call queries: the kDec scratch)
+    sc->last_a16 = true;
+    for (int r0 = 0; r0 < M; r0 += kDecMax) {
+      const int m = std::min(kDecMax, M - r0);
+      sc->last_M = m;
+      dec_launch(w, sc, 0, x + size_t(r0) * ldx, ldx, m, out + size_t(r0) * ldo, ldo,
+                 shared ? shared + size_t(r0) * ldo : nullptr, ids ? ids + size_t(r0) * kTopK : nullptr,
+                 wts ? wts + size_t(r0) * kTopK : nullptr, s, true);
+    }
+    CUDA_CHECK(cudaGetLastError());
     return;
   }
   if (ldx % 8 || ldo % 8) qlog::fail("moe", "prefill needs 16-B aligned rows (ldx %d, ldo %d)", ldx, ldo);

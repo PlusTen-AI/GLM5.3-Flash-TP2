@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.18** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -389,7 +389,7 @@ no cap beyond those limits).
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 83 numbered patches, one line each, 77 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 84 numbered patches, one line each, 78 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -416,7 +416,7 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 2602, 2609, 2707–2708 | MoE W4A4: the prefill router with the activation quantization fused, the decode routing launched before the shared expert (2609), 128-row prefill tiles, grouped down inputs |
 | 3000–3001 | MTP drafting: PDL, q rows on a side stream |
 | 3300–3303, 3305 | The DFlash2 block drafter: NVFP4 copies of its layers (3300), loaded beside the MTP (3301), the drafter of a round chosen for a request at temperature 0 decoding alone (3302), its verify rows by the stopping rule (3303); sampled requests for the chooser too (3305, off) |
-| 4000–4001 | One gather a DSA layer, decode PDL of the glue kernels |
+| 4000–4001, 4004 | One gather a DSA layer, decode PDL of the glue kernels; the decoder experts W4A16 for every row that is not a prompt row, as NVIDIA's serving recipe for this checkpoint (4004: higher activation precision than the label's A4 at the same speed, checked by the reference gate) |
 
 Off by default (measured, not faster here, or a part not in use): 230, 709, 750, 772, 773, 3305.
 

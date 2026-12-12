@@ -26,6 +26,12 @@
 //            free: atomics / reduction kernels) — fp32 router weights, fp32 FMA chain, one rounding (≥ upstream's
 //            precision; b12x's bf16(bf16(y)·bf16(w·gs)) mode is not used)
 //            out = shared ? bf16(routed + shared) : routed                  (upstream runner: shared_output + fused, bf16)
+//   kDecA16 (P4004 moe_dec_a16; the decoder experts' rows that are not prompt rows — NVIDIA's recipe for this
+//            checkpoint: b12x W4A16 in decode / verify, A4 only for prompt tokens, docs/model.md "NVFP4 W4A16 decode"):
+//            the same stored kW4A4 experts read as W4A16 — x bf16 as is (no input_scale), weights e2m1 · e4m3 exact in
+//            bf16 (·2^-7), bf16 MMA, fp32 accumulate, g = bf16(acc_g · 128·gs_g), u likewise, h = bf16(silu(min(g, 10))
+//            · clamp(u, ±10)) (no NVFP4 h), y_k = bf16(acc_d · 128·gs_d), the combine as above. No second copy of the
+//            experts: the A4 pair fragments are taken a byte (two k) at a time into m16n8k16 fragments (moe.cu x16).
 //   This rank's partial; the caller all-reduces. Shared expert (FP8 block, kernels/gemm) is not here: pass its partial
 //   output as `shared` to join as upstream does (the bf16 add is commutative), or nullptr and add it later (same bits).
 //   Gate and up have their own weight_scale_2; nvidia's ModelOpt loader uses w13_weight_scale_2[:, 0] (gate's) for both
@@ -77,7 +83,9 @@ constexpr float kRouteScale = 2.5f;   // routed_scaling_factor (applied to the r
 constexpr float kSwigluLimit = 10.f;  // swiglu_limit
 constexpr int kDecMax = 128;      // kDec rows (decode + mid)
 
-enum Kind : int { kDec = 0, kPrefill = 1 };
+// kDecA16 (P4004): kDec's launch on kW4A4 experts computed W4A16 (above); any M (passes of kDecMax rows — rows are
+// independent, the bits do not depend on the pass); the model picks it for every row that is not a prompt row
+enum Kind : int { kDec = 0, kPrefill = 1, kDecA16 = 2 };
 // expert format policy: kW4A16 = fmt_nvfp4 (exact bf16 dequant, bf16 MMA; the MTP experts' `W4A16_NVFP4`), kW4A4 =
 // fmt_nvfp4_a4 (activations NVFP4 from input_scale, mxf4nvf4 MMA; the decoder experts' `NVFP4`)
 enum Fmt : int { kW4A16 = 0, kW4A4 = 1 };
@@ -120,7 +128,8 @@ MoeScratch* moe_scratch(int max_pf_rows, cudaStream_t s);
 void moe_scratch_free(MoeScratch* sc);
 
 // x [M][4096] bf16 (row stride ldx elements) → out [M][4096] bf16 (stride ldo) = this rank's partial (+ shared [M][ldo]
-// if given). kind kDec needs M ≤ 128. ids / wts (optional, tests): [M][8] slot order. Graph-capturable.
+// if given). kind kDec needs M ≤ 128; kDecA16 needs kW4A4 experts. ids / wts (optional, tests): [M][8] slot order.
+// Graph-capturable.
 void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ldx, int M, bf16* out, int ldo,
                  const bf16* shared, int* ids, float* wts, cudaStream_t s);
 // P2609 moe_route_first (kDec, M ≤ 128): moe_forward's persistent launch as two — moe_route = the router items, the
@@ -128,8 +137,11 @@ void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ld
 // and down items with the combine — on the same scratch and stream, moe_route first; other kernels may run between
 // them (the shared expert: its weights stream while the routing's latency chain runs, and the expert weights start at
 // moe_experts' entry instead of after the plan). The same items on the same operands in both forms: same bits.
-void moe_route(const MoeW* w, MoeScratch* sc, const bf16* x, int ldx, int M, int* ids, float* wts, cudaStream_t s);
-void moe_experts(const MoeW* w, MoeScratch* sc, int M, bf16* out, int ldo, const bf16* shared, cudaStream_t s);
+// a16: kDecA16's form (P4004, M ≤ 128; both calls of a pair the same).
+void moe_route(const MoeW* w, MoeScratch* sc, const bf16* x, int ldx, int M, int* ids, float* wts, cudaStream_t s,
+               bool a16 = false);
+void moe_experts(const MoeW* w, MoeScratch* sc, int M, bf16* out, int ldo, const bf16* shared, cudaStream_t s,
+                 bool a16 = false);
 
 // Tests: fp32 router logits [M][288] of the last call on sc (device, valid until the next call), distinct experts.
 const float* moe_last_logits(const MoeScratch* sc);

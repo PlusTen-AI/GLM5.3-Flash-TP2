@@ -16,7 +16,15 @@ experts for gate/up and for down), random bf16 rows and router. Decoder format f
           + P2708 = all on; and the down + combine stage alone, before → after P2708) vs the floor: bytes = distinct
           experts × the expert block (expanded / compressed) + router 2,359,296 at 273 GB/s; FLOPs = 2·M·8·(2·1024·4096
           + 4096·1024) at the FP4 mma.sync rate (402 TFLOPS, measured on GB10) + router at 101 (bf16); floor = max; kDec: µs to the plan
-usage: python3 engine/tests/test_moe.py [ref batch chunk patch | patch:<name> | ms | ms:<M,…> [new]]
+  a16     P4004 moe_dec_a16 (kind kDecA16: the W4A4 experts read as W4A16, NVIDIA's recipe for decode rows), one run:
+          ref — M = 64 vs a torch emulation of the recipe's op (x bf16, e2m1·e4m3 exact, fp32 sums × weight_scale_2, bf16
+          g / u / h / y, the kernel's combine) in bf16 ulps of the term scale, ids / w == the A4 call's; exact — experts
+          whose sums are exact in any order (gate/up scales 0.75 / 1 / 1.5 (+ zeros), x in halves ≤ 2, one nonzero down
+          code a row; real down scales) at M = 64: every output bitwise the emulation; batch — M 64 == rows alone, M 200
+          (two passes) == its pieces, routing + experts (P2609) == the whole launch at M 1 … 64, compressed (P1200) ==
+          expanded scales; ms — kDec A4 → kDecA16 at M 1 / 6 / 12 / 24 (P2609 on as served; 5 alternating blocks of 9
+          calls, L2 flushed, medians)
+usage: python3 engine/tests/test_moe.py [ref batch chunk patch | patch:<name> | ms | ms:<M,…> [new] | a16]
   (new: the prefill points' newest patch off → on only, everything else on)"""
 import os
 import sys
@@ -156,6 +164,60 @@ def ref_out_a4(W, x, ids, w, shared):
         mag = mag + (w[:, k:k + 1] * y[:, k]).abs()
     routed = bf(acc)
     return bf(routed + shared.float()), mag + shared.float().abs()
+
+
+def ref_out_a16(W, x, ids, w, shared):
+    """NVIDIA's recipe for decode rows (b12x W4A16): x bf16 as is, e2m1·e4m3 exact, fp32 sums × weight_scale_2, bf16 g / u,
+    h = bf16(silu(min(g, 10)) · clamp(u, ±10)), y = bf16(sum × gs_d); combine as the kernel: s = fma(w_k, y_k, s) over
+    the row's experts in id order (fp32, emulated in fp64 then rounded each step), bf16(bf16(s) + shared)"""
+    M = x.shape[0]
+    xv = x.float()
+    y = torch.zeros(M, K, H, device=x.device)
+    gl = W["glob"]
+    for e in torch.unique(ids).tolist():
+        rr, kk = (ids == e).nonzero(as_tuple=True)
+        g = bf((xv[rr] @ deq_w(W["gate"][e], W["gate_s"][e]).T) * float(gl[e, 0]))
+        u = bf((xv[rr] @ deq_w(W["up"][e], W["up_s"][e]).T) * float(gl[e, 1]))
+        g = torch.clamp(g, max=10.0)
+        u = torch.clamp(u, -10.0, 10.0)
+        h = bf(g / (1 + torch.exp(-g)) * u)
+        y[rr, kk] = bf((h @ deq_w(W["down"][e], W["down_s"][e]).T) * float(gl[e, 2]))
+    order = torch.argsort(ids.long(), dim=1)
+    ar = torch.arange(M, device=x.device)
+    s = torch.zeros(M, H, device=x.device)
+    mag = torch.zeros(M, H, device=x.device)
+    for k in range(K):
+        o = order[:, k]
+        wk, yk = w[ar, o].unsqueeze(1), y[ar, o]
+        s = (wk.double() * yk.double() + s.double()).float()
+        mag = mag + (wk * yk).abs()
+    return bf(bf(s) + shared.float()), mag + shared.float().abs()
+
+
+def synth_exact(W0, seed=3):
+    """experts whose fp32 sums are exact in any order: gate / up scales 0x34 / 0x38 / 0x3C (0.75, 1, 1.5; 0.3 % zero
+    bytes), any codes — with x in halves ≤ 2 every gate/up sum is a multiple of 1/16 below 2^17; down: one nonzero code a
+    row (at a random k), the real-like down scales of W0 (subnormal / zero / escaped bytes included); router, globals and
+    input scales of W0"""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    dev = "cuda"
+    W = dict(W0)
+
+    def sc3(*shape):
+        v = torch.tensor([0x34, 0x38, 0x3C], dtype=torch.uint8, device=dev)[
+            torch.randint(0, 3, shape, device=dev, generator=g)]
+        return torch.where(torch.rand(shape, device=dev, generator=g) < 0.003, torch.zeros_like(v), v)
+
+    W["gate"] = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device=dev, generator=g)
+    W["up"] = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8, device=dev, generator=g)
+    W["gate_s"], W["up_s"] = sc3(E, I, H // 16), sc3(E, I, H // 16)
+    k = torch.randint(0, I, (E, H), device=dev, generator=g)
+    code = torch.tensor([1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15], dtype=torch.int64, device=dev)[
+        torch.randint(0, 14, (E, H), device=dev, generator=g)]
+    down = torch.zeros(E, H, I // 2, dtype=torch.uint8, device=dev)
+    down.scatter_(2, (k // 2).unsqueeze(-1), (code << (4 * (k % 2))).to(torch.uint8).unsqueeze(-1))
+    W["down"] = down
+    return W
 
 
 def ulps(a, b, mag):
@@ -317,6 +379,89 @@ def main(parts):
                   f"item 0 routed {ph[2]:.1f} · tails done {ph[3]:.1f} · plan ready {ph[4]:.1f} · last gate/up item "
                   f"{ph[5]:.1f} · last warp out {ph[6]:.1f}", flush=True)
         m.set_patch("moe_route_first", was)
+
+    if "a16" in parts:  # P4004 moe_dec_a16: kind 2 = kDecA16 (P2609 on as served unless switched below)
+        import statistics
+        KA16 = 2
+        if hx is None:
+            m.set_patch("moe_scale4", False)
+            hx = make(m, W, 1)
+            m.set_patch("moe_scale4", True)
+        # ref: the recipe's op on the realistic experts
+        o16, i16, w16 = m.forward(h4, sc, KA16, x64, shared)
+        same_route = torch.equal(i16, ids64) and torch.equal(w16, w64)
+        o, mag = ref_out_a16(W, x64, i16, w16, shared)
+        u = ulps(o16.float(), o, mag)
+        q999 = torch.quantile(u.flatten(), 0.999).item()
+        exact = (u == 0).float().mean().item()
+        rel = ((o16.float() - o).norm() / o.norm()).item()
+        rel4 = ((out64.float() - o).norm() / o.norm()).item()
+        ok = same_route and q999 <= 2.0 and u.max().item() <= 8
+        ok_all &= ok
+        print(f"[a16] {'OK' if ok else 'FAIL'} ref M 64: ids / w == the A4 call's {same_route} · out vs the recipe's op "
+              f"(W4A16): {100 * exact:.2f} % bit-equal, 99.9 % within {q999:.2f} ulp, max {u.max().item():.2f} ulp of the "
+              f"term scale, rel L2 err {rel:.1e} (the A4 output against it: {rel4:.1e})", flush=True)
+        # exact: sums exact in any order → every output element fixed by the formula
+        We = synth_exact(W)
+        he = make(m, We, 1)
+        ge = torch.Generator(device="cuda").manual_seed(11)
+        xe = (torch.randint(-4, 5, (64, H), device="cuda", generator=ge).float() * 0.5).to(torch.bfloat16)
+        oe, ie, we = m.forward(he, sc, KA16, xe, shared)
+        r, mg = ref_out_a16(We, xe, ie, we, shared)
+        nbad = int((oe.float() != r).sum())
+        ue = ulps(oe.float(), r, mg)
+        ok = nbad == 0
+        ok_all &= ok
+        print(f"[a16] {'OK' if ok else 'FAIL'} exact M 64 (sums exact in any order): {oe.numel() - nbad}/{oe.numel()} "
+              f"outputs bitwise the recipe's op (max {ue.max().item():.2f} ulp) · distinct {m.distinct(sc)}", flush=True)
+        m.free(he)
+        del We, he
+        torch.cuda.empty_cache()
+        # batch / forms
+        bad = []
+        for i in range(64):
+            o1, i1, _ = m.forward(h4, sc, KA16, x64[i:i + 1].contiguous(), shared[i:i + 1].contiguous())
+            if not (torch.equal(o1, o16[i:i + 1]) and torch.equal(i1, i16[i:i + 1])):
+                bad.append(i)
+        x200, s200 = x8[:200].contiguous(), sh8[:200].contiguous()
+        o200, _, _ = m.forward(h4, sc, KA16, x200, s200)  # two passes (128 + 72)
+        oa_, _, _ = m.forward(h4, sc, KA16, x200[:128].contiguous(), s200[:128].contiguous())
+        ob_, _, _ = m.forward(h4, sc, KA16, x200[128:].contiguous(), s200[128:].contiguous())
+        oc_, _, _ = m.forward(h4, sc, KA16, x200[:64].contiguous(), s200[:64].contiguous())
+        pieces = torch.equal(o200, torch.cat([oa_, ob_])) and torch.equal(o200[:64], oc_)
+        forms, scl = [], []
+        was = m.patch_on("moe_route_first")
+        for M_ in (1, 6, 12, 24, 64):
+            xx, ss = x8[:M_].contiguous(), sh8[:M_].contiguous()
+            m.set_patch("moe_route_first", False)
+            f0, j0, _ = m.forward(h4, sc, KA16, xx, ss, True)
+            m.set_patch("moe_route_first", True)
+            f1, j1, _ = m.forward(h4, sc, KA16, xx, ss, True)
+            if not (torch.equal(f0, f1) and torch.equal(j0, j1)):
+                forms.append(M_)
+            fx, _, _ = m.forward(hx, sc, KA16, xx, ss, True)
+            if not torch.equal(fx, f1):
+                scl.append(M_)
+        m.set_patch("moe_route_first", was)
+        ok = not bad and pieces and not forms and not scl
+        ok_all &= ok
+        print(f"[a16] {'OK' if ok else 'FAIL'} batch: M 64 == rows alone {64 - len(bad)}/64 · M 200 (two passes) == its "
+              f"pieces {pieces} · routing + experts == whole launch at M 1, 6, 12, 24, 64 {not forms} · compressed == "
+              f"expanded scales {not scl}" + (f" · differ: forms {forms} scales {scl}" if forms or scl else ""), flush=True)
+        # ms: kDec A4 → kDecA16 (P2609 as served)
+        for M_ in (1, 6, 12, 24):
+            xx = x8[:M_].contiguous()
+            t = {0: [], KA16: []}
+            for _ in range(5):
+                for kd in (0, KA16):
+                    t[kd].append(m.time_ms(h4, sc, kd, xx, 9))
+            m.forward(h4, sc, KA16, xx)
+            nd = m.distinct(sc)
+            a_, b_ = statistics.median(t[0]), statistics.median(t[KA16])
+            fl, _ = floor_ms(M_, nd, m.bytes(h4)[0] / E)
+            print(f"[a16] ms M {M_} ({nd} experts): A4 {a_:.4f} [{min(t[0]):.4f} … {max(t[0]):.4f}] → A16 {b_:.4f} "
+                  f"[{min(t[KA16]):.4f} … {max(t[KA16]):.4f}] ms ({(b_ / a_ - 1) * 100:+.1f} %) · bytes floor {fl:.4f}",
+                  flush=True)
 
     if any(p_ == "ms" or p_.startswith("ms:") for p_ in parts):  # one timed run: base (P2707, P1200, P2602 off, expanded scales) | the regime's runtime patches (prefill) | + P1200
         bc_, esc = m.bytes(h4)

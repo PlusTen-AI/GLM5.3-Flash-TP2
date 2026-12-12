@@ -6,7 +6,8 @@
 // the server mirrors rank 0's).
 // Kinds → kernels (docs/iface.md §1.3), GLM: fill (PROMPT, INJECT) → the prefill kernels; step / run LAST and INJECT →
 // the prefill kernels when one sequence of more than 16 rows, else decode; step PROMPT (tests) → prefill; DECODE →
-// decode; VERIFY → decode with the KDA verify records (commit() keeps a prefix).
+// decode; VERIFY → decode with the KDA verify records (commit() keeps a prefix). The kind also goes to the engine
+// (Engine::next_kind): with P4004 moe_dec_a16 the decoder experts of every step but PROMPT / LAST run W4A16.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -152,6 +153,7 @@ torch::Tensor step(int kind, const std::vector<int>& ids, const std::vector<int>
                    const std::vector<int>& next) {
   ifb::check_kind(kind, ifb::kStepKinds, "step");
   g_e->next_after = next;
+  g_e->next_kind = kind;  // (P4004: prompt rows or not)
   const float* lg = g_e->step(ids, pos, slot, ss, all_logits, rows, prefill_of(kind, slot.size(), ids.size()),
                               kind == kVerify);
   return rows_out(lg, g_e->logit_rows_last());
@@ -160,6 +162,7 @@ void fill(int kind, const std::vector<int>& ids, const std::vector<int>& pos, co
           const std::vector<int>& ss, const std::vector<int>& next) {
   ifb::check_kind(kind, ifb::kFillKinds, "fill");
   g_e->next_after = next;
+  g_e->next_kind = kind;
   g_e->step(ids, pos, slot, ss, false, {}, true, false);
   CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
 }
@@ -173,6 +176,7 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   const int B = int(slot.size());
   if (B > g_s.cap) qlog::fail("run", "%d sequences > %d", B, g_s.cap);
   cudaStream_t s = g_e->stream();
+  g_e->next_kind = kind;
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, prefill_of(kind, slot.size(), ids.size()),
                                            false));
   std::vector<float> t(B), tp(B), mp(B);

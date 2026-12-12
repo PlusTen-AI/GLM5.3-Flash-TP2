@@ -39,6 +39,7 @@
 #include <cstring>
 #include <fstream>
 
+#include "core/iface.h"
 #include "core/log.h"
 #include "core/stage.h"
 #include "kernels/misc/misc.h"
@@ -451,6 +452,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
 #endif
   // the step's host arrays
   M_ = M, B_ = B, prefill_ = prefill, verify_ = verify;
+  // P4004: the rows' kind, not the kernels', decides (NVIDIA's recipe: A4 for prompt tokens only)
+  const bool prompt_rows = next_kind == kPrompt || next_kind == kLast || (next_kind < 0 && prefill);
+  a16_ = !prompt_rows && patch::on(patch::moe_dec_a16);
   ids_ = ids, pos_ = pos, slot_ = slot, ss_ = ss;
   maxpos_ = pos_bucket(mp, c_.ctx + kSlack);
   rslot_.resize(M), iseq_.resize(B), npend_.assign(B, 0);
@@ -508,6 +512,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     }
   }
   next_after.clear();
+  next_kind = -1;
   return b_->LOG;
 }
 
@@ -580,7 +585,7 @@ void Engine::run_step() {
   chk_begin(s_);
   const auto& P = prog_.plan(M, pm);
   if (mode == kDec && patch::on(patch::step_graph)) {
-    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_)},
+    prog_.run(P, &graphs_, {M, B, R_, long(verify_), long(prefill_), long(maxpos_), long(a16_)},
               patch::on(patch::graph_cache) ? 256 : 32);
   } else {
     prog_.exec(P);
