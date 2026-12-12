@@ -4,10 +4,12 @@
 // speculative round loop (core/spec with the model's target; the drafter model/mtp when the build has it). Built by
 // tests/ext.py (family "engine": every source under src/). Every rank makes the same calls (tools/tp2.sh runs both;
 // the server mirrors rank 0's).
-// Kinds → kernels (docs/iface.md §1.3), GLM: fill (PROMPT, INJECT) → the prefill kernels; step / run LAST and INJECT →
-// the prefill kernels when one sequence of more than 16 rows, else decode; step PROMPT (tests) → prefill; DECODE →
-// decode; VERIFY → decode with the KDA verify records (commit() keeps a prefix). The kind also goes to the engine
-// (Engine::next_kind): with P4004 moe_dec_a16 the decoder experts of every step but PROMPT / LAST run W4A16.
+// Kinds → kernels (docs/iface.md §1.3), GLM: fill (PROMPT, INJECT) → the prefill kernels (several sequences too:
+// server.prefill_pack — each row the bits of its sequence alone); step / run LAST and INJECT → per sequence, the prefill
+// kernels for a sequence of more than 16 rows, else decode (a step of several whose sequences take both runs as one
+// engine step per kind: step_k); step PROMPT (tests) → prefill; DECODE → decode; VERIFY → decode with the KDA verify
+// records (commit() keeps a prefix). The kind also goes to the engine (Engine::next_kind): with P4004 moe_dec_a16 the
+// decoder experts of every step but PROMPT / LAST run W4A16.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -40,6 +42,7 @@ SpecTarget g_tg;
 std::map<int, SpecSeq> g_sq;     // per slot
 std::vector<PenSeen> g_pen;      // per slot; cnt == nullptr until pen_begin
 const float* g_last_verify = nullptr;
+float* g_cat = nullptr;  // step_k: a split step's logit rows in the step's order (made at the first split: slots rows)
 int g_dcap = 0;  // tests (drafter_use): the MTP's drafts kept a round below its init count (its chain runs that many)
 void dcap(const std::vector<SpecSeq*>& q) {
   if (g_dcap > 0)
@@ -141,21 +144,77 @@ void engine_close() {
   g_sq.clear();
   g_spec.reset();
   samp_free();
+  if (g_cat) cudaFree(g_cat), g_cat = nullptr;
   g_e.reset();
 }
 
-// the kind table above: the prefill kernels for this step?
-bool prefill_of(int kind, size_t B, size_t M) {
-  return kind == kPrompt || ((kind == kLast || kind == kInject) && B == 1 && M > 16);
+// the kind table above, per sequence: LAST / INJECT rows of a sequence of more than 16 rows → the prefill kernels, of
+// ≤ 16 → the decode kernels (docs/iface.md §1.3: a row gets the bits of its sequence's step alone, whatever shares the
+// step — server.prefill_pack's LAST step of several prompts). A step whose sequences take both, or whose decode rows
+// pass kDecMaxRows, runs as engine steps of one kernel kind each (Grp: the sequences of one, in the step's order).
+struct Grp {
+  std::vector<int> b;
+  bool pf = false;
+};
+std::vector<Grp> groups_of(int kind, const std::vector<int>& ss) {
+  const int B = int(ss.size()) - 1;
+  if (kind == kPrompt) return {Grp{{}, true}};
+  if (kind != kLast && kind != kInject) return {Grp{{}, false}};
+  Grp pf{{}, true};
+  std::vector<Grp> dec(1);
+  int big = 0, rows = 0;
+  for (int b = 0; b < B; b++) {
+    const int n = ss[b + 1] - ss[b];
+    if (n > 16) {
+      pf.b.push_back(b), big++;
+      continue;
+    }
+    if (rows + n > kDecMaxRows) dec.push_back(Grp{}), rows = 0;
+    dec.back().b.push_back(b), rows += n;
+  }
+  if (big == B) return {Grp{{}, true}};
+  if (!big && dec.size() == 1) return {Grp{{}, false}};
+  std::vector<Grp> g;
+  if (big) g.push_back(pf);
+  for (auto& d : dec)
+    if (!d.b.empty()) g.push_back(d);
+  return g;
+}
+// one step by the kind table → the engine's logit rows (a split step: each sequence's last row, in its order)
+const float* step_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                    const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows,
+                    const std::vector<int>& next) {
+  const auto G = groups_of(kind, ss);
+  if (G.size() == 1) {
+    g_e->next_after = next;
+    g_e->next_kind = kind;  // (P4004: prompt rows or not)
+    return g_e->step(ids, pos, slot, ss, all_logits, rows, G[0].pf, kind == kVerify);
+  }
+  if (all_logits || !rows.empty()) qlog::fail("step", "a step split by kernels gives each sequence's last row only");
+  if (!g_cat) CUDA_CHECK(cudaMalloc(&g_cat, size_t(g_e->cfg().slots) * kVocab * 4));
+  for (const Grp& g : G) {
+    std::vector<int> gi, gp, gs, gss{0}, gn;
+    for (int b : g.b) {
+      gi.insert(gi.end(), ids.begin() + ss[b], ids.begin() + ss[b + 1]);
+      gp.insert(gp.end(), pos.begin() + ss[b], pos.begin() + ss[b + 1]);
+      gs.push_back(slot[b]), gss.push_back(int(gi.size()));
+      if (!next.empty()) gn.push_back(next.at(b));
+    }
+    g_e->next_after = gn;
+    g_e->next_kind = kind;
+    const float* lg = g_e->step(gi, gp, gs, gss, false, {}, g.pf, false);
+    for (size_t j = 0; j < g.b.size(); j++)
+      CUDA_CHECK(cudaMemcpyAsync(g_cat + size_t(g.b[j]) * kVocab, lg + j * size_t(kVocab), size_t(kVocab) * 4,
+                                 cudaMemcpyDeviceToDevice, g_e->stream()));
+  }
+  g_e->put_logits(g_cat, int(slot.size()));
+  return g_e->step_logits();
 }
 torch::Tensor step(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                    const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows,
                    const std::vector<int>& next) {
   ifb::check_kind(kind, ifb::kStepKinds, "step");
-  g_e->next_after = next;
-  g_e->next_kind = kind;  // (P4004: prompt rows or not)
-  const float* lg = g_e->step(ids, pos, slot, ss, all_logits, rows, prefill_of(kind, slot.size(), ids.size()),
-                              kind == kVerify);
+  const float* lg = step_k(kind, ids, pos, slot, ss, all_logits, rows, next);
   return rows_out(lg, g_e->logit_rows_last());
 }
 void fill(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
@@ -163,6 +222,7 @@ void fill(int kind, const std::vector<int>& ids, const std::vector<int>& pos, co
   ifb::check_kind(kind, ifb::kFillKinds, "fill");
   g_e->next_after = next;
   g_e->next_kind = kind;
+  g_e->no_logits = patch::on(patch::fill_nologits);  // P4006 (iface: a fill has no logits)
   g_e->step(ids, pos, slot, ss, false, {}, true, false);
   CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
 }
@@ -176,9 +236,7 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   const int B = int(slot.size());
   if (B > g_s.cap) qlog::fail("run", "%d sequences > %d", B, g_s.cap);
   cudaStream_t s = g_e->stream();
-  g_e->next_kind = kind;
-  float* lg = const_cast<float*>(g_e->step(ids, pos, slot, ss, false, {}, prefill_of(kind, slot.size(), ids.size()),
-                                           false));
+  float* lg = const_cast<float*>(step_k(kind, ids, pos, slot, ss, false, {}, {}));  // (each sequence's last row)
   std::vector<float> t(B), tp(B), mp(B);
   std::vector<uint64_t> sd(B), ct(B);
   std::vector<PenSeq> pq(B);
@@ -467,8 +525,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("step", &step, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
         py::arg("all_logits"), py::arg("rows") = std::vector<int>{}, py::arg("next") = std::vector<int>{}, nogil());
   m.def("fill", &fill, py::arg("kind"), py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"),
-        py::arg("next") = std::vector<int>{}, nogil());
-  m.def("verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+        py::arg("next") = std::vector<int>{}, nogil());  m.def("verify", [](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss) {
     return rows_out(g_e->step(ids, pos, slot, ss, true, {}, false, true), g_e->logit_rows_last());
   }, nogil());

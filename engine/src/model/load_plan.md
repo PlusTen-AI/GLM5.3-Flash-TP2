@@ -80,7 +80,7 @@ a node (the one with less free decides)                         GiB
 free before start (B measured: MemAvailable 118.5, MemTotal 123.2)  118.0
 weights + planned copies                                          −86.8
 runtime reserve (estimate, below)                                  −5.1
-memory_free_gib (serve.toml default; boss 11-30: 12)                −12.0
+memory_free_gib (serve.toml default; 12 since 11-30)                −12.0
 KV pool                                                            ≈ 11.1
 ```
 

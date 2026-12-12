@@ -123,7 +123,7 @@ ENGINE_GIB = 93.0
 # (engine/tests/test_vision.py 11-30: 0.86 GiB); rank 1 holds none of it
 VISION_GIB = 0.86
 CHUNK_GIB = 1.7     # ~425 KB a row: activations, MoE scratch, mHC partials, GEMM act-quant
-# growing caches a token a rank, split by position (a 256-token page on rank (t / 256) % 2, the indexer's pages; boss 11-30):
+# growing caches a token a rank, split by position (a 256-token page on rank (t / 256) % 2, the indexer's pages; decided 11-30):
 # MLA latent rows FP8 (upstream SM120 fp8_ds_mla, kv_lora 512 / rope 0: 512 e4m3 + 4 fp32 scales = 528 B) × 11 layers
 # / 2 = 2,904 + indexer pooled keys 132 B per 4 tokens × 11 / 2 = 181.5 + the drafter's layer (528 + 33) / 2 = 280.5
 TOKEN_BYTES = 3366.0

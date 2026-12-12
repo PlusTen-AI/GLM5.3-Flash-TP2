@@ -10,7 +10,7 @@
 //     (~50 µs a DSA layer at 250 GB/s, estimate) — a column split would add an all-gather of q (32 × 128 bf16 a row) per
 //     layer, i.e. one more collective (~8 µs) for ~25 µs of bytes: not worth its complexity before measurement.
 //   · lm_head logits fp32 (lossless; the reference's bf16 logits are a rounding of these).
-//   · caches (boss 11-30: KV FP8, split by position): MLA latent rows fp8_ds_mla (528 B: 512 e4m3 + 4 fp32 scales) only on
+//   · caches (KV FP8, split by position; decided 11-30): MLA latent rows fp8_ds_mla (528 B: 512 e4m3 + 4 fp32 scales) only on
 //     the owner of their 256-token page (rank (t >> 8) & 1, the indexer's pages), indexer pooled keys 132 B per 4 tokens
 //     in the same pages, the indexer ring a state blob (8 KiB a slot a layer), KDA S + conv blobs with record-mode
 //     verify rows (core/cache.h: commit stores keep, the next verify replays it). 3,366 B a token a rank with the
@@ -156,7 +156,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (c_.mtp && (c_.drafter & kDraftMtp)) {  // the drafter: its caches with the target's, its layer 45
     MtpCfg mc;
     mc.rank = c_.rank, mc.tp = 2, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.ndraft = mtp_nd;
-    // the checkpoint's own forms (boss 11-30): the target's MXFP8 lm_head, kv_b MXFP8 as stored, W4A16 experts
+    // the checkpoint's own forms (decided 11-30): the target's MXFP8 lm_head, kv_b MXFP8 as stored, W4A16 experts
     mc.head = patch::on(patch::mtp_nvfp4_head) ? kMtpHeadNvfp4 : kMtpHeadTarget;
     mc.kvb_fp8 = true;
     MtpShared sh;
@@ -367,6 +367,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows, bool prefill,
                           bool verify) {
   const int B = int(slot.size()), M = int(ids.size()), S = c_.slots;
+  const bool nolog = no_logits;  // (P4006: this step only — cleared before anything can fail)
+  no_logits = false;
   if (B < 1 || B > S || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M)
     qlog::fail("step", "%d sequences, %d rows, %zu starts, %zu positions", B, M, ss.size(), pos.size());
   if (M > c_.max_rows || (!prefill && M > kDecMaxRows) || (verify && prefill))
@@ -464,7 +466,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (verify) npend_[b] = cache_->rec_pending(k_kda_, slot[b]);
   }
   lr_.clear();
-  if (all_logits) {
+  if (nolog) {  // P4006: no logit rows (R_ 0: head.lm returns at once, no logits gather)
+    if (all_logits || !rows.empty() || verify) qlog::fail("step", "a step without logits given logit rows");
+  } else if (all_logits) {
     if (M > c_.logit_rows) qlog::fail("step", "%d logit rows > %d", M, c_.logit_rows);
     for (int m = 0; m < M; m++) lr_.push_back(m);
   } else if (!rows.empty()) {
@@ -514,6 +518,13 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   next_after.clear();
   next_kind = -1;
   return b_->LOG;
+}
+
+void Engine::put_logits(const float* rows, int R) {
+  if (R < 1 || R > c_.logit_rows) qlog::fail("step", "%d logit rows given (≤ %d)", R, c_.logit_rows);
+  if (rows != b_->LOG)
+    CUDA_CHECK(cudaMemcpyAsync(b_->LOG, rows, size_t(R) * kVocab * 4, cudaMemcpyDeviceToDevice, s_));
+  R_ = R;
 }
 
 void Engine::run_step() {

@@ -1,7 +1,7 @@
 // mtp.h — the MTP drafter of GLM-5.3-Flash on this rank (TP2): checkpoint layer 45 (docs/model.md "MTP (layer 45)
 // and the 5-draft chain"; upstream vLLM main @1b9e16f vllm/models/glm5next/common/mtp.py:88-186, nvidia/ops/
 // fused_eh_norm.py:17-49). Its drafts only propose — the target verifies (core/spec) — so its formats are ours to pick
-// (boss 11-30: most accepted tokens per ms); the math is upstream's. Per row (its position p = the hidden's position):
+// (chosen by most accepted tokens per ms, 11-30); the math is upstream's. Per row (its position p = the hidden's position):
 //   e  = embed(x_{p+1}), 0 at p = 0                                      (fused_eh_norm.py:39-41; the fork does not zero)
 //   u  = [RMSNorm(e; enorm) ‖ RMSNorm(h_p; hnorm)] · W_ehᵀ   → bf16       (eh_proj bf16)
 //   x  = RMSNorm(u; input_layernorm)

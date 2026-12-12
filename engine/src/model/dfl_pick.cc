@@ -35,7 +35,7 @@ namespace glm53f {
 namespace {
 // Table ms of a one-sequence round — the chooser's costs (constants: no clock). Verify by rows: 1 and 2 rows measured
 // 12-02 (35.6 / 44.0 ms), then 6.0 ms a row — the 12-12 rounds' means at 3.3 / 4.8 / 5.3 / 7.2 / 8.0 rows a round:
-// 52.2 / 59.7 / 65.7 / 76.1 / 80.1 ms (results/runs/2026-12-12-glm53f-greedy/raw/run1.txt, dfl/raw/runA.txt). The
+// 52.2 / 59.7 / 65.7 / 76.1 / 80.1 ms (2026-12-12). The
 // MTP's chain: 0.15 + 1.65 ms a draft (run1.txt). A DFlash2 block with P3300: 3.8 ms (runA.txt: 3.71 … 3.91), + the
 // MTP's caches of the kept rows (est. 0.6)
 constexpr double kV1[16] = {35.6, 44.0, 50.0, 56.0, 62.0, 68.0, 74.0, 80.0,

@@ -21,8 +21,14 @@ image = "glm53f-plus"
 
 [server]
 served_name = "zai-org/GLM-5.3-Flash"
-# GiB kept free on each node after the KV pool (owner 12-12: 10; the common default is 12)
+# GiB kept free on each node after the KV pool (10, set 12-12; the common default is 12)
 memory_free_gib = 10
+# prompts read together share prefill calls (serve.toml server.prefill_pack): a prompt chunk's rows have the same bits
+# whatever sequences share the step, and a LAST step of several runs each sequence's rows on its own kernels (the
+# binding's step_k; checked packed vs alone 12-13)
+prefill_pack = true
+# server.checkpoint_inside stays off: the binding has no fill_ckpt (tried 12-13, retired P4005 — a fill split at the
+# planned point costs GLM no more than the save inside it: cold 8K / 32K first token the same)
 
 [decode]
 # 2 … 13: server/model.py VERIFY_ROWS — the rows of one sequence a verify step may roll back (the indexer's ring: 16

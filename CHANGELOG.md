@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.20 — 2026-12-13
+- prompts read together (`server.prefill_pack`, on): the fills of waiting prompts in one step of several sequences and their last rows in one step, which runs each sequence's rows on the kernels it gets alone (prefill above 16 rows, decode up to 16) and gives back the logit rows in order — each prompt's first-token logits, token, drafts and caches bitwise as alone. Measured (8 slots, a coding request, temperature 0, 256 tokens, total tok/s): 4 at once 84.6 → 94.9, 8 at once 112.2 → 140.7; first token at 8 at once 2.40 → 1.31 s (median; slowest 4.67 → 1.32 s)
+- prefill, bitwise: a prompt fill no longer runs the lm_head and the logits gather over its last row, which nothing reads (P4006 `fill_nologits`, on) — about 1.2 ms off every prompt fill (median of 6 pairs); the last row's logits, the first token and the drafts unchanged
+- `server.checkpoint_inside` stays off here and the engine has no `fill_ckpt`: saving the checkpoint inside the step was tried and gave a cold 8K / 32K prompt the same first-token time as ending the step at it
+- patches: 86 in `engine/src/model/patches.def`, 79 on by default
+- common: the server sends the reasoning text under one key, `reasoning`, as vLLM does (`reasoning_content` is no longer sent beside it; an incoming assistant message may still carry either name); prompts read together (`server.prefill_pack`), a checkpoint saved inside a prefill step (`server.checkpoint_inside`, `fill_ckpt`), copy drafts in shared rounds (`decode.copy_shared`, `spec_round_copy`), P133 `ar_fused2`, the FP8 GEMM tile's epilogue operands staged in shared memory (GemmModel `e8_mulq` / `e8_eadd`) — all off unless an engine turns them on
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.19 — 2026-12-12
 - chat: a message whose content is a list of text parts reaches the chat template as a list, as vLLM hands it to this template (content format "openai"), and the template joins the parts with nothing between — before, the server joined them with "\n" first; an assistant message's parts are joined the same way before its reasoning is split off (`server/chat_model.py`). Plain string messages render exactly as before
 - common: a chat template's content format ("openai" / "string") is detected from the template as vLLM does (`server/proto/render.py`); a model may name it (`chat_model.CONTENT_FORMAT`)
