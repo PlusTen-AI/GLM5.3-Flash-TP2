@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.13 — 2026-12-12
+- memory: no kernel of the default build uses a bulk async copy any more — patches 2417 `mhc_fn_cpa` (the mHC schedules), 2122 `idx_hist_cpa` (the indexer's long-context decode pass) and 2034 `lat_pf_cpa` (the bf16 prompt attention), all on and bitwise the base kernels; on sm_121 the first launch of a bulk-copy kernel raised CUDA's per-thread stack (1.0 GiB a node), which now stays free
+- settings: `server.memory_free_gib` 12 → 10 (`serve.model.toml`): the KV pool takes 2 GiB more on each node
+- speed, patches on against off in one run (two nodes, decode with thinking on at 8K and 128K context, one and four sequences): no difference outside the cells' own scatter (four sequences, round time +1.4 / −1.2 / +1.0 / −0.3 %); a 13-chunk prompt 30.3 s against 30.4 s
+- common: the mHC library's schedules without bulk copies (patch 2417, default off)
+- patches: 77 in `engine/src/model/patches.def`, 71 on by default
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.12 — 2026-12-12
 - common: latent prompt kernel form without bulk async copies (patch 2034, default off); server_check's loop line judged by the loop guard's own rule; conc_prof --replies
 - image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

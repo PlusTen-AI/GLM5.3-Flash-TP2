@@ -21,6 +21,8 @@ image = "glm53f-plus"
 
 [server]
 served_name = "zai-org/GLM-5.3-Flash"
+# GiB kept free on each node after the KV pool (owner 12-12: 10; the common default is 12)
+memory_free_gib = 10
 
 [decode]
 # 2 … 16: server/model.py VERIFY_ROWS, the KDA layers' verify records

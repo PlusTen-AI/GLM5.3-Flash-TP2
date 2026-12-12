@@ -27,7 +27,7 @@ weights = "/home/user/models/GLM-5.3-Flash-FP4-Local"
 # slots = 4                         # requests served at the same time
 # context = 1048576                 # tokens a request at most (prompt + output)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
-# memory_free_gib = 12              # memory left free on each machine after the KV pool
+# memory_free_gib = 10              # memory left free on each machine after the KV pool
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
 
 # [decode]

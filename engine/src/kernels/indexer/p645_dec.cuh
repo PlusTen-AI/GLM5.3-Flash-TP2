@@ -12,6 +12,17 @@
 // Same operands, chains, terms, head-sum tree and keys as k_score / k_sq (bitwise); the histogram counts the keys
 // P2109's first pass counts (exact integers) → the same lists. Bulk copies vs plain loads measured 11-30: the same
 // stream rate (one row @1M: 0.13 ms for 17.3 MB, ~95 % of DRAM counting the dirty L2 lines the test's flush leaves).
+//
+// P2122 idx_hist_cpa (k_sqb<PDL, true>; indexer.cu score_hist picks it): no bulk copy. A consumer warp reads one half
+// of a page (its 32 pools: 4096 B of keys + their 128 B of scales) and no other warp reads that half, so the warp
+// itself brings that half of the page np later into the same place, as 16-byte cp.async pieces (lane l: pieces l,
+// l + 32, …), right after it took its fragments; its lanes' copies arrive on the half's own mbarrier (count 32:
+// full[s] the first half, empty[s] the second), which the same warp waits on when it comes back to the buffer. The
+// producer warp only brings the first np pages (under the staging) — after them no warp polls a barrier, and a
+// refill starts the moment its half is free. The same bytes in the same ring places before they are read: the same
+// keys and counts. Why: on sm_121 the bulk copy is a driver routine (__cuda_syscall_cp_async_bulk_unicast) and the
+// first launch of a kernel that has it raises the context's per-thread stack limit to about 16 KB — 1.0 GiB of
+// device memory a rank; this form links none. (GLM-5.3's P2122 keeps a producer that copies whole pages.)
 #pragma once
 
 namespace p645 {
@@ -48,6 +59,28 @@ __device__ __forceinline__ void bulk(void* dst, const void* src, uint32_t bytes,
                "l"(src), "r"(bytes), "r"(sa(b))
                : "memory");
 }
+// P2122: a run of BYTES global → shared by a warp — lane l its 16-byte pieces l, l + 32, … (cp.async)
+template <int BYTES>
+__device__ __forceinline__ void cp_run(uint8_t* dst, const uint8_t* src, int lane) {
+  static_assert(BYTES % 16 == 0, "16-byte pieces");
+  constexpr int kPieces = BYTES / 16;
+#pragma unroll
+  for (int i = 0; i < (kPieces + 31) / 32; i++) {
+    const int p = lane + 32 * i;
+    if (p < kPieces) p640::cp16(dst + 16 * p, src + 16 * p);
+  }
+}
+// half h of a page: the keys of its 32 pools, then their scales
+constexpr int kHalfKeys = kIdxPagePools / 2 * kIdxKeyBytes, kHalfScl = kIdxPagePools / 2 * 4;  // 4096, 128
+static_assert(kIdxPage == 2 * (kHalfKeys + kHalfScl) && kHalfKeys % 16 == 0 && kHalfScl % 16 == 0, "page halves");
+__device__ __forceinline__ void cp_half(uint8_t* dst, const uint8_t* src, int h, int lane) {
+  cp_run<kHalfKeys>(dst + h * kHalfKeys, src + h * kHalfKeys, lane);
+  cp_run<kHalfScl>(dst + 2 * kHalfKeys + h * kHalfScl, src + 2 * kHalfKeys + h * kHalfScl, lane);
+}
+// the lane's arrive on b once its copies so far have landed (no pending count: b is initialized to a warp's 32 lanes)
+__device__ __forceinline__ void cp_arrive(uint64_t* b) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(sa(b)) : "memory");
+}
 
 // P2112: the rows' global histograms [rows][2048] to zero before the score pass adds to them
 template <bool PDL = false>
@@ -59,8 +92,8 @@ __global__ void __launch_bounds__(256) k_hzero(int* __restrict__ gh) {
 }
 
 // okeys Lk [rows][ldl] and the rows' prefix counts added to gh [rows][2048]. np ring pages (4 or 8: a multiple of the
-// 4 pages a round), ppc pools a CTA (a multiple of 256, ≤ 65280: 16-bit counts).
-template <bool PDL = false>
+// 4 pages a round), ppc pools a CTA (a multiple of 256, ≤ 65280: 16-bit counts). CPA: P2122's form (the head comment).
+template <bool PDL = false, bool CPA = false>
 __global__ void __launch_bounds__(kNT, 1) k_sqb(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                 const IdxSeq* __restrict__ seqs, int B, int r0, int nrows,
                                                 IdxCache c, int ppc, int np, uint32_t* __restrict__ Lk, int ldl,
@@ -93,14 +126,21 @@ __global__ void __launch_bounds__(kNT, 1) k_sqb(const uint8_t* __restrict__ q8, 
 
   if (w == kW) {  // producer: barriers, the first np pages
     if (lane == 0) {
-      for (int s = 0; s < np; s++) mb_init(&full[s], 1), mb_init(&empty[s], 2);
+      for (int s = 0; s < np; s++) mb_init(&full[s], CPA ? 32 : 1), mb_init(&empty[s], CPA ? 32 : 2);
       asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-      for (int k = 0; k < min(np, npg); k++) {
-        mb_expect(&full[k], kIdxPage);
-        bulk(ring + (size_t)k * kIdxPage, src + (size_t)k * kIdxPage, kIdxPage, &full[k]);
-      }
+      if constexpr (!CPA)
+        for (int k = 0; k < min(np, npg); k++) {
+          mb_expect(&full[k], kIdxPage);
+          bulk(ring + (size_t)k * kIdxPage, src + (size_t)k * kIdxPage, kIdxPage, &full[k]);
+        }
     }
     __syncwarp();
+    if constexpr (CPA)  // (a page's arrives before the next page's copies: each barrier completes with its own page)
+      for (int k = 0; k < min(np, npg); k++) {
+        cp_half(ring + (size_t)k * kIdxPage, src + (size_t)k * kIdxPage, 0, lane);
+        cp_half(ring + (size_t)k * kIdxPage, src + (size_t)k * kIdxPage, 1, lane);
+        cp_arrive(&full[k]), cp_arrive(&empty[k]);
+      }
   } else {
     if (tid < tn) sul[tid] = row_local(q.pos0 + tr0 + tid - q.row0, c.rank, c.nrank);
     p640::stage(qs, q8, wq, tr0, tn);
@@ -111,14 +151,16 @@ __global__ void __launch_bounds__(kNT, 1) k_sqb(const uint8_t* __restrict__ q8, 
   __syncthreads();
 
   if (w == kW) {  // producer: the rest, each into the buffer its page − np freed
-    if (lane == 0)
-      for (int k = np; k < npg; k++) {
-        const int s = k % np;
-        mb_wait(&empty[s], uint32_t((k / np) - 1) & 1u);
-        mb_expect(&full[s], kIdxPage);
-        bulk(ring + (size_t)s * kIdxPage, src + (size_t)k * kIdxPage, kIdxPage, &full[s]);
-      }
-    __syncwarp();
+    if constexpr (!CPA) {  // (CPA: the consumers bring the rest themselves)
+      if (lane == 0)
+        for (int k = np; k < npg; k++) {
+          const int s = k % np;
+          mb_wait(&empty[s], uint32_t((k / np) - 1) & 1u);
+          mb_expect(&full[s], kIdxPage);
+          bulk(ring + (size_t)s * kIdxPage, src + (size_t)k * kIdxPage, kIdxPage, &full[s]);
+        }
+      __syncwarp();
+    }
   } else {
     const int g = lane >> 2, t4 = lane & 3, odd = t4 & 1, hi = t4 >> 1, sw = g & 1;
     const unsigned lt = (1u << lane) - 1;
@@ -132,7 +174,8 @@ __global__ void __launch_bounds__(kNT, 1) k_sqb(const uint8_t* __restrict__ q8, 
       const int iown = i0 + 16 * hi + g + 8 * odd;
       if (k < npg) {  // warp-uniform
         const int s = k % np;
-        mb_wait(&full[s], uint32_t(k / np) & 1u);
+        uint64_t* const mine = CPA && (w & 1) ? &empty[s] : &full[s];  // CPA: this warp's half of buffer s
+        mb_wait(mine, uint32_t(k / np) & 1u);
         if (live) {
           const uint8_t* pg = ring + (size_t)s * kIdxPage;
           const float* scl = reinterpret_cast<const float*>(pg + kIdxPagePools * kIdxKeyBytes);
@@ -157,7 +200,14 @@ __global__ void __launch_bounds__(kNT, 1) k_sqb(const uint8_t* __restrict__ q8, 
           }
         }
         __syncwarp();
-        if (lane == 0) mb_arrive(&empty[s]);
+        if constexpr (CPA) {  // this warp's half of page k + np into the place it has just read
+          if (k + np < npg) {
+            cp_half(ring + (size_t)s * kIdxPage, src + (size_t)(k + np) * kIdxPage, w & 1, lane);
+            cp_arrive(mine);
+          }
+        } else if (lane == 0) {
+          mb_arrive(&empty[s]);
+        }
       }
       if (!live) continue;  // warp-uniform
       int rs = 0;  // rows ascend in bound: skip those that see none of the warp's pools
