@@ -31,6 +31,8 @@
 //     them, are fed at the next step before its aux rows overwrite them).
 #include "model/model.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -88,8 +90,10 @@ int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1
 }  // namespace
 
 Engine::Engine(const EngineCfg& c) : c_(c) {
-  const int nd_max = (c_.drafter & kDraftMtp) ? kMtpMaxDraft : kDflMaxDraft;
-  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1 || c_.ndraft < 1 || c_.ndraft > nd_max ||
+  // P3301 asked (the binding: the MTP + patch dflash2 on this rank): decided below, where the ranks agree
+  const bool ask = c_.pick && c_.mtp && c_.drafter == kDraftMtp;
+  c_.pick = false;
+  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < 1 || c_.ndraft < 1 || c_.ndraft > kDflMaxDraft ||
       c_.drafter < kDraftMtp || c_.drafter > kDraftBoth)
     qlog::fail("model", "config: %d slots, ctx %ld, %d rows, %d logit rows, %d drafts, drafter %d", c_.slots, c_.ctx,
                c_.max_rows, c_.logit_rows, c_.ndraft, c_.drafter);
@@ -100,6 +104,34 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
   pc_ = std::make_unique<CommP>(*comm_);
+  // the DFlash2 checkpoint folder: init's draft_dir, G53_DFLASH_DIR, the folder of G53_DFLASH2 (the launcher's mount of
+  // its model.safetensors: server/model.py EXTRA_FILES), else beside the target's checkpoint
+  std::string dfl_dir;
+  {
+    const char* e = std::getenv("G53_DFLASH_DIR");
+    const char* f = std::getenv("G53_DFLASH2");
+    const std::string ff = f ? f : "";
+    dfl_dir = !c_.draft_dir.empty() ? c_.draft_dir : e && *e ? std::string(e)
+              : ff.rfind('/') != std::string::npos ? ff.substr(0, ff.rfind('/'))
+              : c_.model_dir + "/../GLM-5.3-Flash-DFlash2";
+  }
+  if (c_.mtp && c_.drafter == kDraftMtp) {
+    // P3301: the block drafter beside the MTP only when every rank asks for it and has its files — one 4-byte gather
+    // on every rank whatever its own patch state (a rank without the files, or with the patch off, decides for both)
+    const bool have = ask && !::access((dfl_dir + "/model.safetensors").c_str(), R_OK) &&
+                      !::access((dfl_dir + "/config.json").c_str(), R_OK);
+    const auto h = both_ranks(*comm_, have ? 1.f : 0.f, s_);
+    if (h[0] > 0.f && h[1] > 0.f) c_.pick = true, c_.drafter = kDraftBoth;
+    else if (ask)
+      qlog::warn("dflash", "rank %d · patch dflash2 is on but %s — the MTP alone", c_.rank,
+                 have ? "the other rank has it off or lacks the drafter's files"
+                      : (dfl_dir + "/{config.json,model.safetensors} is not readable here").c_str());
+  }
+  // the MTP's drafts a round: ndraft, within its own count when one is given (mtp_ndraft: ndraft is the round loop's
+  // most — the block drafter's) or implied (beside the block drafter, or a count only the block drafter makes: 5)
+  const int mtp_nd = std::min({c_.ndraft, kMtpMaxDraft,
+                               c_.mtp_ndraft > 0 ? c_.mtp_ndraft
+                               : c_.pick || c_.ndraft > kMtpMaxDraft ? kMtpDrafts : kMtpMaxDraft});
   load();
 
   // ---- workspaces (load time, whatever the patch state)
@@ -122,7 +154,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 #if GLM53F_MTP
   if (c_.mtp && (c_.drafter & kDraftMtp)) {  // the drafter: its caches with the target's, its layer 45
     MtpCfg mc;
-    mc.rank = c_.rank, mc.tp = 2, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.ndraft = c_.ndraft;
+    mc.rank = c_.rank, mc.tp = 2, mc.slots = c_.slots, mc.max_pos = c_.ctx, mc.ndraft = mtp_nd;
     // the checkpoint's own forms (boss 11-30): the target's MXFP8 lm_head, kv_b MXFP8 as stored, W4A16 experts
     mc.head = patch::on(patch::mtp_nvfp4_head) ? kMtpHeadNvfp4 : kMtpHeadTarget;
     mc.kvb_fp8 = true;
@@ -138,9 +170,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 #endif
   if (c_.mtp && (c_.drafter & kDraftDflash)) {  // the DFlash2 drafter: its ring with the target's caches
     DflCfg dc;
-    dc.rank = c_.rank, dc.tp = 2, dc.slots = c_.slots, dc.ndraft = std::min(c_.ndraft, kDflMaxDraft);
-    const char* e = std::getenv("G53_DFLASH_DIR");
-    dc.dir = !c_.draft_dir.empty() ? c_.draft_dir : e && *e ? std::string(e) : c_.model_dir + "/../GLM-5.3-Flash-DFlash2";
+    dc.rank = c_.rank, dc.tp = 2, dc.slots = c_.slots;
+    dc.ndraft = c_.pick ? kDflBlock - 1 : std::min(c_.ndraft, kDflMaxDraft);
+    dc.dir = dfl_dir;
     dc.head_nvfp4 = patch::on(patch::mtp_nvfp4_head);  // the draft head form the MTP uses (P801)
     dc.w4 = patch::on(patch::dflash_w4);
     DflShared sh;
@@ -151,6 +183,10 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     dfl_->upload();
   }
   active_ = mtp_ ? kDraftMtp : dfl_ ? kDraftDflash : 0;
+  mtp_nd_ = mtp_nd;
+  if (dfl_) dfl_rule_init();  // P3303's thresholds (model/dfl_pick.cc)
+  both_ = c_.pick && mtp_ && dfl_;
+  if (both_) both_init();  // P3301 (model/dfl_pick.cc)
   {  // the indexer's select workspace: decode-kind rows at the context, prefill passes in ≤ 1 GiB
     const size_t dec = idx_ws_bytes(std::min(MR, kDecMaxRows), int(c_.ctx), 2, false);
     const size_t pr1 = idx_ws_bytes(1, int(c_.ctx), 2, true);
@@ -214,6 +250,7 @@ Engine::~Engine() {
   delete dfl_;
   dfl_ = nullptr;
   if (aux_) cudaFree(aux_);
+  if (paux_) cudaFree(paux_);
   cache_.reset();
   pool_.reset();
   si_.destroy();
@@ -357,7 +394,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (!fl.empty()) flush_kda(fl);
   }
   cache_->reserve(slot, end, s_);  // (KvFull before anything changed)
-  if (dfl_ && active_ == kDraftDflash && mrows_open_) {
+  if (both_) {
+    // P3301: the kept rows of the last verify that no draft() took, for the block drafter's context (written now, kept
+    // aside, or a gap — model/dfl_pick.cc); the MTP's part below
+    if (mrows_open_) both_kept();
+  } else if (dfl_ && active_ == kDraftDflash && mrows_open_) {
     // the kept rows of the last verify that no draft() took: into the DFlash2 context before this step's aux rows
     // overwrite them (positions only: its context needs no next token)
     std::vector<DflRows> rws;
@@ -368,7 +409,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (!rws.empty()) dfl_->feed(aux_, rws);
   }
 #if GLM53F_MTP
-  if (mtp_) {
+  if (mtp_ && !(both_ && dforce_ == 1)) {  // (P3301 tests, every sequence on DFlash2: the MTP's caches are not kept)
     // the kept rows of the last verify that no draft() took (a copy round that goes on, a round without drafting):
     // into the drafter before this step overwrites their hidden rows — the last one's next token is this step's first
     // when its slot is in the step, else it is held (as a prompt's last row)
@@ -462,6 +503,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       std::vector<DflRows> rws(B);
       for (int b = 0; b < B; b++) rws[b] = DflRows{slot[b], pos[ss[b]], ss[b + 1] - ss[b], ss[b]};
       dfl_->feed(aux_, rws);
+      if (both_)
+        for (int b = 0; b < B; b++) dfl_end_[slot[b]] = end[b];
     }
   }
   next_after.clear();
@@ -594,6 +637,7 @@ void Engine::reset(int slot) {
   if (mtp_) mtp_->reset(slot);
 #endif
   if (dfl_) dfl_->reset(slot);
+  if (both_) pend_drop(slot), dfl_end_[slot] = dfl_gap_[slot] = 0, dby_[slot] = -1;
   CUDA_CHECK(cudaStreamSynchronize(s_));
 }
 
@@ -602,6 +646,12 @@ void Engine::set_history(int slot, long n) {
   if (cache_->rec_pending(k_kda_, slot)) flush_kda({slot});
   hist_[slot] = n, hold_pos_[slot] = -1;
   drop_mrows(slot);
+  if (both_) {  // P3301: the block drafter's context — rows from n on are rewritten as they are committed again; a
+                // jump forward leaves rows it never got (its window is whole again 2,047 positions on)
+    if (pend_slot_ == slot) pend_flush();
+    if (n > dfl_end_[slot]) dfl_gap_[slot] = n;
+    dfl_end_[slot] = n, dby_[slot] = -1;
+  }
 }
 
 void Engine::drop_mrows(int slot) {
@@ -613,7 +663,10 @@ SpecTarget Engine::target() {
   SpecTarget t;
   t.reserve = [this](const std::vector<int>& sl, const std::vector<long>& end) { cache_->reserve(sl, end, s_); };
   t.verify = [this](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
-                    const std::vector<int>& ss, bool) { return step(ids, pos, sl, ss, true, {}, false, true); };
+                    const std::vector<int>& ss, bool copy) {
+    vcopy_ = copy;  // (P3302: a copy round is not a drafter's round)
+    return step(ids, pos, sl, ss, true, {}, false, true);
+  };
   t.commit = [this](const std::vector<SpecSeq*>& q, const std::vector<int>& p0, const std::vector<int>& n,
                     const std::vector<int>& keep) {
     std::vector<int> sl(q.size());
@@ -627,12 +680,14 @@ SpecTarget Engine::target() {
     }
     mrows_open_ = true;  // (until draft() takes them, or the next step feeds them)
     commit(sl, keep);
+    if (both_) commit_both(q, n, keep);  // P3302: the chooser's round
   };
   t.draft = [this](const std::vector<SpecSeq*>& q) {
+    if (both_ && spec) return draft_both(q);  // P3301: each sequence by its drafter
     if (dfl_ && active_ == kDraftDflash && spec) {
       std::vector<DflRows> rws;
       for (const MtpRows& m : mrows_) rws.push_back(DflRows{m.slot, m.pos0, m.n, m.row});
-      dfl_->draft(q, aux_, rws, *spec);
+      dfl_->draft(q, aux_, rws, *spec, dfl_opt());
       mrows_open_ = false;
       return;
     }
@@ -653,14 +708,13 @@ SpecTarget Engine::target() {
 void Engine::draft_held(const std::vector<SpecSeq*>& q) {
   mrows_.assign(q.size(), MtpRows{});
   mrows_open_ = false;
-  for (size_t b = 0; b < q.size(); b++) {
-    mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
-    hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
-  }
+  for (size_t b = 0; b < q.size(); b++) mrows_[b].slot = q[b]->slot, mrows_[b].pos0 = q[b]->pos, mrows_[b].n = 0;
+  if (both_ && spec) return draft_both(q);  // P3301 (an MTP sequence's held row becomes its source there)
+  for (size_t b = 0; b < q.size(); b++) hold_pos_[q[b]->slot] = -1;  // (the drafter's held row is its source now)
   if (dfl_ && active_ == kDraftDflash && spec) {  // (the prompt's rows are in its context already)
     std::vector<DflRows> rws(q.size());
     for (size_t b = 0; b < q.size(); b++) rws[b] = DflRows{q[b]->slot, q[b]->pos, 0, 0};
-    dfl_->draft(q, aux_, rws, *spec);
+    dfl_->draft(q, aux_, rws, *spec, dfl_opt());
     return;
   }
 #if GLM53F_MTP
@@ -678,12 +732,19 @@ void Engine::use_drafter(int d) {
   active_ = d;
 }
 
-bool Engine::ckpt_save(int slot, int id) { return cache_->ckpt_save(slot, id, hist_.at(slot), s_); }
+bool Engine::ckpt_save(int slot, int id) {
+  if (both_) {  // P3301: the block drafter's ring is saved with the slot — its rows kept aside go in first
+    if (pend_slot_ == slot) pend_flush();
+    ckpt_gap_[id] = dfl_gap_.at(slot);
+  }
+  return cache_->ckpt_save(slot, id, hist_.at(slot), s_);
+}
 long Engine::ckpt_restore(int slot, int id) {
   const long q = cache_->ckpt_restore(slot, id, hist_.at(slot), s_);
   if (q < 0) return q;
   hist_[slot] = q, hold_pos_[slot] = -1;
   drop_mrows(slot);
+  if (both_) pend_drop(slot), dfl_end_[slot] = q, dfl_gap_[slot] = std::min(q, ckpt_gap_[id]), dby_[slot] = -1;
 #if GLM53F_MTP
   if (mtp_) mtp_->rewind(slot, q);
 #endif
@@ -697,6 +758,7 @@ long Engine::ckpt_share(int dst, int id) {
   if (q < 0) return q;
   hist_[dst] = q, hold_pos_[dst] = -1;
   drop_mrows(dst);
+  if (both_) pend_drop(dst), dfl_end_[dst] = q, dfl_gap_[dst] = std::min(q, ckpt_gap_[id]), dby_[dst] = -1;
 #if GLM53F_MTP
   if (mtp_) mtp_->reset(dst, q);  // (its rows below q are the holder's: the next feed continues at q, no gap)
 #endif

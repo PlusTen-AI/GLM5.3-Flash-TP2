@@ -2,6 +2,19 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.14 — 2026-12-12
+- decode at temperature 0, a request decoding alone: its drafts a round by the stopping rule sampled requests already had (1 … 5 drafts from the drafter's own probability of each draft) instead of a fixed 2 — patch 809 `spec_greedy`, on; the reply's tokens are identical, only the rows a round verifies change
+- decode at temperature 0, a request decoding alone: the DFlash2 block drafter (`incoai/GLM-5.3-Flash-DFlash2` @ `6cc6c48`, fetched by `./start.sh download`, 2.2 GiB; its layers run from 4-bit NVFP4 copies) is loaded beside the MTP and drafts the rounds a chooser gives it — 7 drafts from one forward, verified as far as the stopping rule keeps them; the chooser picks round by round from the request's own rounds (patches 3300 `dflash_w4`, 3301 `dflash2`, 3302 `draft_pick`, 3303 `dflash_rule` on; 3305 `draft_pick_sampled` off). Sampled requests and several requests at once draft with the MTP exactly as before; a node without the drafter's files starts with the MTP alone
+- measured (engine level, not bench_lite: one stream, temperature 0, effort low, three short prompts × 3 replies to their end, two nodes): code 51.2 → 63.2 tok/s, prose 37.5 → 37.8, a JSON list of squares 53.9 → 90.5; the 9 replies have the same tokens
+- `server/bench_lite.py` on the served defaults (sampled, 8K-token context, 2,048 tokens a stream, two nodes): code 50.0 tok/s one stream, 86.9 four streams together; prose 40.3 / 78.1; a cold 8,058-token prompt's first token 2.84 s, its next turn (+6,474 tokens) 2.96 s
+- fix: one request's verify rows are at most 13 (`decode.copy_rows` 16 → 13; a setting above 13 is refused at the start). A 16-row copy round that kept only its first rows could leave a wrong pooled indexer key behind, which changed later tokens once the context passed 2,048 tokens
+- decode: the MoE's routing is launched before the shared expert (patch 2609 `moe_route_first`, on; bitwise): a verify step −0.5 … −0.8 ms at 1 … 8 rows of one stream, −0.6 ms at four streams of 3 rows
+- API: `/v1/completions` prompt log-probabilities in vLLM's two forms, not streamed — `echo` + `logprobs: N` (the prompt's tokens and the reply's first token; `max_tokens` must be 1) and `prompt_logprobs: N` (N ≤ 20), from the model's own head over the prompt's rows (a 28,900-token document: mean NLL 0.6967 a token); `ignore_eos`; `cache_salt`
+- memory: the block drafter takes 2.0–2.5 GiB a node (measured after loading); the served KV pool at `memory_free_gib` 10 is 10.1 GiB a node, ~3.2M tokens (12.2 GiB, ~3.8M before)
+- common: the stopping rule for greedy sequences (patch 809 `spec_greedy`, default off); the optional engine call for prompt log-probabilities with `/v1/completions` `echo` + `logprobs` / `prompt_logprobs` (engines without the call keep the 400), `ignore_eos`, `cache_salt`
+- patches: 83 in `engine/src/model/patches.def`, 77 on by default
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.13 — 2026-12-12
 - memory: no kernel of the default build uses a bulk async copy any more — patches 2417 `mhc_fn_cpa` (the mHC schedules), 2122 `idx_hist_cpa` (the indexer's long-context decode pass) and 2034 `lat_pf_cpa` (the bf16 prompt attention), all on and bitwise the base kernels; on sm_121 the first launch of a bulk-copy kernel raised CUDA's per-thread stack (1.0 GiB a node), which now stays free
 - settings: `server.memory_free_gib` 12 → 10 (`serve.model.toml`): the KV pool takes 2 GiB more on each node

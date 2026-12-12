@@ -3,7 +3,8 @@
 // all-gather → hidden_norm → K / V of the 5 layers (own heads) → k norm + RoPE → rings), the block (embed → AR → 5
 // layers: norm, conv, q‖k‖v, norms + RoPE, ring store, attention, o → AR, conv, norm, conv, gate‖up, SwiGLU, down → AR,
 // conv → final norm), the mask rows' head (top 16 a vocab half → gather → merge), hidden_projection, edges, then the walk
-// (N × (walk row, sample_rows)), the q rows into spec.qs, the drafts to the host.
+// (N × (walk row, sample_rows)), the q rows into spec.qs, the drafts to the host. With DflOpt (dflash.h "Drafts a
+// round"): the walk's probabilities read back, the stopping rule on the host.
 #include "model/dflash.h"
 
 #include <fcntl.h>
@@ -175,6 +176,7 @@ struct Dflash::Impl {
   size_t ioff[I_N + 1] = {};
   uint8_t *hin = nullptr, *din = nullptr;
   int* htok = nullptr;
+  float* hprb = nullptr;  // the walk's probabilities on the host (P3303's rule)
   GemmWs ws;
   std::vector<uint32_t> nonce;
   cudaEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -237,6 +239,7 @@ Dflash::Dflash(const DflCfg& c, const DflShared& sh) : p_(std::make_unique<Impl>
     CUDA_CHECK(cudaMallocHost(&P.hin, o));
     P.din = dmalloc<uint8_t>(o);
     CUDA_CHECK(cudaMallocHost(&P.htok, NR * 4));
+    CUDA_CHECK(cudaMallocHost(&P.hprb, NR * 4));
   }
   P.ws = gemm_ws_alloc(std::max<int>(int(NR), 64), kH, 6144);
   CUDA_CHECK(cudaEventCreate(&P.ev0));
@@ -266,6 +269,7 @@ Dflash::~Dflash() {
     if (p) cudaFree(p);
   if (P.hin) cudaFreeHost(P.hin);
   if (P.htok) cudaFreeHost(P.htok);
+  if (P.hprb) cudaFreeHost(P.hprb);
   gemm_ws_free(P.ws);
   if (P.ev0) cudaEventDestroy(P.ev0);
   if (P.ev1) cudaEventDestroy(P.ev1);
@@ -501,16 +505,20 @@ void Dflash::Impl::cands(int B, int N) {
   DFL_CHK(s, "dfl.edges");
 }
 
-void Dflash::draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std::vector<DflRows>& rows, Spec& spec) {
+void Dflash::draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std::vector<DflRows>& rows, Spec& spec,
+                   const DflOpt& opt) {
   auto& P = *p_;
   cudaStream_t s = P.st();
   if (seqs.size() != rows.size()) qlog::fail("dflash", "draft: %zu sequences, %zu row sets", seqs.size(), rows.size());
-  const int B = int(seqs.size()), N = P.N, R = N + 1, MB = B * R, NR = B * N;
+  const int B = int(seqs.size()), N = P.N, R = N + 1, NR = B * N;
   if (!B) return;
   if (B > P.S) qlog::fail("dflash", "draft: %d sequences", B);
+  // P3303: the stopping rule cuts the drafts (calls of ≤ rule.solo sequences)
+  const bool ruled = opt.rule && B <= opt.rule->solo;
+  if (spec.ndraft() < N) qlog::fail("dflash", "draft: the round loop holds %d drafts a round, the block %d", spec.ndraft(), N);
   CUDA_CHECK(cudaEventRecord(P.ev0, s));
   P.ctx(aux, rows);
-  bool anyq = false;
+  bool anyq = false, anyg = false;
   int* ids = P.hat<int>(I_IDS);
   int* pos = P.hat<int>(I_POS);
   int* slr = P.hat<int>(I_SLOTR);
@@ -533,18 +541,37 @@ void Dflash::draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std
     const uint64_t nc = ++P.nonce[q.slot];  // ≥ 1: no draw shares a target draw's (or an earlier round's) counter
     for (int t = 0; t < N; t++) ctr[t * B + b] = uint64_t(uint32_t(q.pos + 1 + t)) | (nc << 32);
     anyq |= q.temp > 0.f;
+    anyg |= !(q.temp > 0.f);
   }
+  const bool gconf = ruled && opt.greedy && anyg;  // P809: a greedy row's q probability = its argmax's (the rule's input)
   CUDA_CHECK(cudaMemcpyAsync(P.din, P.hin, P.ioff[I_N], cudaMemcpyHostToDevice, s));
   P.block(B, R);
   P.cands(B, N);
-  for (int t = 0; t < N; t++) {
+  for (int t = 0; t < N; t++) {  // the walk: step t's q row, its draw and the draw's probability
     float* q = P.Q + size_t(t) * P.S * P.V;
     dfl::walk_row(P.SC, P.IDS, P.TOK + (t ? (t - 1) * B : 0), B, N, t, q, P.V, P.OLD + size_t(t) * P.S * dfl::kTopK, s);
     sample_rows(q, B, P.V, P.at<float>(I_TEMP), P.at<int>(I_TOPK), P.at<float>(I_TOPP), P.at<float>(I_MINP),
-                P.at<uint64_t>(I_SEED), P.at<uint64_t>(I_CTR) + size_t(t) * B, P.TOK + t * B, P.PROB, s);
+                P.at<uint64_t>(I_SEED), P.at<uint64_t>(I_CTR) + size_t(t) * B, P.TOK + t * B, P.PROB + t * B, s);
+    if (gconf) greedy_conf_rows(q, B, P.V, P.at<float>(I_TEMP), P.TOK + t * B, P.PROB + t * B, s);
   }
   DFL_CHK(s, "dfl.walk");
   CUDA_CHECK(cudaMemcpyAsync(P.htok, P.TOK, size_t(NR) * 4, cudaMemcpyDeviceToHost, s));
+  std::vector<int> nk(B, N);  // drafts each sequence keeps
+  if (ruled) {
+    // the rule (every rank the same values: the candidates are gathered, the draws and their probabilities the same)
+    CUDA_CHECK(cudaMemcpyAsync(P.hprb, P.PROB, size_t(NR) * 4, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    const SpecRule& rl = *opt.rule;
+    std::vector<float> qp(N);
+    for (int b = 0; b < B; b++) {
+      const bool grd = !(seqs[b]->temp > 0.f);
+      if (grd && !opt.greedy) continue;  // (greedy without P809: the whole block, as before)
+      for (int i = 0; i < N; i++) qp[i] = P.hprb[size_t(i) * B + b];
+      int n = 1;
+      while (n < N && rl.next(qp.data(), n, N, grd)) n++;
+      nk[b] = n;
+    }
+  }
   if (anyq) spec.qs_alloc();
   for (int b = 0; b < B; b++) {
     SpecSeq& q = *seqs[b];
@@ -552,20 +579,21 @@ void Dflash::draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std
     w.prob = q.temp > 0.f;
     if (!w.prob) continue;
     w.t = q.temp, w.tp = q.top_p, w.mp = q.min_p, w.tk = q.top_k;
-    // q rows of step t (b's row of the step block) → spec.qs[slot][t] (spec's ndraft = N)
-    CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * N * P.V, size_t(P.V) * 4, P.Q + size_t(b) * P.V,
-                                 size_t(P.S) * P.V * 4, size_t(P.V) * 4, N, cudaMemcpyDeviceToDevice, s));
+    // q rows of step t (b's row of the step block) → spec.qs[slot][t] (a slot's rows at spec's stride)
+    CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * spec.ndraft() * P.V, size_t(P.V) * 4, P.Q + size_t(b) * P.V,
+                                 size_t(P.S) * P.V * 4, size_t(P.V) * 4, nk[b], cudaMemcpyDeviceToDevice, s));
   }
   CUDA_CHECK(cudaEventRecord(P.ev1, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   CUDA_CHECK(cudaEventElapsedTime(&P.last_ms, P.ev0, P.ev1));
   P.last_B = B;
-  (void)MB;
   for (int b = 0; b < B; b++) {
     SpecSeq& q = *seqs[b];
-    q.drafts.resize(N);
-    q.conf.clear();
-    for (int t = 0; t < N; t++) q.drafts[t] = P.htok[t * B + b];
+    q.drafts.resize(nk[b]);
+    q.conf.clear(), q.qp.clear();
+    for (int t = 0; t < nk[b]; t++) q.drafts[t] = P.htok[t * B + b];
+    if (ruled)
+      for (int t = 0; t < nk[b]; t++) q.qp.push_back(P.hprb[size_t(t) * B + b]);
   }
 }
 

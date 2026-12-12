@@ -123,6 +123,9 @@ struct DecArgs {
   const float* ga4;
   float gs1, rgs1;
   const uint8_t* pool;  // P1200: the escape pool (expert blocks in the cs layout)
+  // P2609 moe_route_first: 0 the whole launch (the base) · 1 the routing alone (router items, tail items, the plan;
+  // plan_ready stays set) · 2 the expert items alone (after a phase-1 launch on the same scratch)
+  int phase;
 };
 }  // namespace
 
@@ -598,7 +601,10 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
   const int lane = threadIdx.x & 31, nw = gridDim.x * (kThreads / 32);
   const int M = a.M, NRG = (M + kRG - 1) / kRG, NR = kRT * kRP * NRG, NT = (M + 3) / 4, B2 = NR + NT;
   // first items spread over the CTAs (SMs): warp w of CTA b takes item w · grid + b; then the queue
-  int item = (threadIdx.x >> 5) * gridDim.x + blockIdx.x, ngrp = -1, total = 0x7fffffff;
+  // P2609: phase 1 ends at the plan (its items < B2), phase 2 numbers its items from B2 (the plan is there: the
+  // phase-1 launch is complete once this one's griddepcontrol.wait returns)
+  const int ph = a.phase, i0 = ph == 2 ? B2 : 0;
+  int item = i0 + (threadIdx.x >> 5) * gridDim.x + blockIdx.x, ngrp = -1, total = 0x7fffffff;
   bool first = true;
   if (item == 0 && lane == 0) a.S->ts[0] = gtime();
   for (;;) {
@@ -616,6 +622,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
       if (item < B2) {
         dec_tail(a, item - NR, lane, NT);
       } else {
+        if (ph == 1) break;  // (the routing alone: the last tail item's warp builds the plan)
         if (ngrp < 0) {
           wait_ge(&a.S->plan_ready, 1u, lane);
           __threadfence();
@@ -636,7 +643,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
       }
     }
     first = false;
-    item = int(take(&a.S->queue, lane)) + nw;
+    item = i0 + int(take(&a.S->queue, lane)) + nw;
   }
   if (!leave(&a.S->exits, unsigned(nw), lane)) return;
   __threadfence();
@@ -646,6 +653,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
     a.S->queue = 0;
     a.S->exits = 0;
     a.S->taildone = 0;
+    if (ph == 1) return;  // (plan_ready stays for the phase-2 launch, which clears it)
     a.S->plan_ready = 0;
     a.S->updone = 0;
     a.S->ts[3] = gtime();
@@ -1685,16 +1693,15 @@ void moe_scratch_free(MoeScratch* sc) {
   delete sc;
 }
 
-void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ldx, int M, bf16* out, int ldo,
-                 const bf16* shared, int* ids, float* wts, cudaStream_t s) {
-  if (M <= 0) return;
-  sc->last_kind = kind;
-  sc->last_M = M;
-  if (kind == kDec) {
+namespace {
+// the kDec launch: phase 0 whole, 1 the routing, 2 the experts (DecArgs::phase)
+void dec_launch(const MoeW* w, MoeScratch* sc, int phase, const bf16* x, int ldx, int M, bf16* out, int ldo,
+                const bf16* shared, int* ids, float* wts, cudaStream_t s) {
+  {
     if (M > kDecMax) qlog::fail("moe", "kDec M %d > %d", M, kDecMax);
     DecArgs a{w->ex, w->gs, w->rt, w->bias, x, ldx, M, ldo, out, shared, ids, wts,
               sc->rpart, sc->dlogits, sc->xf, sc->hf, sc->dy, sc->P, sc->S,
-              sc->dxq, sc->dxs, sc->dhq, sc->dhs, w->ga4, w->gs1, w->rgs1, w->pool};
+              sc->dxq, sc->dxs, sc->dhq, sc->dhs, w->ga4, w->gs1, w->rgs1, w->pool, phase};
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(sc->nblk_dec);
     cfg.blockDim = dim3(kThreads);
@@ -1707,6 +1714,29 @@ void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ld
     if (w->cs) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, true>, a));
     else if (w->fmt == kW4A4) CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<true, false>, a));
     else CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_dec<false, false>, a));
+  }
+}
+}  // namespace
+
+void moe_route(const MoeW* w, MoeScratch* sc, const bf16* x, int ldx, int M, int* ids, float* wts, cudaStream_t s) {
+  if (M <= 0) return;
+  sc->last_kind = kDec;
+  sc->last_M = M;
+  dec_launch(w, sc, 1, x, ldx, M, nullptr, 0, nullptr, ids, wts, s);
+}
+void moe_experts(const MoeW* w, MoeScratch* sc, int M, bf16* out, int ldo, const bf16* shared, cudaStream_t s) {
+  if (M <= 0) return;
+  if (sc->last_kind != kDec || sc->last_M != M) qlog::fail("moe", "moe_experts: no moe_route of %d rows before it", M);
+  dec_launch(w, sc, 2, nullptr, 0, M, out, ldo, shared, nullptr, nullptr, s);
+}
+
+void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ldx, int M, bf16* out, int ldo,
+                 const bf16* shared, int* ids, float* wts, cudaStream_t s) {
+  if (M <= 0) return;
+  sc->last_kind = kind;
+  sc->last_M = M;
+  if (kind == kDec) {
+    dec_launch(w, sc, 0, x, ldx, M, out, ldo, shared, ids, wts, s);
     return;
   }
   if (ldx % 8 || ldo % 8) qlog::fail("moe", "prefill needs 16-B aligned rows (ldx %d, ldo %d)", ldx, ldo);

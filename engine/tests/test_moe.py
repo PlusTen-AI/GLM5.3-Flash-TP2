@@ -33,7 +33,8 @@ torch.backends.cuda.matmul.allow_tf32 = False
 
 
 # this family's patches (patches.def 610–619): name, step kind, M checked
-PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_pf_router2", 1, (4096, 8192)), ("moe_pf_hg", 1, (4096, 8192))]
+PATCHES = [("moe_pf_t128", 1, (4096, 8192)), ("moe_pf_router2", 1, (4096, 8192)), ("moe_pf_hg", 1, (4096, 8192)),
+           ("moe_route_first", 0, (1, 3, 6, 12, 24, 64))]
 
 
 def synth(seed=1):
@@ -294,6 +295,28 @@ def main(parts):
             print(f"[patch] {'OK' if ok else 'FAIL'} {name} on == off bitwise at M {', '.join(map(str, Ms))}"
                   + (" · " + "; ".join(bad) if bad else ""))
         torch.cuda.synchronize()
+
+    if "route" in parts:  # P2609 moe_route_first: the kDec launch whole (off) vs routing + experts (on), ms of the call
+        import statistics                                         # alone (L2 flushed; 5 alternating blocks of 9 calls)
+        was = m.patch_on("moe_route_first")
+        for M in (1, 3, 6, 12, 24):
+            xx = x8[:M].contiguous()
+            t = {False: [], True: []}
+            for _ in range(5):
+                for on in (False, True):
+                    m.set_patch("moe_route_first", on)
+                    t[on].append(m.time_ms(h4, sc, 0, xx, 9))
+            m.set_patch("moe_route_first", False)
+            m.forward(h4, sc, 0, xx)
+            ph = m.phases(sc)
+            nd = m.distinct(sc)
+            a_, b_ = statistics.median(t[False]), statistics.median(t[True])
+            print(f"[route] kDec M {M} ({nd} experts): whole {a_:.4f} [{min(t[False]):.4f} … {max(t[False]):.4f}] → "
+                  f"routing + experts {b_:.4f} [{min(t[True]):.4f} … {max(t[True]):.4f}] ms ({(b_ / a_ - 1) * 100:+.2f} %) · "
+                  f"the whole launch's phases, µs from its start: logits {ph[0]:.1f} · tail start {ph[1]:.1f} · tail "
+                  f"item 0 routed {ph[2]:.1f} · tails done {ph[3]:.1f} · plan ready {ph[4]:.1f} · last gate/up item "
+                  f"{ph[5]:.1f} · last warp out {ph[6]:.1f}", flush=True)
+        m.set_patch("moe_route_first", was)
 
     if any(p_ == "ms" or p_.startswith("ms:") for p_ in parts):  # one timed run: base (P2707, P1200, P2602 off, expanded scales) | the regime's runtime patches (prefill) | + P1200
         bc_, esc = m.bytes(h4)

@@ -228,6 +228,7 @@ def load_ref(dev):
 def check():
     N, AUXL = 7, (6, 15, 25, 34, 43)
     E = engine(2, 8192, N, "dflash")
+    E.patch("dflash_rule", False)  # (P3303 off: every round keeps the whole block — the reference comparison's form)
     ids = prompt_ids()
     n = len(ids)
     say(f"[check] prompt {n} tokens · drafter {E.drafter()} · drafts {N}")
@@ -297,6 +298,18 @@ def check():
     k = next((i for i in range(T) if spec[i] != plain[i]), T)
     say(f"[check] greedy {T} tokens: DFlash2 rounds {rounds} (accepted {st['accepted']:.0f} of {st['verified']:.0f} "
         f"drafts) == plain decoding: {same}" + ("" if same else f" (first difference at {k}: {spec[k]} vs {plain[k]})"))
+    # P3303 dflash_rule: the same prompt with the stopping rule cutting each round's drafts == plain decoding too
+    E.patch("dflash_rule", True)
+    prefill(E, 0, ids)
+    spec, ks = [E.spec_begin(0, 0.0, 1, 0, 0, 1.0, 0.0)], []
+    E.spec_stats(True)
+    while len(spec) < T:
+        ks.append(len(E.spec_drafts(0)))
+        spec += E.spec_round([0], True)[0]
+    st = E.spec_stats(True)
+    same = spec[:T] == plain[:T]
+    say(f"[check] greedy {T} tokens, P3303 rule: {len(ks)} rounds, drafts verified a round {'/'.join(map(str, ks))} "
+        f"(accepted {st['accepted']:.0f} of {st['verified']:.0f}) == plain decoding: {same}")
     E.close()
 
 

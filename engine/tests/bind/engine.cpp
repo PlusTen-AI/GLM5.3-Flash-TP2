@@ -11,6 +11,7 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -26,6 +27,7 @@
 #include "model/patches.h"
 #include "model/vision.h"
 #include "iface_bind.h"
+#include "lp_bind.h"
 
 using namespace glm53f;
 
@@ -102,9 +104,12 @@ int drafter_of(const std::string& d) {
   return 0;
 }
 // iface 1 init(cfg) → facts. cfg.draft: {kind (server/model.py DRAFTER), n (drafts a round)} — the drafter is made here
-// (its caches are declared with the target's); None: no drafter. cfg.extra: draft_dir (the DFlash2 checkpoint). The
+// (its caches are declared with the target's); None: no drafter. cfg.extra: draft_dir (the DFlash2 checkpoint),
+// mtp_drafts (patch 3301: the MTP's own drafts a round beside the block drafter; none: 5). Kind "mtp" with patch 3301
+// dflash2 on: the block drafter is loaded beside it (model/dfl_pick.cc; its files missing: the MTP alone). The
 // pool (cfg.pool) is sized by kv_pool_init after the warm-up: nothing to do here.
 int g_ndraft_facts = 0;
+int g_kind = 0;  // init's drafter kind (draft_init checks its own against it)
 py::dict init(const py::dict& cfg) {
   const ifb::Cfg k = ifb::read_cfg(cfg);
   if (k.world != 2) qlog::fail("init", "world %d: GLM-5.3-Flash's engine runs on 2 ranks (server/model.py WORLDS)", k.world);
@@ -112,14 +117,21 @@ py::dict init(const py::dict& cfg) {
   c.model_dir = k.model, c.table = k.table, c.rank = k.rank, c.head_ip = k.head_ip, c.slots = k.slots, c.ctx = k.ctx;
   c.max_rows = k.max_rows, c.logit_rows = std::max(k.logit_rows, k.slots), c.port = k.port, c.mtp = k.draft;
   c.ndraft = k.draft ? k.draft_n : 1;  // drafts a round (server/model.py DRAFTS; the drafter and core/spec are sized by it)
-  c.drafter = drafter_of(k.draft ? k.draft_kind : std::string("mtp")), c.draft_dir = k.get("draft_dir");
+  c.drafter = g_kind = drafter_of(k.draft ? k.draft_kind : std::string("mtp")), c.draft_dir = k.get("draft_dir");
+  // P3301: the block drafter beside the MTP, one a sequence a round — asked here, decided by the engine where the
+  // ranks agree (its files on every rank); mtp_drafts: the MTP's own count then (and for a larger n than it makes)
+  c.pick = k.draft && c.drafter == kDraftMtp && patch::on(patch::dflash2);
+  {
+    const std::string m = k.get("mtp_drafts");
+    c.mtp_ndraft = m.empty() ? 0 : std::atoi(m.c_str());
+  }
   {
     py::gil_scoped_release nogil;
     g_e = std::make_unique<Engine>(c);
     samp_init(g_e->cfg().logit_rows);
     g_pen.assign(k.slots, PenSeen{nullptr, nullptr, nullptr});
   }
-  g_ndraft_facts = !k.draft ? 0 : g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
+  g_ndraft_facts = !k.draft ? 0 : g_e->both() ? g_e->max_drafts() : g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
   return ifb::facts(k.world, kVocab, kMaxSeqRows, g_ndraft_facts);
 }
 void engine_close() {
@@ -220,7 +232,8 @@ void pen_add(int slot, const std::vector<int>& toks) {
 void draft_make() {
   const EngineCfg& c = g_e->cfg();
   // core/spec's q rows are [slots][drafts a round][vocab] of the drafter that drafts
-  const int nd = g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
+  // (P3301, both drafters: the longer one's — the DFlash2 block)
+  const int nd = g_e->both() ? g_e->max_drafts() : g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
   g_spec = std::make_unique<Spec>(c.slots, c.logit_rows, std::max(1, nd), kVocab, g_e->stream());
   g_e->spec = g_spec.get();
   g_tg = g_e->target();
@@ -265,6 +278,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   float* row = const_cast<float*>(g_e->step_logits()) + size_t(lrow) * kVocab;
   const int tok = g_spec->first(r, row);
   r.src_ok = true;
+  g_e->pick_begin(slot, !(temp > 0.0));  // P3302: a new reply — the chooser starts over (nothing without both drafters)
   if (draft) g_e->draft_held({&r}), dcap({&r});
   return tok;
 }
@@ -278,6 +292,14 @@ std::map<std::string, double> spec_stats(bool reset) {
   if (!g_spec) return {};
   const SpecStats s = g_spec->stats;
   if (reset) g_spec->stats = SpecStats{};
+  if (g_e->both()) {  // P3301: the sequence-rounds, rows and tokens by drafter, the chooser's probes
+    std::map<std::string, double> m{{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit},
+                                    {"ms_draft", s.ms_draft}, {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)},
+                                    {"rows", double(s.rows)}, {"verified", double(s.verified)},
+                                    {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+    for (const auto& [k, v] : g_e->pick_stats(reset)) m[k] = v;
+    return m;
+  }
   return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
           {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
           {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
@@ -303,8 +325,8 @@ void drafter_use(const std::string& d, int ndraft) {
 // thresholds: XX_SPEC_TH, core/spec)
 py::dict draft_init(const std::string& kind, const py::dict& args) {
   if (!g_e->cfg().mtp) qlog::fail("draft_init", "no drafter: init's cfg.draft was None");
-  if (drafter_of(kind) != g_e->cfg().drafter)
-    qlog::fail("draft_init", "drafter %s, init made %s", kind.c_str(), g_e->cfg().drafter == kDraftDflash ? "dflash" : "mtp");
+  if (drafter_of(kind) != g_kind)
+    qlog::fail("draft_init", "drafter %s, init made %s", kind.c_str(), g_kind == kDraftDflash ? "dflash" : g_kind == kDraftBoth ? "both" : "mtp");
   if (py::len(args)) qlog::fail("draft_init", "GLM's drafter takes no args (%d given)", int(py::len(args)));
   {
     py::gil_scoped_release nogil;
@@ -414,6 +436,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dfl_head", [](bool nv) { g_e->dflash()->t_head(nv); });
   m.def("dfl_w4", [](bool on) { g_e->dflash()->t_w4(on); });
   m.def("dfl_ms", []() { return g_e->dflash() ? g_e->dflash()->t_last_ms() : 0.0; });
+  // P3301 tests (engine/tests/conc_prof.py 'dfl='): −1 the chooser, 0 every sequence the MTP, 1 DFlash2 — between
+  // replies (both ranks); dfl_both: both drafters are loaded
+  m.def("dfl_force", [](int f) { g_e->dfl_force(f); }, nogil());
+  m.def("dfl_both", []() { return g_e->both(); });
+  // P3303 tests (conc_prof.py 'dth='): the block drafter's stopping thresholds of drafts 2, 3, … (sampled and greedy
+  // alike; empty: keep) → the ones in effect (both ranks: the same values, or the ranks' rounds part)
+  m.def("dfl_th", [](const std::vector<double>& th) {
+    SpecRule& r = g_e->dfl_rule();
+    for (size_t i = 0; i < th.size() && i + 2 <= size_t(kSpecRuleMax); i++) r.th[i + 2] = r.thg[i + 2] = float(th[i]);
+    std::vector<double> out;
+    for (int i = 2; i <= kSpecRuleMax; i++) out.push_back(r.thg[i]);
+    return out;
+  }, py::arg("th") = std::vector<double>{});
+  // each draft's own q probability of the slot's drafts in hand (the stopping rule's input; empty without a rule)
+  m.def("spec_qp", [](int s) { return g_sq.at(s).qp; });
   m.def("dfl_mem", []() {  // (weights, work buffers) bytes of the DFlash2 drafter on this rank
     Dflash* d = g_e->dflash();
     return std::vector<double>{d ? double(d->weight_bytes()) : 0.0, d ? double(d->work_bytes()) : 0.0};
@@ -437,6 +474,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("rep"), py::arg("freq"), py::arg("pres"), nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
+  // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
+  lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
   m.def("reset", [](int s) { g_sq.erase(s), g_e->reset(s); }, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());

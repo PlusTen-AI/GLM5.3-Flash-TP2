@@ -57,7 +57,7 @@ Every all-reduce of bf16 partials is `bf16(a + b)`, a two-rank sum without order
 embedding; the logits); over P001's dual-rail RDMA (NCCL with the patch off — the same sums).
 
 Memory per rank: ~87 GiB of weights and the engine's copies ([load_plan.md](../engine/src/model/load_plan.md); rank 0
-also the vision tower, 0.36 GiB + workspaces). Growing caches per token on one rank: 3,366 B (12 layers' FP8 latent
+also the vision tower, 0.36 GiB + workspaces; the DFlash2 drafter 1.41 GiB a rank + 0.31 GiB of context rows). Growing caches per token on one rank: 3,366 B (12 layers' FP8 latent
 rows 528 B and pooled keys 132 B per 4 tokens, halved by the position split); fixed per slot: the KDA state, 70.4 MiB,
 and its verify records, ~38 MiB.
 
@@ -120,7 +120,7 @@ and its verify records, ~38 MiB.
   history's next token, not the prompt's), and a free slot takes over a busy slot's checkpoint with the caches below
   it shared (the same memory mapped twice).
 - Rollback after a verify: positional rows need nothing — the next step rewrites every rejected position before
-  reading it. The KDA state is not written per draft: a verify keeps per-row records (up to 16 rows a sequence), the
+  reading it. The KDA state is not written per draft: a verify keeps per-row records (room for 16 rows a sequence; a verify step is at most 13), the
   commit stores how many rows were kept, and the state's next use replays them first — bitwise plain decoding's state.
 
 ## Speculative decoding (`engine/src/model/mtp.cc`)
@@ -133,26 +133,42 @@ and its verify records, ~38 MiB.
   drawn with its own temperature / top-k / top-p / min-p and seed, and those q rows go to the acceptance; greedy
   drafts are argmax. The drafting is a CUDA graph in two parts (P752).
 - **Drafts a round** (P684 `spec_adapt`, `core/spec.h` SpecRule): a one-sequence round drafts j + 1 only while
-  Π_{i≤j} q_i(d_i) ≥ 0.56 / 0.61 / 0.58 / 0.59, up to `server/model.py` DRAFTS (5); rounds of more sequences, greedy
-  ones and the first round after a prompt draft 2. The decision for a draft never reads that draft, so the output
-  distribution is unchanged.
+  Π_{i≤j} q_i(d_i) ≥ 0.56 / 0.61 / 0.58 / 0.59, up to the MTP's 5 (`server/model.py` MTP_DRAFTS); rounds of more sequences and the
+  first round after a prompt draft 2. The decision for a draft never reads that draft, so the output distribution is
+  unchanged. A greedy request (temperature 0) takes the same rule (P809 `spec_greedy`; off: a fixed 2): its drafts
+  are the MTP's argmax tokens, each with the MTP's own probability of it at temperature 1 as q_i, against the greedy
+  thresholds `SpecRule::thg` — any verified length gives plain decoding's tokens, so only the rows a round verifies
+  change.
 - **Verify**: one target step over `[last, d_0 … d_k]` of every sequence (all logits); accept with `spec_accept`
   (`kernels/sample`) and the drafts' q (accept with p(d) / q(d), else resample from the residual; P016 block
   verification for T > 0, the same distribution; greedy requests: argmax matching).
 - **Copy drafts** (P168, `server/copy_draft.py`): a request decoding alone whose reply repeats text of its history
-  verifies the tokens that followed that text there in place of the drafter's (up to `copy_rows` 16 rows, the KDA
-  records); each verify row is drawn as plain decoding draws it, so the reply is the one it gets without copying; a
-  wrong copy only costs rows.
-- **DFlash2** (`engine/src/model/dflash.cc`, `server/model.py` DRAFTER `"dflash"`): `incoai/GLM-5.3-Flash-DFlash2`
-  as a block drafter over the target's hidden rows, in the tree and checked (greedy drafts = plain decoding), off:
-  slower here than the MTP.
+  verifies the tokens that followed that text there in place of the drafter's (up to `copy_rows` 13 rows: what the
+  indexer's ring lets a verify step roll back — 16 positions less an open pool's 3 earlier members); each verify row
+  is drawn as plain decoding draws it, so the reply is the one it gets without copying; a wrong copy only costs rows.
+- **DFlash2** (`engine/src/model/dflash.cc`, `dfl_pick.cc`; patches 3301 `dflash2`, 3302 `draft_pick`, 3303
+  `dflash_rule`, 3300 `dflash_w4`): `incoai/GLM-5.3-Flash-DFlash2`, a block drafter over the target's hidden rows (the
+  mean of the four mHC streams entering layers 6, 15, 25, 34, 43): one forward gives 7 drafts — the anchor and 7 mask
+  rows through 5 layers, the target's head on the mask rows, each rank's top 16 merged, the selector's walk. It is
+  loaded beside the MTP when its files are on both nodes (`./start.sh download` fetches them; without them the engine
+  starts with the MTP alone and says so), its layers read as NVFP4 copies. **Which drafter a round**: a greedy
+  request decoding alone is drafted by one of the two, chosen round by round from the request's own rounds — emitted
+  tokens per table ms (`core/spec.h` SpecPick: starts on the MTP, probes the block drafter, takes over at +5 %, falls
+  back at −5 %; no clock, so both ranks and every replay choose alike). Rounds of several requests and sampled
+  requests draft with the MTP as before (patch 3305 `draft_pick_sampled`, off, would give sampled requests to the
+  chooser). The drafter that does not draft a round is kept current: the MTP's caches take a DFlash2 round's kept
+  rows; the block drafter's context rows of an MTP round are set aside and written when it next drafts.
+  **Its verify rows**: the block is one forward whatever is verified, so only the rows are chosen — the same stopping
+  rule as the MTP's, on the walk's own probability of each draft it took (thresholds 0.45 0.42 0.40 0.39 0.39 0.38
+  from its measured greedy rates). Any choice is exact: the target verifies every draft with the q it came from.
+  DRAFTER `"dflash"` runs it alone.
 
 ## Kernels (`engine/src/kernels/<family>`)
 
 | family | what |
 |---|---|
 | `gemm` | MXFP8 and FP8-block linears: one skeleton (decode, mid and prefill tiles, K splits by shape, fused activation quantization, SwiGLU epilogues) × the format's tile load and scales |
-| `moe` | router + top-8, NVFP4 W4A4 experts (decode and mid rows as one persistent launch: router, routing, experts, combine; 128-row prefill tiles P2707), W4A16 for the MTP, compressed scales (P1200), combine in expert-id order |
+| `moe` | router + top-8, NVFP4 W4A4 experts (decode and mid rows as two persistent launches — the routing, launched before the shared expert, then the experts and the combine: P2609; 128-row prefill tiles P2707), W4A16 for the MTP, compressed scales (P1200), combine in expert-id order |
 | `mla` | absorb (W_UK), sparse attention over the FP8 cache (bf16 Q / P at decode P2017, FP8 Q / P in prefill P2028–P2019, warp-specialized P2016), partial merge, W_UV |
 | `indexer` | head weights, query rotation, LayerNorm + pooling + ring, e4m3 scores, exact top-512 selection (long-context decode P2108–P2112, prefill P2110 / P2113), the two-rank merge (P2111) — the selection kernels from the common `kernels/idxsel` |
 | `kda` | the KDA core: decode / verify recurrence with records, the chunked prefill core (warp-specialized P2500 / P2502), snapshots |
@@ -171,7 +187,7 @@ stays; a patch adds a variant (`kernels/<family>/pNNN_<name>.cu(h)` or a branch 
 switch: `[patches] name = false` in `serve.local.toml`, or `G53_PATCHES="+name,-name"`. A patch that changes
 arithmetic must give the base's bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py): a long prefill,
 prefill chunks, decode, multi-row and mixed-slot steps, drafts and verify rows, copy rounds, checkpoint restores, all
-with the patch off against on). Patches that change only the drafts or how many are made (P801, P684, P3300) keep the
+with the patch off against on). Patches that change only the drafts, who makes them or how many are made (P801, P684, P809, P3300–P3303) keep the
 output distribution; their drafts differ by design. A prefill kernel under the prefill rule passes the reference gate
 instead. Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only
 4000s); patches.def keeps each renumbered line's earlier number.

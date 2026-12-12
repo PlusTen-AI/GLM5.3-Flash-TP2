@@ -16,6 +16,8 @@ worker_addr = ["10.0.0.2"]
 [paths]
 # Required. The checkpoint folder, the same path on both nodes (./start.sh download fills it).
 weights = "/home/user/models/GLM-5.3-Flash-FP4-Local"
+# The block drafter (optional) is a folder GLM-5.3-Flash-DFlash2 beside this one, on both nodes: ./start.sh download
+# fetches it too; without it the server runs with the MTP drafter alone (./start.sh check says which).
 # (the ablit weights: "/home/user/models/GLM-5.3-Flash-FP4-Local-ablit" — ./start.sh download ablit; README "Weights")
 
 # ---- Often changed: uncomment what you need (the values shown are the defaults) ----
@@ -31,8 +33,9 @@ weights = "/home/user/models/GLM-5.3-Flash-FP4-Local"
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
 
 # [decode]
-# draft = true                      # speculative decoding with the model's drafter (false = plain decoding, the drafter not loaded)
+# draft = true                      # speculative decoding with the model's drafters (false = plain decoding, no drafter loaded)
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
+# copy_rows = 13                    # rows a copy round verifies at most (2 … 13)
 
 # [thinking]
 # budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_budget wins

@@ -20,7 +20,9 @@
 // P684 spec_adapt (core/spec.h SpecRule): step 0 and each chain step as their own pieces (graphs), each piece's drafts
 // and q probabilities read back, the next chain step run only while some sequence's stopping rule continues; each
 // sequence keeps the drafts its rule reached (the same draws, counters and kernels as the whole chain: a kept draft is
-// bitwise the base's).
+// bitwise the base's). P809 spec_greedy: in those pieces a greedy sequence stops by the rule too instead of at
+// rule.fixed — its drafts are the same argmax tokens, each with its probability at temperature 1 (kernels/sample
+// greedy_conf_rows after the step's sample_rows) against rule.thg; only how many of them a round verifies changes.
 #include "model/mtp.h"
 
 #include <algorithm>
@@ -177,6 +179,7 @@ struct Mtp::Impl {
   int* htok = nullptr;  // pinned [ND][S]
   float *PRB = nullptr, *hprb = nullptr;  // [ND][S] each draft's own q probability (sample_rows' prob): device, pinned
   int k_end = 0;        // forward(): chain steps 1 … k_end − 1 (the whole chain: nd_run; P684 pieces: 1)
+  bool gconf = false;   // P809: this call's greedy rows get their argmax's probability in PRB (head_step; P684 pieces)
   int pf_end = 0;       // head_step k prefetches the next step's eh_proj (P753 window 0) while k + 1 < pf_end
   GemmWs ws;
   moe::MoeScratch* msc = nullptr;
@@ -188,6 +191,8 @@ struct Mtp::Impl {
   cudaStream_t cps = nullptr;
   cudaEvent_t qs_fork = nullptr, qs_done = nullptr;
   float* qs_dst = nullptr;  // spec.qs this call (null: the rows are copied after the graph, as the base)
+  int qnd = 0;              // a slot's q rows in spec.qs: the round loop's stride (Spec::ndraft() ≥ ND; a second, longer
+                            // drafter beside this one sizes it — patch 3301)
   bool qs_out = false;
   double pfc[kPfCfg] = {12, 3, 9, 3, 3, 4, 2, 230};  // window MiB (W0 … W5), delay µs, GB/s — G53_MTP_L2PF overrides
   StepInputs in;
@@ -588,10 +593,14 @@ void Mtp::Impl::head_step(int k, int B) {
   sample_rows(lf, B, V, at<float>(I_TEMP), at<int>(I_TOPK), at<float>(I_TOPP), at<float>(I_MINP), at<uint64_t>(I_SEED),
               at<uint64_t>(I_CTR) + size_t(k) * S, TOK + size_t(k) * S, PRB + size_t(k) * S, s);
   MTP_CHK(s, "mtp.sample");
+  if (gconf) {  // P809: a greedy row's q probability = its argmax's probability (the stopping rule's input)
+    greedy_conf_rows(lf, B, V, at<float>(I_TEMP), TOK + size_t(k) * S, PRB + size_t(k) * S, s);
+    MTP_CHK(s, "mtp.gconf");
+  }
   if (qs_dst) {  // P3001: this step's q rows under the next step
     CUDA_CHECK(cudaEventRecord(qs_fork, s));
     CUDA_CHECK(cudaStreamWaitEvent(cps, qs_fork, 0));
-    dhead::qs_rows(lf, B, V, at<int>(I_LSLOT), at<float>(I_TEMP), qs_dst, long(ND) * V, k, cps);
+    dhead::qs_rows(lf, B, V, at<int>(I_LSLOT), at<float>(I_TEMP), qs_dst, long(qnd) * V, k, cps);
     qs_out = true;
   }
 }
@@ -851,6 +860,8 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   for (int b = 0; b < B; b++) anyq |= on[b]->temp > 0.f;
   if (anyq) spec.qs_alloc();
   P.qs_dst = anyq && patch::on(patch::mtp_qs_side) && !sync_mode() ? spec.qs : nullptr;
+  if (spec.ndraft() < P.nd_run) qlog::fail("mtp", "draft: the round loop holds %d drafts a round, the chain %d", spec.ndraft(), P.nd_run);
+  P.qnd = spec.ndraft();  // (in the graph keys: P3001's copies are captured with it)
   CUDA_CHECK(cudaEventRecord(P.ev0, s));
   P.send();
   P.pf_on = patch::on(patch::mtp_l2pf) && !sync_mode();
@@ -864,11 +875,18 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   const int ke = adapt ? std::min(P.nd_run, std::max(1, spec.rule.fixed)) : P.nd_run;
   std::vector<int> nk(B, ke);  // drafts each sequence keeps
   int steps = ke;              // chain steps run (step 0 included)
+  // P809 spec_greedy (with P684, in its pieces only): a greedy sequence's drafts by the rule too — its q probability
+  // = its argmax's (head_step's greedy_conf_rows), against rule.thg. Off, or a call of more than rule.solo sequences,
+  // or the first drafts after the prompt: rule.fixed, as before. A sampled sequence's branch below is the same either way
+  const bool grule = adapt && patch::on(patch::spec_greedy);
+  bool anyg = false;
+  for (int b = 0; b < B; b++) anyg |= !(on[b]->temp > 0.f);
+  P.gconf = false;
   if (!adapt || B > spec.rule.solo || held) {
     P.k_end = P.pf_end = ke;
     auto fwd = [&] { P.forward(M, B, sel, bucket); };
     if (gr) {
-      const std::vector<long> key{B, M, ke, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, patch::hash()};
+      const std::vector<long> key{B, M, ke, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, P.qnd, patch::hash()};
       P.graphs.run(key, np, P.c.graph_cap, s, fwd, [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
     } else {
       fwd();
@@ -880,9 +898,11 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     // each piece its own graph, its drafts and q probabilities read back before the next is decided (every rank the
     // same values: the logits rows are gathered, the draws and the rule the same)
     P.k_end = 1, P.pf_end = P.nd_run;
+    P.gconf = grule && anyg;  // (in the graph keys: a graph keeps the kernels of its capture)
+    const long gcf = P.gconf;
     auto f0 = [&] { P.forward(M, B, sel, bucket); };
     if (gr) {
-      const std::vector<long> key{B, M, P.nd_run, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, -1, patch::hash()};
+      const std::vector<long> key{B, M, P.nd_run, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, gcf, P.qnd, -1, patch::hash()};
       P.graphs.run(key, np, P.c.graph_cap, s, f0, [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
     } else {
       f0();
@@ -894,9 +914,10 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
       bool any = false;
       for (int b = 0; b < B; b++) {
         if (nk[b] < n) { go[b] = 0; continue; }  // (stopped earlier)
-        if (on[b]->temp > 0.f) {
+        const bool smp = on[b]->temp > 0.f;
+        if (smp || grule) {  // (greedy under P809: the argmax probabilities against rule.thg)
           for (int i = 0; i < n; i++) qp[i] = P.hprb[size_t(i) * P.S + b];
-          go[b] = spec.rule.next(qp.data(), n, P.nd_run);
+          go[b] = spec.rule.next(qp.data(), n, P.nd_run, !smp);
         } else {
           go[b] = n < ke;
         }
@@ -909,7 +930,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     for (int k = 1; k < P.nd_run && decide(k); k++) {
       auto fk = [&] { P.chain_step(k, B), P.pf_join(); };
       if (gr) {
-        const std::vector<long> key{B, k, P.nd_run, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, -2, patch::hash()};
+        const std::vector<long> key{B, k, P.nd_run, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, gcf, P.qnd, -2, patch::hash()};
         P.graphs.run(key, 1, P.c.graph_cap, s, fk, [&](int) { fk(); });
       } else {
         fk();
@@ -926,7 +947,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
     if (!w.prob) continue;
     w.t = q.temp, w.tp = q.top_p, w.mp = q.min_p, w.tk = q.top_k;
     if (!P.qs_dst)  // (P3001 copied them inside the forward)
-      CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * P.ND * P.V, size_t(P.V) * 4, P.LF + size_t(b) * P.V,
+      CUDA_CHECK(cudaMemcpy2DAsync(spec.qs + size_t(q.slot) * P.qnd * P.V, size_t(P.V) * 4, P.LF + size_t(b) * P.V,
                                    size_t(P.S) * P.V * 4, size_t(P.V) * 4, steps, cudaMemcpyDeviceToDevice, s));
   }
   CUDA_CHECK(cudaEventRecord(P.ev1, s));

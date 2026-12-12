@@ -35,7 +35,8 @@
 //     (the drafter writes positions < q.pos only), reset(slot) when the slot starts over (with Caches::reset), reset(slot,
 //     q) when it takes over another slot's checkpoint at q (Caches::ckpt_share), rewind(slot, q) after a prefix checkpoint
 //     restore (its row q − 1 keeps the earlier continuation's next token: draft quality only).
-//   · core/spec's Spec built with ndraft = MtpCfg::ndraft (spec.qs is [slots][ndraft][vocab]).
+//   · core/spec's Spec built with ndraft ≥ MtpCfg::ndraft (spec.qs is [slots][Spec::ndraft()][vocab]: the q rows are
+//     written at the round loop's stride — a second, longer drafter beside this one sizes it, patch 3301).
 //   · open (kernels/indexer): IdxCache addresses a slot's pages as slot · slot_pages · kIdxPage, but core/cache's pooled
 //     kinds (P125) give 2 MiB-chunk slot strides, not whole pages (8448 B) — bind() then keeps the drafter's indexer pool
 //     in private memory (a warning; 17 MiB a slot at 1M). A byte slot stride in IdxCache removes it (the target's 11
@@ -47,7 +48,9 @@
 // temp 0: argmax drafts, qd[slot].prob = false. q.qp: each draft's own q probability (sample_rows' prob; 1 greedy).
 // P684 spec_adapt on: in a call of ≤ spec.rule.solo sequences q.drafts holds the drafts spec.rule's stopping rule
 // reached (1 … ndraft; greedy: rule.fixed), the chain cut where no sequence continues; larger calls: rule.fixed drafts. Every rank makes the same drafts (same logits rows after
-// the gather).
+// the gather). P809 spec_greedy on (with P684): a greedy sequence of such a call (not its first drafts after the
+// prompt) stops by the rule as well — q.qp then holds each draft's argmax probability at temperature 1 (the rule's
+// input, against rule.thg) instead of 1. The drafts themselves are the same tokens.
 //
 // TP2 (docs/model.md "TP2 placement"): q_a ‖ kv_a, norms, router, indexer replicated; eh_proj replicated or (MtpCfg::
 // eh_split) by output columns + u all-gathered; q_b / kv_b by heads
