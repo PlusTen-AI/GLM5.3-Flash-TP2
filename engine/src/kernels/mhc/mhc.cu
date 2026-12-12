@@ -1,6 +1,6 @@
 // mhc.cu — GLM mHC (contract, arithmetic and the GLM / ERNIE differences: mhc.h). Pre, post + pre and the layer-0 pre
 // are the common library's schedules (kernels/mhc/mhc_lib.cuh) under GLM's policy, chosen here by the step kind and
-// the patch switches (P2407 mhc_pf_tw, P2408 mhc_pf_discard, P2409 mhc_dec_early); the head (last post + hc_contract +
+// the patch switches (P2407 mhc_pf_tw, P2408 mhc_pf_discard, P2409 mhc_dec_early, P2417 mhc_fn_cpa); the head (last post + hc_contract +
 // model.norm) is this engine's, written with the library's helpers.
 #include "kernels/mhc/mhc.h"
 
@@ -95,15 +95,18 @@ void run(const MhcW& m, const bf16* in, bf16* R, int r0, int M, float* post, flo
   if (!w) qlog::fail("mhc", MODE == 2 ? "layer-0 pre on a mixer without fnb" : "mixer not uploaded");
   lib::Args a = lib::make_args(w, m.sb, m.nw, in, R, r0, M, post, comb, inp);
   if (g_base) return lib::base<Policy, MODE>(a, s);
+  // P2417: the schedules' cpa forms — the chunk's fn by cp.async pieces instead of the bulk copy (the same bits; the
+  // bulk forms are never launched then: their first launch raises the context's stack limit, mhc_lib.cuh cpa_load)
+  const bool cpa = patch::on(patch::mhc_fn_cpa);
   if constexpr (MODE == 3 || MODE == 2) {
     if ((MODE == 3 || k == Kind::prefill) && patch::on(patch::mhc_pf_tw))  // P2407 (P2408)
-      return lib::pf2<Policy, MODE>(a, g_pf_nb, patch::on(patch::mhc_pf_discard), s);
+      return lib::pf2<Policy, MODE>(a, g_pf_nb, patch::on(patch::mhc_pf_discard), s, cpa);
   }
   if constexpr (MODE == 3) {
-    lib::pf<Policy, MODE>(a, 2, s);
+    lib::pf<Policy, MODE>(a, 2, s, cpa);
   } else {
     a.early = k == Kind::dec && patch::on(patch::mhc_dec_early);  // P2409
-    lib::chunk_rows<Policy, MODE>(a, k == Kind::prefill ? lib::kPfRB : lib::kDecRB, true, s);
+    lib::chunk_rows<Policy, MODE>(a, k == Kind::prefill ? lib::kPfRB : lib::kDecRB, true, s, cpa);
   }
 }
 

@@ -595,12 +595,14 @@ void sq_init() {
   }();
   (void)done;
 }
-// P2112's ring + staged rows + counts: up to 98 KiB
+// P2112's ring + staged rows + counts: up to 98 KiB. CPA: P2122's form — only the form that runs is touched (the bulk
+// form's first use raises the context's stack limit: p645_dec.cuh)
+template <bool CPA>
 void sqh_init() {
   static const bool done = [] {
     const int b = int(p645::kSmemMax);
-    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<false, CPA>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
+    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<true, CPA>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
     return true;
   }();
   (void)done;
@@ -610,7 +612,8 @@ void sqh_init() {
 void score_hist(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B,
                 int r0, int rows, IdxCache c, uint32_t* Lk, int ldl, int* gh) {
   if (imax <= 0 || rows <= 0) return;
-  sqh_init();
+  const bool cpa = patch::on(patch::idx_hist_cpa);  // P2122: the form without bulk copies, same bits
+  cpa ? sqh_init<true>() : sqh_init<false>();
   const int tnm = std::min(rows, p645::kTR);
   const size_t fixed = size_t(tnm) * (p640::kStage + p645::kHRow);
   // ring pages: a multiple of 4, so buffer k % np always serves the warp pair (k % 4) that consumed its previous page
@@ -619,8 +622,9 @@ void score_hist(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const flo
   const int tiles = std::max(B, cdiv(rows, p645::kTR)), rounds = cdiv(imax, p645::kRound);
   const int R = std::min(255, std::max(1, cdiv(rounds * tiles, sm_count())));  // ≤ 65280 pools a CTA (16-bit counts)
   const int ppc = p645::kRound * std::min(R, rounds);
-  go(pdl, p645::k_sqb<false>, p645::k_sqb<true>, dim3(cdiv(rows, p645::kTR) + B, cdiv(imax, ppc)), dim3(p645::kNT),
-     fixed + size_t(np) * kIdxPage, s, q8, wq, seqs, B, r0, rows, c, ppc, np, Lk, ldl, gh);
+  go(pdl, cpa ? p645::k_sqb<false, true> : p645::k_sqb<false, false>,
+     cpa ? p645::k_sqb<true, true> : p645::k_sqb<true, false>, dim3(cdiv(rows, p645::kTR) + B, cdiv(imax, ppc)),
+     dim3(p645::kNT), fixed + size_t(np) * kIdxPage, s, q8, wq, seqs, B, r0, rows, c, ppc, np, Lk, ldl, gh);
 }
 
 // one score pass over local (or sample / outside-sample) indices [0, imax): the base k_score, or (sq: decode-kind

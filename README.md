@@ -51,7 +51,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.12** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -250,11 +250,11 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - After the warm-up the pool takes what is left on the node with less of it, less `memory_free_gib`, at most
   `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the 4 slots.
 
-**KV pool** (memory_free_gib 12)
+**KV pool** (memory_free_gib 10: the 10.2 GiB measured at 12, plus the 2 GiB the setting now leaves to the pool)
 
 | weights | KV pool a node | tokens in the pool | 1M requests at once |
 | --- | ---: | ---: | ---: |
-| FP4-Local | 10.2 GiB | **~3.2M** | **3** |
+| FP4-Local | 12.2 GiB | **~3.8M** | **3** |
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
@@ -286,7 +286,7 @@ defaults; put only what differs in `serve.local.toml` ([serve.local.toml.example
 | `server.slots` | `4` | Requests served at the same time (1 … 16) |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
 | `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
-| `server.memory_free_gib`, `server.kv_pool_gib` | `12`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
+| `server.memory_free_gib`, `server.kv_pool_gib` | `10`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
 | `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
 | `decode.draft` | `true` | Speculative decoding with the checkpoint's MTP layer (`false`: plain decoding, the drafter not loaded) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `16`, `8` | Copy drafts for a request decoding alone |
@@ -332,7 +332,7 @@ no cap beyond those limits).
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 73 numbered patches, one line each, 68 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 77 numbered patches, one line each, 71 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -352,15 +352,15 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
 | 1014–1017, 1101 | FP8-block and MXFP8 prefill GEMM tiles and main loops, the shared expert's SwiGLU quantization inside the decode GEMM, the attention merge writing the output projection's quantized input |
 | 1200 | MoE W4A4: the compressed block scales read in the kernels |
-| 2015–2019 | Sparse attention: the absorbed query of all heads in prefill, warp-specialized prefill and decode kernels over the FP8 cache, the FP8 Q / P prefill producer |
-| 2108–2113 | Indexer: long-context decode scores and selection, prefill selection in one pass, the two-rank merge |
-| 2407–2409 | mHC: the prefill boundary, the decode rows launched early |
+| 2015–2019, 2034 | Sparse attention: the absorbed query of all heads in prefill, warp-specialized prefill and decode kernels over the FP8 cache, the FP8 Q / P prefill producer; the bf16 prompt attention without bulk copies |
+| 2108–2113, 2122 | Indexer: long-context decode scores and selection, prefill selection in one pass, the two-rank merge; the long-context decode pass without bulk copies |
+| 2407–2409, 2417 | mHC: the prefill boundary, the decode rows launched early; every schedule without bulk copies (with 2034 and 2122: CUDA's per-thread stack stays small, 1.0 GiB a node) |
 | 2500, 2502 | The KDA prefill core, warp-specialized |
 | 2602, 2707–2708 | MoE W4A4: the prefill router with the activation quantization fused, 128-row prefill tiles, grouped down inputs |
 | 3000–3001, 3300 | MTP drafting: PDL, q rows on a side stream; NVFP4 copies of the DFlash2 drafter's layers |
 | 4000–4001 | One gather a DSA layer, decode PDL of the glue kernels |
 
-Off by default (measured, not faster here, or a part not in use): 230, 750, 772, 3300.
+Off by default (measured, not faster here, or a part not in use): 230, 709, 750, 772, 773, 3300.
 
 ## Layout
 

@@ -18,7 +18,15 @@ Checks (one each):
   2. batch invariance: a mixed decode batch (2 sequences, verify blocks) vs every row alone: lists bitwise
      (with the patches: P2109 + P2112's path).
   3. prefill chunk split: one chunk vs two (split mid-pool, on the 2-rank cache): pooled cache + ring bitwise, the
-     second chunk's lists == the same rows of the one-chunk run."""
+     second chunk's lists == the same rows of the one-chunk run.
+--stack (unit.sqb; only this): P2122 idx_hist_cpa — P2112's score pass without bulk copies (its pages by cp.async pieces) — vs the
+  bulk-copy base, one run: decode-kind idx_select on rank 0 of 2 at 128K and 1M (the long-context path, from 12288
+  local pools ≈ 98K tokens; below it neither form runs), rows 1 / 6 / 16 of one sequence and 4 × 3 / 4 × 6 (the c = 4
+  row counts); the whole workspace (every local pool's order key, the rows' prefix counts) and the lists bitwise,
+  and the call's ms off / on in 5 alternating blocks of 31 calls a state (L2 flushed before each call; a block's
+  value = its mean without the 3 lowest and 3 highest): the median block and the blocks' range of each state —
+  the off range is the base's spread in this run.
+  --build: compile the binding only (no GPU work)."""
 import argparse
 import functools
 import os
@@ -38,8 +46,13 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--time", action="store_true")
 ap.add_argument("--ctx", default="128,1024", help="timing contexts, K tokens")
 ap.add_argument("--ws-mb", type=int, default=1024, help="timing: idx_select workspace MiB")
+ap.add_argument("--stack", action="store_true", help="unit.sqb only: P2122 idx_hist_cpa vs the bulk-copy base")
+ap.add_argument("--build", action="store_true", help="compile the binding only (no GPU work)")
 a = ap.parse_args()
 m = ext.load("indexer", ["src/kernels/indexer/indexer.cu", "src/model/patches.cc"], log=os.environ.get("G53_BUILD_LOG"))
+if a.build:
+    print(f"[indexer] built {m.__name__}")
+    sys.exit(0)
 dev = "cuda"
 torch.manual_seed(0)
 FAIL = []
@@ -515,6 +528,74 @@ def timing():
             torch.cuda.empty_cache()
 
 
+# ---- unit.sqb: P2122 idx_hist_cpa (the score pass without bulk copies) ------------------------------------------------
+def stack():
+    W = rand_w()
+    flush = torch.empty(64 << 20, dtype=torch.uint8, device=dev)
+
+    def block(fn, n=31, cut=3):
+        fn()
+        ts = []
+        for _ in range(n):
+            flush.zero_()
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            e0.record()
+            fn()
+            e1.record()
+            torch.cuda.synchronize()
+            ts.append(e0.elapsed_time(e1))
+        ts.sort()
+        return statistics.fmean(ts[cut:-cut])
+
+    patches(True)
+    print("[stack] P2122 idx_hist_cpa (k_sqb: pages by cp.async pieces) vs the bulk-copy base — decode-kind idx_select, "
+          "rank 0 of 2, P2108 / P2109 / P2112 on. bitwise: the workspace (order keys of every local pool, prefix "
+          "counts) and the list. ms of the call (k_hzero + k_sqb + k_dsel; L2 flushed): 5 alternating blocks of 31 calls a "
+          "state, median block [lowest … highest block]")
+    for ck in (128, 1024):
+        C = ck * 1024
+        U = C // 4
+        for nseq, n in ((1, 1), (1, 6), (4, 3), (4, 6), (1, 16)):
+            M = nseq * n
+            pl, rg = rand_cache(nseq, U, 0, 2)
+            seqs = seqs_t(sum(([sq, C - n, sq * n, n] for sq in range(nseq)), []))
+            q8, wq = m.query(torch.randn(M, 32, 128, device=dev).bfloat16(),
+                             m.weights(torch.randn(M, 4096, device=dev).bfloat16(), W))
+            ws = torch.empty(m.ws_bytes(M, C - 1, 2, False), dtype=torch.uint8, device=dev)
+
+            def call():
+                return m.select(q8, wq, seqs, C - 1, False, pl, rg, 0, 2, ws)
+            res, ts = [], ([], [])
+            for on in (False, True):
+                m.set_patch("idx_hist_cpa", on)
+                ws.fill_(0xA5)
+                c = call()
+                torch.cuda.synchronize()
+                res.append((ws.clone(), c.clone()))
+            for _ in range(5):
+                for on in (False, True):
+                    m.set_patch("idx_hist_cpa", on)
+                    ts[on].append(block(call))
+            name = f"context {ck}K, {nseq} × {n} rows"
+            wrote = int((res[0][0] != 0xA5).sum())
+            eq = same(f"{name}: workspace ({wrote:,} B written) and lists, off == on",
+                      torch.cat([res[0][0], res[0][1].view(torch.uint8).flatten()]),
+                      torch.cat([res[1][0], res[1][1].view(torch.uint8).flatten()]))
+            if wrote == 0:
+                FAIL.append(name + ": nothing written")
+            md = [statistics.median(t) for t in ts]
+            print(f"       {'same' if eq else 'DIFF'}  off {md[0]:.4f} [{min(ts[0]):.4f} … {max(ts[0]):.4f}] ms → on "
+                  f"{md[1]:.4f} [{min(ts[1]):.4f} … {max(ts[1]):.4f}] ms ({(md[1] / md[0] - 1) * 100:+.2f} %; "
+                  f"{'inside' if md[1] <= max(ts[0]) else 'above'} the base's blocks)")
+            del pl, rg, ws, res
+            torch.cuda.empty_cache()
+    m.set_patch("idx_hist_cpa", True)
+
+
+if a.stack:
+    stack()
+    print(f"[indexer stack] {'FAIL: ' + ', '.join(FAIL) if FAIL else 'all bitwise'}")
+    sys.exit(1 if FAIL else 0)
 if a.time:
     timing()
 else:

@@ -1053,15 +1053,16 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
   P.lse = out.lse, P.M = M, P.ws = static_cast<float*>(ws);
   if (c.fp8 && !qp_bf16(kind) && kind == kMlaPrefill) {  // FP8 Q and P, the prefill rule (p631_q8pf.cuh)
     constexpr size_t smem = sizeof(p631::Smem);
-    static bool attr = false;
-    if (!attr) {
-      set_smem(p631::k_pf<false, false>, smem), set_smem(p631::k_pf<true, false>, smem);
-      set_smem(p631::k_pf<true, true>, smem), attr = true;
-    }
     P.G = 1;
     const bool cpa = patch::on(patch::mla_pf8_cpa), trim = cpa && patch::on(patch::mla_pf8_trim);
-    launch(trim ? p631::k_pf<true, true> : cpa ? p631::k_pf<true, false> : p631::k_pf<false, false>,
-           dim3(std::min(M * P.npr, sm_count())), dim3(p631::kTh), smem, s, P);
+    // only the form that runs is touched (its attribute, its launch): the base's TMA row copies are a driver routine
+    // on sm_121, and its first use raises the context's stack limit (latent dev.cuh cp_async16_hint) — P2018's form
+    // has none
+    static bool attr[3] = {false, false, false};
+    const int f = trim ? 2 : cpa ? 1 : 0;
+    auto* k = trim ? p631::k_pf<true, true> : cpa ? p631::k_pf<true, false> : p631::k_pf<false, false>;
+    if (!attr[f]) set_smem(k, smem), attr[f] = true;
+    launch(k, dim3(std::min(M * P.npr, sm_count())), dim3(p631::kTh), smem, s, P);
     return;
   }
   if (c.fp8 && !qp_bf16(kind)) {  // FP8 Q and P (upstream's math), kDec
@@ -1084,14 +1085,23 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
     launch(p630::k_pf, dim3(std::min(M * P.npr, sm_count())), dim3(p630::kTh), smem, s, P);
     return;
   }
-  if (kind == kMlaPrefill) {
+  if (kind == kMlaPrefill) {  // bf16 Q / P, the library's one-pass skeleton (pf.cuh). P2034 lat_pf_cpa: its cp.async
+    // form — the key rows as 16-byte pieces instead of bulk copies, the same bits. Only the form that runs is touched
+    // (its attribute, its launch): the bulk form's first use raises the context's stack limit (dev.cuh cp_async16_hint)
     constexpr size_t smem0 = sizeof(latent::pf::Smem<LatPol<false>, false>);
     constexpr size_t smem1 = sizeof(latent::pf::Smem<LatPol<true>, false>);
-    static bool attr = false;
-    if (!attr) set_smem(latent::k_pf<LatPol<false>, false>, smem0), set_smem(latent::k_pf<LatPol<true>, false>, smem1), attr = true;
+    const bool cpa = patch::on(patch::lat_pf_cpa);
+    static bool attr[2][2] = {{false, false}, {false, false}};
     P.G = 1;
-    if (c.fp8) launch(latent::k_pf<LatPol<true>, false>, dim3(M * P.npr), dim3(latent::pf::threads<LatPol<true>>()), smem1, s, P);
-    else launch(latent::k_pf<LatPol<false>, false>, dim3(M * P.npr), dim3(latent::pf::threads<LatPol<false>>()), smem0, s, P);
+    if (c.fp8) {
+      auto* k = cpa ? latent::k_pf<LatPol<true>, false, true> : latent::k_pf<LatPol<true>, false, false>;
+      if (!attr[1][cpa]) set_smem(k, smem1), attr[1][cpa] = true;
+      launch(k, dim3(M * P.npr), dim3(latent::pf::threads<LatPol<true>>()), smem1, s, P);
+    } else {
+      auto* k = cpa ? latent::k_pf<LatPol<false>, false, true> : latent::k_pf<LatPol<false>, false, false>;
+      if (!attr[0][cpa]) set_smem(k, smem0), attr[0][cpa] = true;
+      launch(k, dim3(M * P.npr), dim3(latent::pf::threads<LatPol<false>>()), smem0, s, P);
+    }
     return;
   }
   if (M > kMlaMaxDecRows) qlog::fail("mla", "attn: %d decode rows > %d", M, kMlaMaxDecRows);
