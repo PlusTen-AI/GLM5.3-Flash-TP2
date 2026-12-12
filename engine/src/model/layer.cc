@@ -520,7 +520,30 @@ void Engine::build_program() {
       v.push_back(o);
     }
   };
+  // P2609 moe_route_first (decode kind): the MoE's routing — router, top-8, plan (kernels/moe moe_route) — before the
+  // shared expert instead of at the head of the experts' launch: its latency chain runs while the shared expert's
+  // weights stream, and the experts' launch (moe_experts) streams from its entry. The same items on the same
+  // operands: same bits
+  auto route_first = [this] { return !prefill_ && patch::on(patch::moe_route_first); };
   auto moe_ops = [&](std::vector<POp>& v) {
+    {
+      // (declared without reads / writes: its place on main — after mhc.ffn, before moe — is its only dependency, and
+      // in a prefill step it does nothing; a declared read of X would move the lanes' SP gather join to it)
+      POp o = op("moe.route", {}, {}, Rows::kRep);
+      o.sp = false;
+      o.run = [=](const PCtx& c) {
+        if (!route_first()) return;
+        Bufs& b = *b_;
+        const bool t = tapping(c);
+        moe::moe_route(W(c).experts, msc_, b.X + size_t(c.r0) * H, H, c.n, t ? b.IDS_T : nullptr, t ? b.WTS_T : nullptr,
+                       c.s);
+      };
+      o.weights = [this](int L, std::vector<L2Range>& v) {
+        if (patch::on(patch::moe_route_first)) v.push_back(L2Range{L_[L]->router, moe::kRouterBytes});
+      };
+      o.pdl = [](int) { return patch::on(patch::moe_route_first); };
+      v.push_back(o);
+    }
     {
       POp o = op("sh.gu", {b.bX}, {b.bSQ}, Rows::kCols);
       o.run = [=](const PCtx& c) {
@@ -550,16 +573,19 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         Bufs& b = *b_;
         const bool t = tapping(c);
-        moe::moe_forward(W(c).experts, msc_, prefill_ ? moe::kPrefill : moe::kDec, b.X + size_t(c.r0) * H, H, c.n,
-                         b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, t ? b.IDS_T : nullptr,
-                         t ? b.WTS_T : nullptr, c.s);
+        if (route_first())  // P2609: the routing ran before the shared expert (moe.route)
+          moe::moe_experts(W(c).experts, msc_, c.n, b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, c.s);
+        else
+          moe::moe_forward(W(c).experts, msc_, prefill_ ? moe::kPrefill : moe::kDec, b.X + size_t(c.r0) * H, H, c.n,
+                           b.O + size_t(c.r0) * H, H, b.SH + size_t(c.r0) * H, t ? b.IDS_T : nullptr,
+                           t ? b.WTS_T : nullptr, c.s);
         if (t) {
           tap("moe.ids", c.layer, b.IDS_T, 32, {8}, c.r0, c.n, c.s);
           tap("moe.w", c.layer, b.WTS_T, 32, {8}, c.r0, c.n, c.s);
         }
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
-        v.push_back(L2Range{L_[L]->router, moe::kRouterBytes});
+        if (!patch::on(patch::moe_route_first)) v.push_back(L2Range{L_[L]->router, moe::kRouterBytes});
       };
       o.pdl = pdl_on();
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.bO, o.coll.window = 1;

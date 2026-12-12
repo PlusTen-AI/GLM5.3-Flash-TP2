@@ -41,6 +41,7 @@
 #include "kernels/gemm/gemm.h"
 #include "kernels/indexer/indexer.h"
 #include "kernels/kda/kda.h"
+#include "kernels/lp/lp.h"
 #include "kernels/mla/mla.h"
 #include "kernels/moe/moe.h"
 #include "model/dflash.h"
@@ -54,7 +55,13 @@ constexpr int kLayers = 45;             // decoder layers (+ the MTP layer 45, m
 constexpr int kVocab = 154880, kVocabHalf = kVocab / 2;
 constexpr int kKdaLayers = 34, kDsaLayers = 11;
 constexpr float kNormEps = 1e-5f;       // rms_norm_eps
-constexpr int kMaxSeqRows = kKdaRecRows;  // rows of one sequence in a verify step (KDA records)
+// rows of one sequence in a verify step: within the KDA records (16) and what the indexer's ring lets a step roll back
+// — 16 positions less the 3 earlier members an open pool may still need (kernels/indexer/indexer.h IdxSeq: n ≤ 13).
+// A longer verify whose rows are not all kept overwrites those members' keys; the pool is then pooled from a rejected
+// row's key once it completes — a wrong pooled key, which shows once the context passes 2,048 tokens and the indexer
+// selects (found 12-12: a 16-row copy round that kept one row; results/runs/2026-12-12-glm53f-greedy/dfl/notes.md)
+constexpr int kMaxSeqRows = std::min(kKdaRecRows, kIdxRing - (kIdxPool - 1));
+static_assert(kMaxSeqRows == 13, "server/model.py VERIFY_ROWS and serve.model.toml copy_rows name this value");
 constexpr int kDecMaxRows = 128;        // a decode-kind step's rows (kernels' kDec limit)
 constexpr int kMaxLanes = 16;
 inline bool is_dsa(int L) { return L < kLayers && L % 4 == 3; }
@@ -75,8 +82,15 @@ struct EngineCfg {
   int ndraft = 5;         // drafts a round
   int drafter = 1;        // which: kDraftMtp (model/mtp), kDraftDflash (model/dflash), kDraftBoth (tests: use_drafter)
   std::string draft_dir;  // the DFlash2 checkpoint (empty: G53_DFLASH_DIR, else <model_dir>/../GLM-5.3-Flash-DFlash2)
+  // patch 3301 dflash2 (the binding sets it with drafter kDraftBoth): the block drafter beside the MTP, one drafter a
+  // sequence a round (model/dfl_pick.cc). ndraft is then the round loop's most drafts; the MTP drafts mtp_ndraft
+  // (0: min(ndraft, kMtpDrafts)), the block its 7
+  bool pick = false;
+  int mtp_ndraft = 0;
 };
 constexpr int kDraftMtp = 1, kDraftDflash = 2, kDraftBoth = 3;
+constexpr int kMtpDrafts = 5;   // the MTP's drafts a round beside the block drafter (the official recipe's count)
+constexpr int kDflPend = 512;   // P3301: block-drafter context rows kept aside at most (then written)
 
 struct LayerW;  // layer.h
 
@@ -137,6 +151,18 @@ class Engine {
   const bf16* aux() const { return aux_; }
   int drafter() const { return active_; }
   void use_drafter(int d);
+  // ---- patches 3301 dflash2 / 3302 draft_pick (model/dfl_pick.cc): both drafters, one a sequence a round -----------
+  bool both() const { return both_; }
+  int max_drafts() const;      // drafts a round at most over the loaded drafters (core/spec's stride, the logit rows)
+  // tests: −1 the chooser (P3302; off: every sequence the MTP), 0 every sequence the MTP (the block drafter's context
+  // not kept), 1 every sequence DFlash2 (the MTP's caches not kept) — set between replies (a slot's reset)
+  void dfl_force(int f);
+  // a new reply in the slot: the chooser starts over. greedy: the reply decodes at temperature 0 — the chooser's
+  // sequences (a sampled one: only with patch 3305 draft_pick_sampled, else the MTP as before)
+  void pick_begin(int slot, bool greedy);
+  std::vector<std::pair<const char*, double>> pick_stats(bool reset);  // sequence-rounds, rows, tokens by drafter, …
+  DflOpt dfl_opt() const;      // patch 3303 dflash_rule for a draft() call
+  SpecRule& dfl_rule() { return dfl_rule_; }
   Spec* spec = nullptr;  // the round loop the drafter writes q rows into (the binding's)
   std::function<void(const std::vector<SpecSeq*>&)> draft;  // SpecTarget::draft without the drafter (a test's)
   const std::vector<int>& last_ids() const { return ids_; }
@@ -177,6 +203,9 @@ class Engine {
   size_t kv_sole(int slot) const { return cache_->sole(slot); }          // chunks only this slot maps
   size_t kv_shared(long q) const { return cache_->share_maps(q); }     // chunks a share at q maps from the holder
   size_t kv_copies(long q) const { return cache_->share_copies(q); }   // chunks it copies
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head (lm_head as the step's head.lm op runs it, over the final-norm rows)
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
 
   // the op table (layer.cc) needs these
   struct Bufs;
@@ -201,6 +230,30 @@ class Engine {
   bf16* aux_ = nullptr;         // [max_rows][5][4096] (with dfl_)
   int b_aux_ = -1;              // its program buffer
   int active_ = 0;              // the drafter that drafts: kDraftMtp / kDraftDflash (0: none)
+  // P3301 (model/dfl_pick.cc; both_ false: none of it is touched)
+  bool both_ = false;           // the MTP and DFlash2 loaded, one drafter a sequence a round
+  int dforce_ = -1;             // dfl_force
+  std::unique_ptr<SpecPick> pick_;   // P3302 (null: off)
+  SpecRule dfl_rule_;           // P3303's thresholds for the block drafter (dfl_opt)
+  std::vector<char> pick_ok_;   // per slot: its reply is the chooser's (pick_begin)
+  std::vector<int> dby_;        // per slot, the drafts in hand: −1 none, else bit 0 DFlash2, bit 1 forced
+  std::vector<long> dfl_end_;   // per slot: the block drafter's context rows are written (or kept aside) below this
+  std::vector<long> dfl_gap_;   // per slot: … but may be missing below this position (rounds it was not kept in); 0 none
+  std::map<int, long> ckpt_gap_;     // a prefix checkpoint's dfl_gap_
+  bf16* paux_ = nullptr;        // context rows kept aside [kDflPend][5][4096] (one slot's, consecutive positions)
+  int pend_slot_ = -1, pend_pos0_ = 0, pend_n_ = 0;
+  bool vcopy_ = false;          // the last verify was a copy round's
+  double dcnt_[6] = {0, 0, 0, 0, 0, 0};  // sequence-rounds, rows, tokens by drafter (MTP, DFlash2)
+  long pk_base_[2] = {0, 0};
+  int mtp_nd_ = 0;              // the MTP's drafts a round
+  void both_init();
+  void dfl_rule_init();
+  void draft_both(const std::vector<SpecSeq*>& q);
+  void commit_both(const std::vector<SpecSeq*>& q, const std::vector<int>& n, const std::vector<int>& keep);
+  void both_kept();             // step(): the last verify's kept rows no draft took, for the block drafter's context
+  void dfl_keep(const MtpRows& r, int B);   // an MTP round's kept rows for it: kept aside, or a gap
+  void pend_flush();
+  void pend_drop(int slot);
   std::vector<MtpRows> mrows_;
   bool mrows_open_ = false;     // mrows_ (the last commit's kept rows) not taken by a draft() yet: the next step feeds them
   // per slot the last row of its last plain / prefill step whose next token was not known (its hidden copy, position;
@@ -221,6 +274,7 @@ class Engine {
   std::unique_ptr<Bufs> b_;
   bf16* HN_ = nullptr;
   float* LOG_ = nullptr;
+  std::unique_ptr<Lp> lp_;   // prompt_lp's pass (made at its first call)
   // the step's device inputs (StepInputs blocks)
   int *d_ids_ = nullptr, *d_pos_ = nullptr, *d_rslot_ = nullptr, *d_ss_ = nullptr, *d_lr_ = nullptr, *d_npend_ = nullptr;
   int* d_lss_ = nullptr;            // [kMaxLanes][2] lane seq_start {0, n}

@@ -27,6 +27,14 @@
 // all-reduce (exact); lm_head vocab half → each half's top 16 (kernels/sample sample_cands) all-gathered → merged.
 // The ring (Caches state kind "dfl", kRing positions × 2 KiB a layer a slot a rank: this rank's 4 kv heads) holds the
 // last kRing positions; a prefix checkpoint copies it as a state blob.
+//
+// Drafts a round (DflOpt; the model's patches): the block makes all its drafts in one forward, so only the verify rows
+// are chosen. P3303 dflash_rule (with P684): in a call of ≤ rule.solo sequences a sequence's drafts are cut by core/spec's
+// stopping rule — draft j + 1 kept only while Π_{i ≤ j} qp_i ≥ th[j + 1], qp_i = the walk's own probability of the
+// draft it took at step i (a sampled sequence: sample_rows' probability in the truncated row it drew from; a greedy
+// one, with P809: the softmax of the walk row at temperature 1 at its argmax — kernels/sample greedy_conf_rows —
+// against thg). The decision for a draft reads the drafts before it only (a stopping time of the walk: exact for
+// drawn drafts, any length is exact for greedy ones). Drafts only propose: the target verifies every kept one.
 #pragma once
 #include <cuda_runtime.h>
 
@@ -71,6 +79,12 @@ struct DflRows {
   int slot = 0, pos0 = 0, n = 0, row = 0;
 };
 
+// how a draft() call cuts its drafts (above; the engine fills it from its patches)
+struct DflOpt {
+  const SpecRule* rule = nullptr;  // P3303: the stopping rule (null: every sequence keeps the block's N drafts)
+  bool greedy = false;             // … for greedy sequences too (P809; false: a greedy sequence keeps all N)
+};
+
 class Dflash {
  public:
   Dflash(const DflCfg& c, const DflShared& sh);
@@ -88,9 +102,11 @@ class Dflash {
   // sequence's last kWin − 1 rows are stored (no later block reads further back)
   void feed(const bf16* aux, const std::vector<DflRows>& rows);
   // drafts at each sequence's anchor (q.last at q.pos): rows[b] (n = 0: none new) fed first, then the block forward,
-  // candidates, selector walk. Writes q.drafts (ndraft()), q.conf empty, spec.qd / spec.qs (temp > 0; spec's ndraft
-  // must be ndraft()). seqs[b] ↔ rows[b] (same slot).
-  void draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std::vector<DflRows>& rows, Spec& spec);
+  // candidates, selector walk. Writes q.drafts (ndraft(); opt.rule: 1 … ndraft()), q.qp (with opt.rule), q.conf
+  // empty, spec.qd / spec.qs (temp > 0; a slot's q rows at spec's stride — spec.ndraft() ≥ ndraft()). seqs[b] ↔
+  // rows[b] (same slot).
+  void draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std::vector<DflRows>& rows, Spec& spec,
+             const DflOpt& opt = DflOpt{});
   void reset(int slot);          // the slot starts over (draw nonce)
   int ndraft() const;
   void set_ndraft(int n);        // 1 … kDflMaxDraft

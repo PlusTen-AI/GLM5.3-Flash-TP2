@@ -107,6 +107,12 @@ std::vector<torch::Tensor> forward(int h, int sh, int kind, torch::Tensor x, c10
     TORCH_CHECK(shared->sizes() == x.sizes() && shared->is_contiguous() && shared->scalar_type() == torch::kBFloat16);
     sp = reinterpret_cast<const glm53f::bf16*>(shared->data_ptr());
   }
+  if (kind == mo::kDec && glm53f::patch::on("moe_route_first")) {  // P2609: the launch in two (routing, experts)
+    mo::moe_route(Ws.at(h), Ss.at(sh), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH, M,
+                  ids.data_ptr<int>(), w.data_ptr<float>(), cur());
+    mo::moe_experts(Ws.at(h), Ss.at(sh), M, reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, sp, cur());
+    return {out, ids, w};
+  }
   mo::moe_forward(Ws.at(h), Ss.at(sh), mo::Kind(kind), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH, M,
                   reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, sp, ids.data_ptr<int>(), w.data_ptr<float>(),
                   cur());
@@ -150,8 +156,14 @@ double time_ms(int h, int sh, int kind, torch::Tensor x, int iters) {
   for (int i = 0; i < iters + 1; i++) {
     cudaMemsetAsync(flush.data_ptr(), i & 255, flush.numel(), cur());
     cudaEventRecord(a, cur());
-    mo::moe_forward(Ws.at(h), Ss.at(sh), mo::Kind(kind), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH, M,
-                    reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, nullptr, nullptr, nullptr, cur());
+    if (kind == mo::kDec && glm53f::patch::on("moe_route_first")) {
+      mo::moe_route(Ws.at(h), Ss.at(sh), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH, M, nullptr,
+                    nullptr, cur());
+      mo::moe_experts(Ws.at(h), Ss.at(sh), M, reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, nullptr, cur());
+    } else {
+      mo::moe_forward(Ws.at(h), Ss.at(sh), mo::Kind(kind), reinterpret_cast<const glm53f::bf16*>(x.data_ptr()), mo::kH,
+                      M, reinterpret_cast<glm53f::bf16*>(out.data_ptr()), mo::kH, nullptr, nullptr, nullptr, cur());
+    }
     cudaEventRecord(b, cur());
     cudaEventSynchronize(b);
     float t = 0;

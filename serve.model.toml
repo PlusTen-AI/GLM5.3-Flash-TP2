@@ -25,8 +25,9 @@ served_name = "zai-org/GLM-5.3-Flash"
 memory_free_gib = 10
 
 [decode]
-# 2 … 16: server/model.py VERIFY_ROWS, the KDA layers' verify records
-copy_rows = 16
+# 2 … 13: server/model.py VERIFY_ROWS — the rows of one sequence a verify step may roll back (the indexer's ring: 16
+# positions less an open pool's 3 earlier members; the KDA layers record 16)
+copy_rows = 13
 
 [thinking]
 # The chat template's efforts are its reasoning_effort levels low / high / max (the header "Reasoning Effort: …";

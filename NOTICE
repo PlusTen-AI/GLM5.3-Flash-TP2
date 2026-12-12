@@ -36,8 +36,8 @@ follows FlashInfer 0.7.4's sparse_mla_sm120 (the version vLLM @ 1b9e16f pins). A
 Not part of this repository (each under its own license):
   the model weights — zai-org/GLM-5.3-Flash (MIT License), quantized as nvidia/GLM-5.3-Flash-FP4-Local @ 76348dd
     (NVIDIA Open Model Agreement), fetched by ./start.sh download;
-  the DFlash2 drafter incoai/GLM-5.3-Flash-DFlash2 @ 6cc6c48, an optional alternative drafter (off by default; not
-    fetched by ./start.sh download);
+  the DFlash2 drafter incoai/GLM-5.3-Flash-DFlash2 @ 6cc6c48, the block drafter loaded beside the MTP layer (fetched by
+    ./start.sh download);
   the optional ablit weights Piecrust/GLM-5.3-Flash-FP4-Abliterated @ 5c15d09 (a derivative of the NVIDIA checkpoint
     above under the NVIDIA Open Model Agreement; its edit follows edp1096/Huihui-GLM-5.3-Flash-abliterated-NVFP4, MIT),
     fetched by ./start.sh download ablit.

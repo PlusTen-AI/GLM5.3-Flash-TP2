@@ -17,7 +17,7 @@ returns text. Then tell the person the URL, the model name (`zai-org/GLM-5.3-Fla
 - **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml` or `serve.model.toml`. Do not put an
   API key on a command line; it goes in `serve.local.toml` or `G53_SERVER_API_KEY`.
 - **Long steps are normal.** The first image build takes 10–30 min, the engine's first build a few minutes, a
-  checkpoint download 165 GiB. Run them in the background and follow the output; do not cancel them for being slow.
+  checkpoint download 165 GiB (and the block drafter's 2.2 GiB). Run them in the background and follow the output; do not cancel them for being slow.
 - **Say what you measured and what you assumed.** Do not report success before the checks below pass.
 
 ## Ask the person first
@@ -25,7 +25,7 @@ returns text. Then tell the person the URL, the model name (`zai-org/GLM-5.3-Fla
 1. Which machine is the head (rank 0, serves the API) and how it reaches the other one by ssh (`user@host` or a
    `~/.ssh/config` name).
 2. Whether the checkpoint (`nvidia/GLM-5.3-Flash-FP4-Local`) is already on both machines, and at which path (the
-   same path on both) — or only on one of them (then `cluster.weights_on`: the other reads its half from it while loading). If not: a folder with 165 GiB free on both, and whether to download now. Whether they also
+   same path on both) — or only on one of them (then `cluster.weights_on`: the other reads its half from it while loading). If not: a folder with 165 GiB free on both, and whether to download now. Whether the block drafter's folder (`GLM-5.3-Flash-DFlash2`, 2.2 GiB, beside the checkpoint folder) may be downloaded: it is optional (without it the server runs with the MTP drafter alone). Whether they also
    want the abliterated variant (`ablit`, refusals removed on purpose; +8.2 GiB beside the stock folder) — only if
    they ask for it.
 3. Optional: a port other than 8888, an API key.
@@ -78,7 +78,9 @@ Optional values (port, API key, slots, context) are listed, commented out, in th
 
 Checkpoint missing: first look at what would happen, then download (`HF_TOKEN` is used if set). It fetches
 `nvidia/GLM-5.3-Flash-FP4-Local` at its pinned commit (`76348dd`); `paths.weights` must be an empty or new folder
-for it. The ablit variant, when asked for: with the stock checkpoint in a sibling folder,
+for it. It also fetches the block drafter (`incoai/GLM-5.3-Flash-DFlash2` at `6cc6c48`: `model.safetensors` and
+`config.json`, 2.2 GiB) into `<parent of paths.weights>/GLM-5.3-Flash-DFlash2/` on both machines; with the checkpoint
+already in place, the same command fetches only the drafter. The ablit variant, when asked for: with the stock checkpoint in a sibling folder,
 `./start.sh download ablit --set paths.weights=<parent>/GLM-5.3-Flash-FP4-Local-ablit` (2 files fetched, 40
 hardlinked after a sha256 check), then `weights` in `serve.local.toml` names the folder to serve.
 
@@ -88,9 +90,13 @@ hardlinked after a sha256 check), then `weights` in `serve.local.toml` names the
 ```
 
 It builds the image first. Expect hours on a slow line; a rerun resumes. It ends with
-`[download] checkpoint on both nodes · …`.
+`[download] checkpoint on both nodes · …`, then one `[download] DFlash2 drafter … on both nodes · … · sha256 …` line
+for each of the drafter's two files.
 
-Nothing else is needed beside the checkpoint: the MTP drafter is its own layer 45, and the vision tower is in it too.
+Nothing else is needed: the MTP drafter is the checkpoint's own layer 45, and the vision tower is in it too. The
+block drafter's folder is optional — without it on both machines the start prints one `[draft] … not found —
+patches.dflash2 off (MTP only)` line and serves with the MTP alone (requests at temperature 0 decode slower, replies
+are the same).
 
 ## 4. Check
 
@@ -110,6 +116,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `GPU <node>` | another GPU process, or under ~100 GiB available: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other): `./start.sh download` copies the head's to the worker |
+| `drafter` | never red. `missing on <node> → MTP only`: the block drafter's folder is not beside the checkpoint on that machine; the server starts without it. `./start.sh download` fetches it (2.2 GiB) — ask first |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
 
 `image … built here on the first start` and `… copied from the head on the first start` are notes, not errors.
@@ -141,7 +148,7 @@ With an API key, add `-H "Authorization: Bearer $KEY"` (and `--key` to `server_c
 Tell the person:
 
 - Base URL `http://<head>:8888/v1`, model `zai-org/GLM-5.3-Flash`, the key if set, and the weights
-  (`nvidia/GLM-5.3-Flash-FP4-Local`).
+  (`nvidia/GLM-5.3-Flash-FP4-Local`), and whether the block drafter is loaded (the `drafter` line of the check).
 - Context: 1,048,576 tokens a request (set this as the context length in agent clients); a request without `max_tokens`
   may write up to 131,072.
 - Thinking is on by default. `reasoning_effort`: `none` = off; `minimal` / `low` = the template's low level;
@@ -158,6 +165,6 @@ Tell the person:
 - **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls glm53f-plus` on both machines).
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `glm53f-plus` tags and delete the repo folder (its
-  `.work/` holds the build and logs). Ask before deleting the checkpoint.
+  `.work/` holds the build and logs). Ask before deleting the checkpoint or the drafter's folder beside it.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),
   [docs/model.md](docs/model.md) and [CHANGELOG.md](CHANGELOG.md) first.

@@ -15,16 +15,26 @@ WORLDS = (2,)
 # MODEL: drafts a round of the model's drafter (its block − 1; vLLM's num_speculative_tokens). 0 = no drafter: the
 # server decodes plainly whatever decode.draft says. Every slot verifies up to DRAFTS + 1 rows a round, so the engine
 # keeps logits for slots × (DRAFTS + 1) rows. With a drafter the binding has draft_init(kind, args) (after INIT_CALLS).
-DRAFTS = 5          # the MTP chain at most (official recipe 5) for P684 spec_adapt: a round of one sequence drafts by its
-                    # stopping rule (1 … 5), rounds of ≥ 2 and greedy ones 2 (SpecRule::fixed; P684 off: all 5)
-# MODEL: which drafter (engine/src/model: "mtp" = the checkpoint's MTP layer, model/mtp; "dflash" = the DFlash2 block
-# drafter incoai/GLM-5.3-Flash-DFlash2 beside the checkpoint, model/dflash — official 7 drafts, block 8; DRAFTS then
-# counts its mask rows, ≤ 15). init's cfg.draft.kind and draft_init's kind (server/main.py).
+DRAFTS = 7          # the most drafts a round any drafter here makes: the DFlash2 block's 7 (patch 3301 dflash2), in a
+                    # round of one greedy sequence the chooser gives it. The MTP chain drafts MTP_DRAFTS at most
+                    # (P684 spec_adapt: a round of one sequence by its stopping rule, 1 … 5; a greedy one too — P809
+                    # spec_greedy, off: 2), rounds of ≥ 2 sequences 2 (SpecRule::fixed; P684 off: all 5) — also when
+                    # the block drafter is off or its files are missing (the engine then drafts with the MTP alone).
+                    # The server reads each round's count from the engine (spec_verified): nothing here depends on
+                    # which drafter or rule chose it
+MTP_DRAFTS = 5      # the MTP's own drafts a round (the official recipe's count; init's cfg.extra mtp_drafts)
+# MODEL: which drafter (engine/src/model: "mtp" = the checkpoint's MTP layer, model/mtp — with patch 3301 dflash2 the
+# DFlash2 block drafter incoai/GLM-5.3-Flash-DFlash2 is loaded beside it and drafts the one-sequence rounds the
+# chooser gives it (patch 3302 draft_pick; model/dfl_pick.cc); "dflash" = the block drafter alone, model/dflash —
+# official 7 drafts, block 8; DRAFTS then counts its mask rows, ≤ 15). init's cfg.draft.kind and draft_init's kind
+# (server/main.py).
 DRAFTER = "mtp"
 
 # MODEL: rows of one sequence in one verify step at most (the engine's kMaxSeqRows): decode.copy_rows must stay within
-# it. GLM-5.3: 16, the KDA layers' verify records (kernels/kda kKdaRecRows: the last token + up to 15 drafts).
-VERIFY_ROWS = 16
+# it. GLM-5.3-Flash: 13 — the indexer's ring keeps 16 positions, of which an open pool may still need 3 (kernels/indexer
+# IdxSeq: a step of ≤ 13 rows may be rolled back); the KDA layers' verify records would take 16. A longer verify that
+# keeps too few rows leaves a wrong pooled key behind (12-12: a 16-row copy round that kept one row).
+VERIFY_ROWS = 13
 
 # MODEL: the drafter draws its drafts from its own distribution when a sequence samples (T > 0): the engine verifies
 # such drafts whole (a verify length chosen from their content would bias them) and a round's cap cuts only the emitted
@@ -57,9 +67,15 @@ PATCH_FIXED = {
     "moe_scale4": "load (kernels/moe: the experts' scales kept compressed only)",
     "mtp_nvfp4_head": "load (model.cc: the draft head chosen at start)",
     "dflash_w4": "load (model.cc: the DFlash2 drafter's copies)",
+    "dflash2": "init (model.cc: the second drafter loaded at start)",
+    "draft_pick": "init (model/dfl_pick.cc: the chooser made at start)",
     "copy_draft": "server (scheduler: copy drafts)",
     "verify_cost": "server (scheduler: VerifyCost)",
 }
+# tests (conc_prof.py 'dth=NAME'): core/spec.h's θ = λ · ΔT / 1000 for the block drafter's stopping thresholds (th_j = θ /
+# r_j) — λ 52.3 tok/s (the default's three RigMark contents pooled, 12-12), ΔT 6.2 ms a verify row → 0.324. The same
+# constant as engine/src/model/dfl_pick.cc
+DTH_THETA = 0.324
 # tests (patch_screen.py): drafts a sequence in its c 1 / c 4 verify steps — P684's rule: one sequence up to DRAFTS,
 # rounds of ≥ 2 sequences SpecRule::fixed (2)
 SCREEN_DRAFTS = (5, 2)
@@ -71,8 +87,29 @@ def draft_args(S):
 
 
 def init_extra(S):
-    """init's cfg.extra. GLM: draft_dir — the DFlash2 checkpoint (empty: XX_DFLASH_DIR, else beside the checkpoint)."""
-    return {"draft_dir": ""}
+    """init's cfg.extra. GLM: draft_dir — the DFlash2 checkpoint (empty: XX_DFLASH_DIR, the folder of XX_DFLASH2 — the
+    launcher's mount, EXTRA_FILES below — else beside the checkpoint); mtp_drafts — the MTP's own drafts a round."""
+    return {"draft_dir": "", "mtp_drafts": MTP_DRAFTS}
+
+
+# The DFlash2 block drafter (patch 3301 dflash2): incoai/GLM-5.3-Flash-DFlash2, bf16, beside the checkpoint folder
+# (paths.dflash2 / paths.dflash2_config override the files). server/control.py's extra files: fetched with the
+# checkpoint (./start.sh download), sha256-checked, mounted read-only at /dflash2/<file> and named in G53_DFLASH2 (the
+# engine reads the folder of that file); a node without them starts with the patch off — the MTP alone, as before.
+# "check": ./start.sh check's line for the folder (present / missing → MTP only); "tag": the start's one [draft] line.
+DFLASH2 = ("incoai/GLM-5.3-Flash-DFlash2", "6cc6c481eee930a5139619ed919f78726371adbc", "GLM-5.3-Flash-DFlash2")
+EXTRA_FILES = (
+    {"what": "DFlash2 drafter", "repo": DFLASH2[0], "rev": DFLASH2[1], "file": "model.safetensors",
+     "bytes": 2342169800, "sha256": "b038e1d9d1e7833fa3880c2c0135ba9b673013f03da1b29fb831931584759dac",
+     "dir": DFLASH2[2], "path_key": "dflash2", "mount": "/dflash2", "env": "DFLASH2", "patch": "dflash2",
+     "off": "MTP only", "tag": "draft", "check": "drafter",
+     "note": "the block drafter's weights, bf16"},
+    {"what": "DFlash2 drafter config", "repo": DFLASH2[0], "rev": DFLASH2[1], "file": "config.json",
+     "bytes": 1273, "sha256": "c4aeac0101196a6e26705b34c45230bcd0c7c68ee2d2d1efdb242087f3712573",
+     "dir": DFLASH2[2], "path_key": "dflash2_config", "mount": "/dflash2", "env": "DFLASH2_CONFIG", "patch": "dflash2",
+     "off": "MTP only", "tag": "draft", "check": "drafter",
+     "note": "the block drafter's config.json"},
+)
 
 
 # MODEL: memory per rank (the start check in main.py; tests/mem_report.py groups the weights by MEM_GROUPS).

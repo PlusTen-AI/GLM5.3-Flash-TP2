@@ -123,6 +123,13 @@ void moe_scratch_free(MoeScratch* sc);
 // if given). kind kDec needs M ≤ 128. ids / wts (optional, tests): [M][8] slot order. Graph-capturable.
 void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ldx, int M, bf16* out, int ldo,
                  const bf16* shared, int* ids, float* wts, cudaStream_t s);
+// P2609 moe_route_first (kDec, M ≤ 128): moe_forward's persistent launch as two — moe_route = the router items, the
+// routing tail and the plan (also x's rows for the gate/up items: NVFP4 / fragment order), moe_experts = the gate/up
+// and down items with the combine — on the same scratch and stream, moe_route first; other kernels may run between
+// them (the shared expert: its weights stream while the routing's latency chain runs, and the expert weights start at
+// moe_experts' entry instead of after the plan). The same items on the same operands in both forms: same bits.
+void moe_route(const MoeW* w, MoeScratch* sc, const bf16* x, int ldx, int M, int* ids, float* wts, cudaStream_t s);
+void moe_experts(const MoeW* w, MoeScratch* sc, int M, bf16* out, int ldo, const bf16* shared, cudaStream_t s);
 
 // Tests: fp32 router logits [M][288] of the last call on sc (device, valid until the next call), distinct experts.
 const float* moe_last_logits(const MoeScratch* sc);
