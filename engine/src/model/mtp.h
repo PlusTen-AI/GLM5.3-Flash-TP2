@@ -146,7 +146,10 @@ class Mtp {
   void feed(const bf16* h, long ldh, const std::vector<MtpRows>& rows, bool prefill = true);
   // The drafts of every sequence at its anchor (q.last at q.pos): step 0 over rows[b] (or its held row), then the
   // chain. Writes q.drafts (q.conf cleared) and, temp > 0, spec.qd / spec.qs. seqs[b] ↔ rows[b] (same slot).
-  void draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, const std::vector<MtpRows>& rows, Spec& spec);
+  // ke > 0: the whole chain to ke drafts (≤ the init count) in one program for every sequence, whatever P684 would do
+  // (a count chosen before drafting: model/dfl_pick.cc P3310, a test's script)
+  void draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, const std::vector<MtpRows>& rows, Spec& spec,
+             int ke = 0);
   // The slot starts over (with Caches::reset): held row dropped, draw nonce back to 0, positions forgotten — or, q > 0,
   // takes over another slot's checkpoint at q (Caches::ckpt_share: the drafter's rows below q are the holder's).
   void reset(int slot, long q = 0);

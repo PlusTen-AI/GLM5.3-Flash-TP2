@@ -17,6 +17,19 @@
          bitwise (c 1 and c 4); T 1.0 with the rule: the tokens == the base's (2 drafts) through every round before
          the first round of another length; after the variants, its c 4 tokens == mtp:2's (rounds of ≥ 2 sequences and
          first drafts: the base's 2)
+  gdr    the drafter chooser at every temperature and round size (patches 3309 pick_every, 3310 pick_shared), one
+         engine as the server makes it (8 slots, the MTP + DFlash2): parts (--parts)
+           bits  4 sequences in shared rounds (two greedy, two sampled; slots 0 / 2 on DFlash2, 1 / 3 the chooser's):
+                 the greedy ones == plain decoding; then each slot alone replaying its trace (the same drafters and
+                 counts a round): every token and the traces identical — batched DFlash2 == alone, mixed rounds ==
+                 each alone (sampled tokens too: the same draws need the same drafts, q rows and verify logits)
+           b1s   one sampled sequence (served sampling, ~7K-token context + the bench's coding / prose task): arms the
+                 MTP / DFlash2 / the base chooser (P3302: greedy replies only) / P3309 — the round's split, rows, tokens, rounds by
+                 drafter, probes
+           b1g   the same at temperature 0 on the lane's short code / prose prompts (effort low), tokens across arms
+           b4    4 sequences: the lane's code at T 0, the bench's coding and prose sampled — base (3309 / 3310 off)
+                 vs new (on)
+         (--doc: the context text; --ntok: tokens a reply per part)
 Rank 0 prints."""
 import argparse
 import json
@@ -32,7 +45,12 @@ import ext  # noqa: E402
 import iface  # noqa: E402  (server/, on the path through ext)
 
 ap = argparse.ArgumentParser()
-ap.add_argument("mode", choices=("check", "speed"))
+ap.add_argument("mode", choices=("check", "speed", "gdr"))
+ap.add_argument("--doc", default="", help="gdr: a text file whose start is the bench-like prompts' context")
+ap.add_argument("--parts", default="bits,b1s,b1g,b4", help="gdr: the parts to run")
+ap.add_argument("--ntok", default="256,768,512,320,512", help="gdr: tokens a reply — bits, b1s, b1g, b4 lane, b4 lite")
+ap.add_argument("--b4arms", default="base,new", help="gdr: the b4 part's arms (base: P3309 / P3310 off, new: on)")
+ap.add_argument("--b1arms", default="mtp,dflash,base,new", help="gdr: the b1s / b1g parts' arms")
 ap.add_argument("--model", default="/models/GLM-5.3-Flash-FP4-Local")
 ap.add_argument("--draft", default="/models/GLM-5.3-Flash-DFlash2")
 ap.add_argument("--table", default="/work/cache/table.tsv")
@@ -496,7 +514,180 @@ def speed():
     E.close()
 
 
+# ---- gdr: the chooser at every temperature and round size (P3309 / P3310) -------------------------------------------
+LANE_SYS = "Work carefully and give a complete, technically precise answer. Do not mention benchmarking or the request nonce."
+LANE_CODE = ("Implement a compact, production-quality Go package for one concurrency-safe token-bucket rate limiter. "
+             "Include an injectable clock, AllowN, constructor validation, and table-driven tests using a fake clock. "
+             "Return only one implementation code block and one test code block, each with its filename, and no prose. "
+             "Keep the complete answer below 1,100 words.")
+LANE_PROSE = ("Write a thoughtful internal engineering memo of roughly 700 words. A small team must decide whether to "
+              "buy more local AI hardware or improve utilisation of what it owns. Weave cost, latency, reliability and "
+              "opportunity cost into one argument.")
+LITE_CODE = ("Write a complete Python module implementing an LRU cache class with get, put, delete and resize methods, "
+             "full type hints and docstrings, followed by a unittest suite with at least eight tests.")
+LITE_PROSE = "Write a thoughtful essay of about 900 words on how cities shape the behavior of the wildlife living inside them."
+
+
+def render(msgs, effort=None):
+    import jinja2
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    env = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
+    tmpl = env.from_string(open(os.path.join(a.model, "chat_template.jinja"), encoding="utf-8").read())
+    kw = {"reasoning_effort": effort} if effort else {}
+    return tok.encode(tmpl.render(messages=msgs, add_generation_prompt=True, **kw), add_special_tokens=False).ids
+
+
+def prefill2(E, slot, ids, step=4096):  # (prompt chunks of ≤ step rows — the engine's max rows — then the LAST step)
+    E.reset(slot)
+    p = 0
+    while len(ids) - p > step:
+        E.fill(iface.PROMPT, ids[p:p + step], list(range(p, p + step)), [slot], [0, step], [ids[p + step]])
+        p += step
+    return E.step(iface.LAST, ids[p:], list(range(p, len(ids))), [slot], [0, len(ids) - p], False, [])
+
+
+def replies(E, specs, ntok, tp):
+    """specs (slot, ids, T, seed): each prefilled, its first token, then rounds of all live ones until each has ntok
+    tokens (capped as the server's max_tokens) or an end token → tokens per slot, the engine's counters, wall ms"""
+    toks, live = {}, []
+    for sl, ids, T, sd in specs:
+        prefill2(E, sl, ids)
+        toks[sl] = [E.spec_begin(sl, T, sd, 0, 0, tp if T > 0 else 1.0, 0.0)]
+        live.append(sl)
+    E.spec_stats(True)
+    wall = 0.0
+    while live:
+        caps = [max(1, ntok - len(toks[s])) for s in live]
+        t0 = time.perf_counter()
+        out = E.spec_round(live, True, caps)
+        wall += (time.perf_counter() - t0) * 1e3
+        nl = []
+        for s, t in zip(live, out):
+            cut = next((j + 1 for j, x in enumerate(t) if x in EOS), len(t))
+            toks[s] += t[:cut]
+            if cut == len(t) and len(toks[s]) < ntok:
+                nl.append(s)
+        live = nl
+    return toks, E.spec_stats(True), wall
+
+
+def line(st, wall):
+    r, sq = max(1.0, st["rounds"]), max(1.0, st["seqs"])
+    ms = st["ms_verify"] + st["ms_draft"] + st["ms_accept"] + st["ms_commit"]
+    return (f"{st['emitted']:.0f} tokens · {st['emitted'] / ms * 1e3:.1f} tok/s (GPU parts; wall {st['emitted'] / wall * 1e3:.1f})"
+            f" · seqs a round {sq / r:.2f} · tokens a round a stream {st['emitted'] / sq:.2f} · rows a round "
+            f"{st['rows'] / r:.1f} · verify {st['ms_verify'] / r:.1f} + draft {st['ms_draft'] / r:.2f} + accept/commit "
+            f"{(st['ms_accept'] + st['ms_commit']) / r:.2f} ms a round · seq-rounds MTP {st['pick_rounds_mtp']:.0f} / "
+            f"DFlash2 {st['pick_rounds_dflash']:.0f} (rows {st['pick_rows_mtp']:.0f} / {st['pick_rows_dflash']:.0f}, "
+            f"tokens {st['pick_tokens_mtp']:.0f} / {st['pick_tokens_dflash']:.0f}; shared {st['pick_shared_mtp']:.0f} / "
+            f"{st['pick_shared_dflash']:.0f}) · probes {st['pick_probes']:.0f} · takeovers {st['pick_takeovers']:.0f}")
+
+
+def arm(E, every, shared, force=-1):
+    E.patch("pick_every", every)
+    E.patch("pick_shared", shared)
+    E.dfl_force(force)
+
+
+def gdr():
+    S = 8
+    E = engine(S, 16384, 7, "mtp")
+    if not E.dfl_both():
+        say("[gdr] the engine has one drafter (patch dflash2 off, or the DFlash2 files missing) — nothing to test")
+        E.close()
+        return
+    gen_cfg = json.load(open(os.path.join(a.model, "generation_config.json")))
+    T1, tp = float(gen_cfg.get("temperature", 1.0)), float(gen_cfg.get("top_p", 1.0))
+    nb, n1s, n1g, n4l, n4b = (int(x) for x in a.ntok.split(","))
+    doc = open(a.doc, encoding="utf-8").read()[:28000] if a.doc else ""
+    lane = lambda task, k=0: render([{"role": "system", "content": LANE_SYS},  # noqa: E731
+                                     {"role": "user", "content": task + (f"\n\nRequest nonce: {k}" if k else "")}], "low")
+    lite = lambda task, k=0: render([{"role": "user", "content": (f"[{k}] " if k else "") + doc + "\n\n" + task}])  # noqa: E731
+    mem = E.mem_free()
+    dm, mm = E.dfl_mem(), E.mtp_mem()
+    say(f"[gdr] {S} slots · MemFree rank0/rank1 {mem[0]:.1f}/{mem[1]:.1f} GiB · DFlash2 weights {dm[0] / 2**30:.2f} + "
+        f"work {dm[1] / 2**30:.2f} GiB · MTP {mm[0] / 2**30:.2f} + {mm[1] / 2**30:.2f} GiB · T {T1} top_p {tp} · "
+        f"patches {', '.join(f'{p}={int(E.patch_on(p))}' for p in ('draft_pick', 'pick_every', 'pick_shared', 'spec_adapt', 'spec_greedy', 'dflash_rule'))}")
+    parts = a.parts.split(",")
+    if "bits" in parts:
+        arm(E, True, True)
+        P = [lane(LANE_CODE), lane(LANE_PROSE), lane(LANE_CODE, 7), lane(LANE_PROSE, 7)]
+        specs = [(0, P[0], 0.0, 11), (1, P[1], 0.0, 12), (2, P[2], T1, 13), (3, P[3], T1, 14)]
+        E.dfl_force_slot(0, 1)
+        E.dfl_force_slot(2, 1)
+        ta, sta, wa = replies(E, specs, nb, tp)
+        tra = {s: list(E.pick_trace(s)) for s in range(4)}
+        E.dfl_force_slot(0, -1)
+        E.dfl_force_slot(2, -1)
+        say(f"[bits] run A, 4 in shared rounds: {line(sta, wa)}")
+        say("[bits] run A drafters a round (slot: MTP / DFlash2 calls, drafts a call): " + " · ".join(
+            f"{s}: {sum(1 for d, _ in tra[s] if d == 0)} / {sum(1 for d, _ in tra[s] if d == 1)}, "
+            f"{sum(n for _, n in tra[s]) / max(1, len(tra[s])):.2f}" for s in range(4)))
+        for s in (0, 1):  # greedy == plain decoding
+            lg = prefill2(E, 4, specs[s][1])
+            plain, p = [int(torch.argmax(lg[0]))], len(specs[s][1])
+            while len(plain) < len(ta[s]):
+                plain.append(E.run(iface.DECODE, [plain[-1]], [p], [4], [0, 1], [0.0], [0], [1.0], [0.0], [0], [p],
+                                   [1.0], [0.0], [0.0])[0])
+                p += 1
+            k = next((i for i in range(len(ta[s])) if ta[s][i] != plain[i]), len(ta[s]))
+            say(f"[bits] slot {s} greedy {len(ta[s])} tokens in shared rounds == plain decoding: "
+                f"{'IDENTICAL' if k == len(ta[s]) else f'DIFFERENT at {k}'}")
+        ok = 0
+        for s in range(4):  # each alone, replaying its trace
+            E.pick_script(s, [d for d, _ in tra[s]], [n for _, n in tra[s]])
+            tb, stb, wb = replies(E, [specs[s]], nb, tp)
+            trb = list(E.pick_trace(s))
+            k = next((i for i in range(min(len(ta[s]), len(tb[s]))) if ta[s][i] != tb[s][i]), min(len(ta[s]), len(tb[s])))
+            same = tb[s] == ta[s] and trb == tra[s]
+            ok += same
+            say(f"[bits] slot {s} (T {specs[s][2]}) alone replaying run A's {len(tra[s])} draft calls: tokens "
+                f"{'IDENTICAL' if tb[s] == ta[s] else f'DIFFERENT at {k} of {len(ta[s])}'} · trace "
+                f"{'identical' if trb == tra[s] else 'DIFFERENT'}")
+            E.pick_script(s, [], [])
+        say(f"[bits] mixed / batched rounds == each alone: {ok} of 4 slots {'PASS' if ok == 4 else 'FAIL'}")
+    def arms1(tag, prompts, T, ntok):
+        for cname, ids in prompts:
+            got = {}
+            for an, ev, sh, fo in (("mtp", True, False, 0), ("dflash", True, False, 1), ("base", False, False, -1),
+                                   ("new", True, True, -1)):
+                if an not in a.b1arms.split(","):
+                    continue
+                arm(E, ev, sh, fo)
+                t, st, w = replies(E, [(0, ids, T, 21)], ntok, tp)
+                got[an] = t[0]
+                say(f"[{tag}] {cname} {an}: {line(st, w)}")
+            if T == 0 and len(got) > 1:
+                k0 = next(iter(got))
+                say(f"[{tag}] {cname}: greedy tokens equal across arms: "
+                    f"{all(got[x] == got[k0] for x in got)} ({len(got[k0])} tokens)")
+    if "b1s" in parts:
+        arms1("b1s", [("coding", lite(LITE_CODE)), ("prose", lite(LITE_PROSE))], T1, n1s)
+    if "b1g" in parts:
+        arms1("b1g", [("code", lane(LANE_CODE)), ("prose", lane(LANE_PROSE))], 0.0, n1g)
+    if "b4" in parts:
+        for cname, mk, T, ntok in (("lane code T0", lambda k: lane(LANE_CODE, k), 0.0, n4l),
+                                   ("coding sampled", lambda k: lite(LITE_CODE, k), T1, n4b),
+                                   ("prose sampled", lambda k: lite(LITE_PROSE, k), T1, n4b)):
+            specs = [(s, mk(s + 1), T, 31 + s) for s in range(4)]
+            got = {}
+            for an, ev, sh in (("base", False, False), ("new", True, True)):
+                if an not in a.b4arms.split(","):
+                    continue
+                arm(E, ev, sh)
+                t, st, w = replies(E, specs, ntok, tp)
+                got[an] = t
+                say(f"[b4] {cname} {an}: {line(st, w)}")
+            if T == 0 and len(got) == 2:
+                say(f"[b4] {cname}: greedy tokens base == new: {got['base'] == got['new']}")
+    arm(E, False, False)
+    E.close()
+
+
 if a.mode == "check":
     check()
+elif a.mode == "gdr":
+    gdr()
 else:
     speed()

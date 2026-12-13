@@ -135,8 +135,10 @@ and its verify records, ~38 MiB.
   drawn with its own temperature / top-k / top-p / min-p and seed, and those q rows go to the acceptance; greedy
   drafts are argmax. The drafting is a CUDA graph in two parts (P752).
 - **Drafts a round** (P684 `spec_adapt`, `core/spec.h` SpecRule): a one-sequence round drafts j + 1 only while
-  Π_{i≤j} q_i(d_i) ≥ 0.56 / 0.61 / 0.58 / 0.59, up to the MTP's 5 (`server/model.py` MTP_DRAFTS); rounds of more sequences and the
-  first round after a prompt draft 2. The decision for a draft never reads that draft, so the output distribution is
+  Π_{i≤j} q_i(d_i) ≥ 0.56 / 0.61 / 0.58 / 0.59, up to the MTP's 5 (`server/model.py` MTP_DRAFTS); the first round
+  after a prompt drafts 2. A round of more sequences (P3310 `pick_shared`; off: 2 each) drafts its MTP sequences in
+  one chain program of 2 … 5 drafts (from the sequences' kept counts of earlier rounds) and cuts each sequence's
+  drafts by the same rule and thresholds. The decision for a draft never reads that draft, so the output distribution is
   unchanged. A greedy request (temperature 0) takes the same rule (P809 `spec_greedy`; off: a fixed 2): its drafts
   are the MTP's argmax tokens, each with the MTP's own probability of it at temperature 1 as q_i, against the greedy
   thresholds `SpecRule::thg` — any verified length gives plain decoding's tokens, so only the rows a round verifies
@@ -148,18 +150,26 @@ and its verify records, ~38 MiB.
   verifies the tokens that followed that text there in place of the drafter's (up to `copy_rows` 13 rows: what the
   indexer's ring lets a verify step roll back — 16 positions less an open pool's 3 earlier members); each verify row
   is drawn as plain decoding draws it, so the reply is the one it gets without copying; a wrong copy only costs rows.
-- **DFlash2** (`engine/src/model/dflash.cc`, `dfl_pick.cc`; patches 3301 `dflash2`, 3302 `draft_pick`, 3303
-  `dflash_rule`, 3300 `dflash_w4`): `incoai/GLM-5.3-Flash-DFlash2`, a block drafter over the target's hidden rows (the
+- **DFlash2** (`engine/src/model/dflash.cc`, `dfl_pick.cc`; patches 3301 `dflash2`, 3302 `draft_pick`, 3309
+  `pick_every`, 3310 `pick_shared`, 3303 `dflash_rule`, 3300 `dflash_w4`): `incoai/GLM-5.3-Flash-DFlash2`, a block
+  drafter over the target's hidden rows (the
   mean of the four mHC streams entering layers 6, 15, 25, 34, 43): one forward gives 7 drafts — the anchor and 7 mask
   rows through 5 layers, the target's head on the mask rows, each rank's top 16 merged, the selector's walk. It is
   loaded beside the MTP when its files are on both nodes (`./start.sh download` fetches them; without them the engine
-  starts with the MTP alone and says so), its layers read as NVFP4 copies. **Which drafter a round**: a greedy
-  request decoding alone is drafted by one of the two, chosen round by round from the request's own rounds — emitted
-  tokens per table ms (`core/spec.h` SpecPick: starts on the MTP, probes the block drafter, takes over at +5 %, falls
-  back at −5 %; no clock, so both ranks and every replay choose alike). Rounds of several requests and sampled
-  requests draft with the MTP as before (patch 3305 `draft_pick_sampled`, off, would give sampled requests to the
-  chooser). The drafter that does not draft a round is kept current: the MTP's caches take a DFlash2 round's kept
-  rows; the block drafter's context rows of an MTP round are set aside and written when it next drafts.
+  starts with the MTP alone and says so), its layers read as NVFP4 copies. **Which drafter a round** (P3309, one
+  rule at every temperature): every request, greedy or sampled, is drafted by one of the two, chosen from its own
+  rounds — per sequence and drafter decayed windows of tokens and verify rows, the drafter with the most expected
+  tokens per table ms (the verify widths by rows + the drafting) taken when ahead by 5 % (`dfl_pick.cc` PickN; no
+  clock, so both ranks and every replay choose alike). It starts on the MTP; the block drafter is probed (4 rounds)
+  only after 2 saturated MTP rounds (the whole chain verified and accepted: the only rounds a longer block adds to),
+  at most one probe every 8 … 32 rounds, and is taken only right after its probe; on the block drafter the MTP is
+  probed every 32 … 128 rounds. **A round of several requests** (P3310) takes one drafter for all its sequences — the
+  one with the most expected tokens per table ms of the whole round (all rows' verify + the block's batched forward,
+  or + the MTP chain to its sequences' longest), changed only when ahead by 5 %; a sequence's probe due makes the
+  whole round probe, so no round pays both drafters. With both off, only greedy requests decoding alone are the
+  chooser's (`core/spec.h` SpecPick). The drafter that does not draft a round is kept current: the MTP's caches take
+  a DFlash2 round's kept rows; the block drafter's context rows of an MTP round are set aside (≤ 256 rows a slot) and
+  written when it next drafts.
   **Its verify rows**: the block is one forward whatever is verified, so only the rows are chosen — the same stopping
   rule as the MTP's, on the walk's own probability of each draft it took (thresholds 0.45 0.42 0.40 0.39 0.39 0.38
   from its measured greedy rates). Any choice is exact: the target verifies every draft with the q it came from.

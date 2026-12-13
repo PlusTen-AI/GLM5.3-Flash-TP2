@@ -83,6 +83,9 @@ struct DflRows {
 struct DflOpt {
   const SpecRule* rule = nullptr;  // P3303: the stopping rule (null: every sequence keeps the block's N drafts)
   bool greedy = false;             // … for greedy sequences too (P809; false: a greedy sequence keeps all N)
+  // per sequence the drafts it keeps (1 … N), chosen before drafting (P3310's lengths, a test's script) — in place of
+  // the rule; only those drafts' q rows are copied
+  const std::vector<int>* len = nullptr;
 };
 
 class Dflash {
