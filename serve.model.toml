@@ -34,6 +34,10 @@ prefill_pack = true
 # 2 … 13: server/model.py VERIFY_ROWS — the rows of one sequence a verify step may roll back (the indexer's ring: 16
 # positions less an open pool's 3 earlier members; the KDA layers record 16)
 copy_rows = 13
+# copy drafts in rounds of several requests too (serve.toml decode.copy_shared; the binding's spec_round_copy): a copy
+# ≤ min(12, logit rows / requests − 1) tokens (8 slots: 12 at 4 requests, 7 at 8), accepted as a greedy draft; a copying
+# request's round is not its drafter's (the chooser, P3309 / P3310, skips it)
+copy_shared = true
 
 [thinking]
 # The chat template's efforts are its reasoning_effort levels low / high / max (the header "Reasoning Effort: …";

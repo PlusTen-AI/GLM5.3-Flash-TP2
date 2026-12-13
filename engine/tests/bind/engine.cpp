@@ -18,6 +18,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -40,6 +41,9 @@ std::unique_ptr<Vision> g_vis;   // the vision tower (model/vision.h): weights o
 std::unique_ptr<Spec> g_spec;
 SpecTarget g_tg;
 std::map<int, SpecSeq> g_sq;     // per slot
+// slots whose spec_begin(draft false) left their first drafts to spec_draft (server.prefill_gather_ms: a packed LAST
+// step's sequences — their drafts are made from their held prompt rows there, not from a verify's kept rows)
+std::set<int> g_first;
 std::vector<PenSeen> g_pen;      // per slot; cnt == nullptr until pen_begin
 const float* g_last_verify = nullptr;
 float* g_cat = nullptr;  // step_k: a split step's logit rows in the step's order (made at the first split: slots rows)
@@ -141,7 +145,7 @@ py::dict init(const py::dict& cfg) {
 void engine_close() {
   if (g_e) cudaStreamSynchronize(g_e->stream());
   g_vis.reset();
-  g_sq.clear();
+  g_sq.clear(), g_first.clear();
   g_spec.reset();
   samp_free();
   if (g_cat) cudaFree(g_cat), g_cat = nullptr;
@@ -321,10 +325,12 @@ std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) {
   }
   return v;
 }
-// the first token from logit row lrow of the last step (the slot's prompt end), then the drafts
+// the first token from logit row lrow of the last step (the slot's prompt end), then the drafts (draft false: the slot is
+// marked and the caller's spec_draft makes them — server.prefill_gather_ms, a packed LAST step's sequences)
 int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p, double rep,
                double freq, double pres, bool draft) {
   if (!g_spec) draft_make();
+  g_first.erase(slot);
   SpecSeq q;
   q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k, q.top_p = float(top_p);
   q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
@@ -342,13 +348,56 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
   r.src_ok = true;
   g_e->pick_begin(slot, !(temp > 0.0));  // P3302: a new reply — the chooser starts over (nothing without both drafters)
   if (draft) g_e->draft_held({&r}), dcap({&r});
+  else g_first.insert(slot);
   return tok;
+}
+// drafts from the kept source (iface spec_draft): the slots spec_begin marked (their first drafts) from their held prompt
+// rows ONE AT A TIME — each as spec_begin(draft true) makes it, so a packed LAST step's first drafts are the ones each
+// prompt gets read alone (several in one draft call would be a shared round: P3310's form with both drafters; the MTP
+// alone would take the last verify's rows); the others (after spec_copy) from the last commit's kept rows — first, while
+// those rows are the engine's (a held-row draft replaces them)
+void spec_draft(const std::vector<int>& slots) {
+  if (!g_spec) draft_make();
+  std::vector<SpecSeq*> kept, held;
+  for (SpecSeq* q : seqs_of(slots)) (g_first.erase(q->slot) ? held : kept).push_back(q);
+  if (!kept.empty()) g_tg.draft(kept);
+  for (SpecSeq* q : held) g_e->draft_held({q}), dcap({q});
 }
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
   if (!g_spec) draft_make();
   auto v = seqs_of(slots);
   for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps.empty() ? 0 : caps.at(i);
   return g_spec->round(g_tg, v, draft_next, false, 0.f);
+}
+// *opt* decode.copy_shared (P168 copy drafts in shared rounds): spec_round with copies[i] (not empty) verified in place
+// of sequence i's drafts — accepted as a greedy draft (a one-hot q: greedy sequences keep plain decoding's tokens,
+// sampled ones its distribution), no q probabilities, ≤ kMaxSeqRows − 1 tokens (the KDA records / indexer ring: the
+// rows of one sequence a verify may roll back) and ≤ cap − 1; the round drafts every sequence's next drafts as spec_round
+// does. A copying sequence's round is not its drafter's round (Engine::copy_round: the chooser's book skips it)
+std::vector<std::vector<int>> spec_round_copy(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps,
+                                              const std::vector<std::vector<int>>& copies) {
+  if (!patch::on(patch::copy_draft)) qlog::fail("spec", "spec_round_copy with P168 copy_draft off");
+  if (!g_spec) draft_make();
+  if (copies.size() != slots.size()) qlog::fail("spec", "spec_round_copy: %zu copies for %zu slots", copies.size(), slots.size());
+  auto v = seqs_of(slots);
+  long rows = 0;
+  for (size_t i = 0; i < v.size(); i++) {
+    SpecSeq& q = *v[i];
+    if (!copies[i].empty()) {
+      if (g_spec->gm_on(q.slot)) qlog::fail("spec", "spec_round_copy: slot %d is constrained (P808)", q.slot);
+      if (int(copies[i].size()) > kMaxSeqRows - 1)
+        qlog::fail("spec", "spec_round_copy: %zu copied tokens > %d (a verify's rows of one sequence)", copies[i].size(),
+                   kMaxSeqRows - 1);
+      if (i < caps.size() && caps[i] > 0 && int(copies[i].size()) > caps[i] - 1)
+        qlog::fail("spec", "spec_round_copy: %zu copied tokens, cap %d", copies[i].size(), caps[i]);
+      q.drafts = copies[i], q.conf.clear(), q.qp.clear(), q.src_ok = true;
+      g_spec->qd.at(q.slot) = Spec::QDraw{};  // (one-hot q: not drawn)
+      g_e->copy_round(q.slot);
+    }
+    rows += 1 + long(q.drafts.size());
+  }
+  if (rows > g_e->cfg().logit_rows) qlog::fail("spec", "spec_round_copy: %ld rows > logit_rows %d", rows, g_e->cfg().logit_rows);
+  return spec_round(slots, draft_next, caps);
 }
 std::map<std::string, double> spec_stats(bool reset) {
   if (!g_spec) return {};
@@ -369,7 +418,7 @@ std::map<std::string, double> spec_stats(bool reset) {
 
 // ---- the drafter choice (tests: an engine made with drafter "both"; MTP keeps its init ndraft) ---------------------
 void drafter_use(const std::string& d, int ndraft) {
-  g_sq.clear();
+  g_sq.clear(), g_first.clear();
   const int k = drafter_of(d);
   g_e->use_drafter(k);
   g_dcap = 0;
@@ -543,7 +592,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pen_add", &pen_add, nogil());
   // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
   lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
-  m.def("reset", [](int s) { g_sq.erase(s), g_e->reset(s); }, nogil());
+  m.def("reset", [](int s) { g_sq.erase(s), g_first.erase(s), g_e->reset(s); }, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
   m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));  // (releases the GIL around the drafter's set-up)
@@ -551,6 +600,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,
         py::arg("freq") = 0.0, py::arg("pres") = 0.0, py::arg("draft") = true, nogil());
   m.def("spec_round", &spec_round, py::arg("slots"), py::arg("draft_next") = true, py::arg("caps") = std::vector<int>{},
+        nogil());
+  m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"), py::arg("copies"),
         nogil());
   m.def("spec_logits", []() { return rows_out(g_last_verify, g_last_verify_rows); }, nogil());
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
@@ -573,11 +624,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spec_last", [](int s, int tok) {
     auto& q = g_sq.at(s);
     q.last = tok, q.drafts.clear(), q.conf.clear(), q.qp.clear(), q.src_ok = false;
+    g_first.erase(s);  // (its held row produced the replaced token: no first drafts from it)
   }, py::arg("slot"), py::arg("token"));
-  m.def("spec_draft", [](const std::vector<int>& slots) {
-    if (!g_spec) draft_make();
-    g_tg.draft(seqs_of(slots));
-  }, nogil());
+  m.def("spec_draft", &spec_draft, nogil());
   m.def("spec_copy", [](int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
     if (!g_spec) draft_make();
     auto v = seqs_of({slot});
@@ -589,10 +638,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());
   m.def("ckpt_restore", [](int s, int id) {
     const long q = g_e->ckpt_restore(s, id);
-    if (q >= 0) g_sq.erase(s);
+    if (q >= 0) g_sq.erase(s), g_first.erase(s);
     return q;
   }, nogil());
-  m.def("ckpt_share", [](int d, int id) { g_sq.erase(d); return g_e->ckpt_share(d, id); }, nogil());
+  m.def("ckpt_share", [](int d, int id) { g_sq.erase(d), g_first.erase(d); return g_e->ckpt_share(d, id); }, nogil());
   m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
   m.def("ckpt_pos", [](int id) { return g_e->ckpt_pos(id); });
   m.def("ckpt_slot", [](int id) { return g_e->ckpt_slot(id); });

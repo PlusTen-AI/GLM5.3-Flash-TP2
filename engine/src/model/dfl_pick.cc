@@ -310,6 +310,11 @@ void Engine::pick_begin(int slot, bool greedy) {
   ptrace_[size_t(slot)].clear();
 }
 
+// a copy in a shared round: the drafts in hand are no drafter's now (commit_both skips a slot without one)
+void Engine::copy_round(int slot) {
+  if (both_ && slot >= 0 && slot < c_.slots) dby_[size_t(slot)] = -1;
+}
+
 // ---- the block drafter's context rows kept aside, per slot ---------------------------------------------------------
 void Engine::pend_add(int slot, int pos0, int n, int row) {
   const size_t sl = size_t(slot);

@@ -150,6 +150,12 @@ and its verify records, ~38 MiB.
   verifies the tokens that followed that text there in place of the drafter's (up to `copy_rows` 13 rows: what the
   indexer's ring lets a verify step roll back — 16 positions less an open pool's 3 earlier members); each verify row
   is drawn as plain decoding draws it, so the reply is the one it gets without copying; a wrong copy only costs rows.
+  In a round of several requests (`decode.copy_shared`, on; the binding's `spec_round_copy`) each request whose reply
+  repeats its history is offered its copy the same way, cut to min(12, the logit rows / the round's requests − 1)
+  tokens (8 slots: 12 at 4 requests, 7 at 8), and verified in that round beside the others' drafts: a copied token is
+  a one-token greedy draft (q one-hot), so greedy replies keep plain decoding's tokens and sampled ones its
+  distribution. Such a round is not booked as the sequence's drafter round (`Engine::copy_round`: the chooser's
+  windows and counters skip it).
 - **DFlash2** (`engine/src/model/dflash.cc`, `dfl_pick.cc`; patches 3301 `dflash2`, 3302 `draft_pick`, 3309
   `pick_every`, 3310 `pick_shared`, 3303 `dflash_rule`, 3300 `dflash_w4`): `incoai/GLM-5.3-Flash-DFlash2`, a block
   drafter over the target's hidden rows (the

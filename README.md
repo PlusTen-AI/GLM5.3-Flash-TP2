@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.22** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -96,7 +96,8 @@ from that code ([docs/model.md](docs/model.md)) with kernels written for GB10 ([
   exactly, attention partials are exchanged once. The 34 KDA layers split their 64 heads, the experts and MLPs their
   intermediates.
 - **MTP speculative decoding** with the drafter in the checkpoint (layer 45: DSA + MoE), drafts drawn with the
-  request's own sampling, and **copy drafts** for replies that repeat text of their history. The drafts of a round
+  request's own sampling, and **copy drafts** for replies that repeat text of their history (also in a round of
+  several requests: each copying request verifies its copy there beside the others' drafts). The drafts of a round
   follow a stopping rule: the next draft is verified only while the drafts so far are probable enough by the
   drafter's own probabilities (1 to 5 a round), greedy or sampled. In a round of several requests the MTP drafts one
   chain of 2 to 5 for all of them (from how many each kept before), and each request's drafts are cut by the same
@@ -156,7 +157,8 @@ weights FP4-Local. Decode is tokens written after the first over the writing tim
 measurement with the same script on 2026-12-12 (two nodes, the served defaults of 1.5.14): the 128K-token context
 at one and four at once, every item at an 8K-token context, one cold 8,058-token prompt and its next turn. The read
 by prompt length up to 995K and the next turn at 995K are 1.2.0's only. These are sampled requests, which on 1.5.14
-drafted with the MTP; since 1.5.21 the block drafter may draft sampled requests and rounds of several too (above).
+drafted with the MTP; since 1.5.21 the block drafter may draft sampled requests and rounds of several too, and since
+1.5.22 copy drafts run in rounds of several too (above).
 
 The summary is at the top. In detail:
 
@@ -340,6 +342,7 @@ defaults; put only what differs in `serve.local.toml` ([serve.local.toml.example
 | `server.prefill_pack` | `true` | Prompts being read together share prefill calls: their fills in one call, their last rows in one step; each prompt's bits as alone |
 | `decode.draft` | `true` | Speculative decoding with the checkpoint's MTP layer and the block drafter (`false`: plain decoding, no drafter loaded) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `13`, `8` | Copy drafts for a request decoding alone; `copy_rows` 2 … 13 (the rows of one request a verify step can take back; more is refused at the start) |
+| `decode.copy_shared` | `true` | Copy drafts in rounds of several requests too: a copying request's copy, at most min(12, the logit rows / the round's requests − 1) tokens, beside the others' drafts (`false`: copies only while one request decodes) |
 | `thinking.budget_low` / `_high` / `_max` | `0`, `0`, `0` | Thinking-token budget per template level (0 = none); a request's `thinking_budget` wins |
 | `thinking.loop_guard` | `true` | Close a looping thinking (a ≤ 8-token pattern over the last 256) once per reply |
 | `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `G53_PATCHES="+name,-name"`) |
