@@ -797,7 +797,7 @@ void Mtp::feed(const bf16* h, long ldh, const std::vector<MtpRows>& rows, bool p
 }
 
 void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, const std::vector<MtpRows>& rows,
-                Spec& spec) {
+                Spec& spec, int kov) {
   auto& P = *p_;
   cudaStream_t s = P.st();
   if (seqs.size() != rows.size()) qlog::fail("mtp", "draft: %zu sequences, %zu row sets", seqs.size(), rows.size());
@@ -872,7 +872,8 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   // the whole chain in one program: the base (nd_run drafts), or P684 in a call of more than rule.solo sequences and
   // for a sequence's first drafts after its prompt (held row: spec_begin drafts each new sequence alone, so a round of
   // several sequences then starts with the drafts the base would make — every round of ≥ 2 the base's bits)
-  const int ke = adapt ? std::min(P.nd_run, std::max(1, spec.rule.fixed)) : P.nd_run;
+  // (kov > 0: a count given before drafting — the whole chain to it, one program)
+  const int ke = kov > 0 ? std::min(P.nd_run, kov) : adapt ? std::min(P.nd_run, std::max(1, spec.rule.fixed)) : P.nd_run;
   std::vector<int> nk(B, ke);  // drafts each sequence keeps
   int steps = ke;              // chain steps run (step 0 included)
   // P809 spec_greedy (with P684, in its pieces only): a greedy sequence's drafts by the rule too — its q probability
@@ -881,12 +882,14 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   const bool grule = adapt && patch::on(patch::spec_greedy);
   bool anyg = false;
   for (int b = 0; b < B; b++) anyg |= !(on[b]->temp > 0.f);
-  P.gconf = false;
-  if (!adapt || B > spec.rule.solo || held) {
+  // (a given count: the greedy rows' argmax probabilities too — P809's input, for the caller's rule on these drafts)
+  P.gconf = kov > 0 && grule && anyg;
+  if (kov > 0 || !adapt || B > spec.rule.solo || held) {
     P.k_end = P.pf_end = ke;
     auto fwd = [&] { P.forward(M, B, sel, bucket); };
     if (gr) {
-      const std::vector<long> key{B, M, ke, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, P.qnd, patch::hash()};
+      const std::vector<long> key{B, M, ke, sel, bucket, P.head, P.kv8, P.ehs, P.pf_on, pdl, qsd, np, P.qnd, long(P.gconf),
+                                  patch::hash()};
       P.graphs.run(key, np, P.c.graph_cap, s, fwd, [&](int p) { P.forward(M, B, sel, bucket, np == 1 ? -1 : p); });
     } else {
       fwd();
@@ -956,7 +959,7 @@ void Mtp::draft(const std::vector<SpecSeq*>& seqs, const bf16* h, long ldh, cons
   CUDA_CHECK(cudaEventElapsedTime(&ms, P.ev0, P.ev1));
   P.last_ms = ms;
   for (int b = 0; b < B; b++) {  // (the base: all ND — rows past nd_run stale, the caller's cut: bind/engine.cpp dcap)
-    const int n = adapt ? nk[b] : P.ND;
+    const int n = adapt || kov > 0 ? nk[b] : P.ND;
     on[b]->drafts.resize(n), on[b]->qp.resize(n);
     for (int k = 0; k < n; k++) {
       on[b]->drafts[k] = P.htok[size_t(k) * P.S + b];

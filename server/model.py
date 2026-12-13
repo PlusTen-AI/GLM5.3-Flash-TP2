@@ -15,11 +15,12 @@ WORLDS = (2,)
 # MODEL: drafts a round of the model's drafter (its block − 1; vLLM's num_speculative_tokens). 0 = no drafter: the
 # server decodes plainly whatever decode.draft says. Every slot verifies up to DRAFTS + 1 rows a round, so the engine
 # keeps logits for slots × (DRAFTS + 1) rows. With a drafter the binding has draft_init(kind, args) (after INIT_CALLS).
-DRAFTS = 7          # the most drafts a round any drafter here makes: the DFlash2 block's 7 (patch 3301 dflash2), in a
-                    # round of one greedy sequence the chooser gives it. The MTP chain drafts MTP_DRAFTS at most
-                    # (P684 spec_adapt: a round of one sequence by its stopping rule, 1 … 5; a greedy one too — P809
-                    # spec_greedy, off: 2), rounds of ≥ 2 sequences 2 (SpecRule::fixed; P684 off: all 5) — also when
-                    # the block drafter is off or its files are missing (the engine then drafts with the MTP alone).
+DRAFTS = 7          # the most drafts a round any drafter here makes: the DFlash2 block's 7 (patch 3301 dflash2), for a
+                    # sequence the chooser gives it (P3309 / P3310: any reply, any round size). The MTP chain drafts
+                    # MTP_DRAFTS at most (P684 spec_adapt: by its stopping rule, 1 … 5; a greedy one too — P809
+                    # spec_greedy, off: 2; rounds of ≥ 2 sequences by the rule on a chain of 2 … 5 with P3310, else 2 —
+                    # SpecRule::fixed; P684 off: all 5) — the MTP alone when the block drafter is off or its files are
+                    # missing.
                     # The server reads each round's count from the engine (spec_verified): nothing here depends on
                     # which drafter or rule chose it
 MTP_DRAFTS = 5      # the MTP's own drafts a round (the official recipe's count; init's cfg.extra mtp_drafts)

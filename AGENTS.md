@@ -95,8 +95,7 @@ for each of the drafter's two files.
 
 Nothing else is needed: the MTP drafter is the checkpoint's own layer 45, and the vision tower is in it too. The
 block drafter's folder is optional — without it on both machines the start prints one `[draft] … not found —
-patches.dflash2 off (MTP only)` line and serves with the MTP alone (requests at temperature 0 decode slower, replies
-are the same).
+patches.dflash2 off (MTP only)` line and serves with the MTP alone (decoding can be slower, replies are the same).
 
 ## 4. Check
 
@@ -153,7 +152,7 @@ Tell the person:
   may write up to 131,072.
 - Thinking is on by default. `reasoning_effort`: `none` = off; `minimal` / `low` = the template's low level;
   `medium` / `high` = high; `xhigh` / `max` or not sent = max. No thinking budget by default (a request's
-  `thinking_budget` sets one). The reasoning comes back as `reasoning`.
+  `thinking_budget` sets one). The reasoning comes back as `reasoning_content` and as `reasoning` (the same text).
 - Images and video: `image_url` / `video_url` parts in user messages (up to 64 images and 2 videos a request).
 - Up to 4 requests are served at once; more wait in line.
 - `./start.sh status`, `./start.sh logs 100`, `./stop.sh`, `./start.sh restart`.

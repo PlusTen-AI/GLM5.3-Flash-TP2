@@ -90,7 +90,27 @@ struct EngineCfg {
 };
 constexpr int kDraftMtp = 1, kDraftDflash = 2, kDraftBoth = 3;
 constexpr int kMtpDrafts = 5;   // the MTP's drafts a round beside the block drafter (the official recipe's count)
-constexpr int kDflPend = 512;   // P3301: block-drafter context rows kept aside at most (then written)
+constexpr int kDflPend = 256;   // P3301: block-drafter context rows kept aside a slot at most (then written)
+
+// P3309 pick_every (model/dfl_pick.cc): the drafter of each sequence at every temperature and round size — per slot,
+// by drafter, decayed windows of its own rounds (rounds, emitted tokens, verify rows: 7/8 a round of that drafter), the
+// drafter the last round decision gave it, and its probes of the other one. The round decision (Engine::pick_round)
+// reads the windows. Host doubles from the rounds' own counts: the same on both ranks.
+struct PickN {
+  int probe = 4, period = 32, period_max = 128, up = 2;
+  double margin = 0.05;
+  struct Slot {
+    int cur = 0, probing = -1, left = 0, since = 0, per = 32, full_run = 0, last_early = 0;
+    bool judge = false;  // judge: a probe just ended — its outcome read at the next decision
+    double wn[2] = {0, 0}, wt[2] = {0, 0}, wr[2] = {0, 0};
+    long rounds[2] = {0, 0}, probes = 0, takeovers = 0;
+  };
+  std::vector<Slot> s;
+  void init(int slots) { s.assign(size_t(slots), Slot{}); }
+  void reset(int slot);
+  // a round of the slot drafted by d: emitted tokens, verify rows, full = d's whole chain verified and accepted
+  void round(int slot, int d, int emitted, int rows, bool full);
+};
 
 struct LayerW;  // layer.h
 
@@ -161,9 +181,16 @@ class Engine {
   // not kept), 1 every sequence DFlash2 (the MTP's caches not kept) — set between replies (a slot's reset)
   void dfl_force(int f);
   // a new reply in the slot: the chooser starts over. greedy: the reply decodes at temperature 0 — the chooser's
-  // sequences (a sampled one: only with patch 3305 draft_pick_sampled, else the MTP as before)
+  // sequences of the base chooser (P3302; a sampled one with P3309 pick_every)
   void pick_begin(int slot, bool greedy);
   std::vector<std::pair<const char*, double>> pick_stats(bool reset);  // sequence-rounds, rows, tokens by drafter, …
+  // tests: one slot on one drafter (−1 the chooser, 0 the MTP, 1 DFlash2), between replies
+  void dfl_force_slot(int slot, int f);
+  // tests (P3309): the slot's next draft calls take these drafters and draft counts in order (the chooser and the
+  // lengths set aside: a replay of another run's trace); pick_trace: the (drafter, drafts) of the slot's draft calls
+  // since its reply began
+  void pick_script(int slot, const std::vector<int>& d, const std::vector<int>& n);
+  std::vector<std::pair<int, int>> pick_trace(int slot) const;
   DflOpt dfl_opt() const;      // patch 3303 dflash_rule for a draft() call
   SpecRule& dfl_rule() { return dfl_rule_; }
   Spec* spec = nullptr;  // the round loop the drafter writes q rows into (the binding's)
@@ -250,20 +277,31 @@ class Engine {
   std::vector<long> dfl_end_;   // per slot: the block drafter's context rows are written (or kept aside) below this
   std::vector<long> dfl_gap_;   // per slot: … but may be missing below this position (rounds it was not kept in); 0 none
   std::map<int, long> ckpt_gap_;     // a prefix checkpoint's dfl_gap_
-  bf16* paux_ = nullptr;        // context rows kept aside [kDflPend][5][4096] (one slot's, consecutive positions)
-  int pend_slot_ = -1, pend_pos0_ = 0, pend_n_ = 0;
+  bf16* paux_ = nullptr;        // context rows kept aside [slots][kDflPend][5][4096] (a slot's at consecutive positions)
+  std::vector<int> pend_pos0_, pend_n_;  // per slot: the first position and count of its rows kept aside
   bool vcopy_ = false;          // the last verify was a copy round's
-  double dcnt_[6] = {0, 0, 0, 0, 0, 0};  // sequence-rounds, rows, tokens by drafter (MTP, DFlash2)
+  double dcnt_[10] = {};        // sequence-rounds, rows, tokens by drafter (MTP, DFlash2); P3310: shared rounds by drafter
   long pk_base_[2] = {0, 0};
   int mtp_nd_ = 0;              // the MTP's drafts a round
+  // P3309 / P3310 (model/dfl_pick.cc)
+  std::unique_ptr<PickN> pickn_;
+  std::vector<int> dfs_;        // per slot: tests' drafter (−1 none)
+  std::vector<double> mavg_;    // per slot: the MTP drafts its rule keeps (decayed mean; one more where it went on)
+  std::vector<std::vector<std::pair<int, int>>> pscript_, ptrace_;  // per slot: tests' replay script, the trace
+  std::vector<size_t> pscript_at_;
   void both_init();
   void dfl_rule_init();
   void draft_both(const std::vector<SpecSeq*>& q);
   void commit_both(const std::vector<SpecSeq*>& q, const std::vector<int>& n, const std::vector<int>& keep);
   void both_kept();             // step(): the last verify's kept rows no draft took, for the block drafter's context
   void dfl_keep(const MtpRows& r, int B);   // an MTP round's kept rows for it: kept aside, or a gap
-  void pend_flush();
+  void pend_add(int slot, int pos0, int n, int row);  // aux_ rows [row, row + n) at pos0 … kept aside for the slot
+  void pend_flush(int slot);    // the slot's rows kept aside → the block drafter's context
+  void pend_flush();            // every slot's
   void pend_drop(int slot);
+  bool every_on() const;        // P3309 in effect
+  // P3309: the round's drafters for the sequences whose dv[b] < 0 (the others given) — the round decision
+  void pick_round(const std::vector<SpecSeq*>& q, std::vector<int>& dv, const std::vector<char>& ready);
   std::vector<MtpRows> mrows_;
   bool mrows_open_ = false;     // mrows_ (the last commit's kept rows) not taken by a draft() yet: the next step feeds them
   // per slot the last row of its last plain / prefill step whose next token was not known (its hidden copy, position;

@@ -513,8 +513,9 @@ void Dflash::draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std
   const int B = int(seqs.size()), N = P.N, R = N + 1, NR = B * N;
   if (!B) return;
   if (B > P.S) qlog::fail("dflash", "draft: %d sequences", B);
-  // P3303: the stopping rule cuts the drafts (calls of ≤ rule.solo sequences)
-  const bool ruled = opt.rule && B <= opt.rule->solo;
+  // P3303: the stopping rule cuts the drafts (calls of ≤ rule.solo sequences); given counts (opt.len) instead of it
+  const bool ruled = !opt.len && opt.rule && B <= opt.rule->solo;
+  if (opt.len && int(opt.len->size()) != B) qlog::fail("dflash", "draft: %zu counts for %d sequences", opt.len->size(), B);
   if (spec.ndraft() < N) qlog::fail("dflash", "draft: the round loop holds %d drafts a round, the block %d", spec.ndraft(), N);
   CUDA_CHECK(cudaEventRecord(P.ev0, s));
   P.ctx(aux, rows);
@@ -557,6 +558,8 @@ void Dflash::draft(const std::vector<SpecSeq*>& seqs, const bf16* aux, const std
   DFL_CHK(s, "dfl.walk");
   CUDA_CHECK(cudaMemcpyAsync(P.htok, P.TOK, size_t(NR) * 4, cudaMemcpyDeviceToHost, s));
   std::vector<int> nk(B, N);  // drafts each sequence keeps
+  if (opt.len)
+    for (int b = 0; b < B; b++) nk[b] = std::clamp((*opt.len)[b], 1, N);
   if (ruled) {
     // the rule (every rank the same values: the candidates are gathered, the draws and their probabilities the same)
     CUDA_CHECK(cudaMemcpyAsync(P.hprb, P.PROB, size_t(NR) * 4, cudaMemcpyDeviceToHost, s));

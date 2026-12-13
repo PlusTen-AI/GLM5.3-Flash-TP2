@@ -508,6 +508,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     }
 #endif
     if (dfl_) {  // the DFlash2 context of these rows (aux rows; its last kWin − 1 a sequence)
+      if (both_)  // (rows kept aside first: older positions before these — a long step would wrap the ring over them)
+        for (int b = 0; b < B; b++) pend_flush(slot[b]);
       std::vector<DflRows> rws(B);
       for (int b = 0; b < B; b++) rws[b] = DflRows{slot[b], pos[ss[b]], ss[b + 1] - ss[b], ss[b]};
       dfl_->feed(aux_, rws);
@@ -664,7 +666,7 @@ void Engine::set_history(int slot, long n) {
   drop_mrows(slot);
   if (both_) {  // P3301: the block drafter's context — rows from n on are rewritten as they are committed again; a
                 // jump forward leaves rows it never got (its window is whole again 2,047 positions on)
-    if (pend_slot_ == slot) pend_flush();
+    pend_flush(slot);
     if (n > dfl_end_[slot]) dfl_gap_[slot] = n;
     dfl_end_[slot] = n, dby_[slot] = -1;
   }
@@ -750,7 +752,7 @@ void Engine::use_drafter(int d) {
 
 bool Engine::ckpt_save(int slot, int id) {
   if (both_) {  // P3301: the block drafter's ring is saved with the slot — its rows kept aside go in first
-    if (pend_slot_ == slot) pend_flush();
+    pend_flush(slot);
     ckpt_gap_[id] = dfl_gap_.at(slot);
   }
   return cache_->ckpt_save(slot, id, hist_.at(slot), s_);

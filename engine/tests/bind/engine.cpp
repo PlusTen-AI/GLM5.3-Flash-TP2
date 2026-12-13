@@ -502,6 +502,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // replies (both ranks); dfl_both: both drafters are loaded
   m.def("dfl_force", [](int f) { g_e->dfl_force(f); }, nogil());
   m.def("dfl_both", []() { return g_e->both(); });
+  // P3309 / P3310 tests (test_dflash.py gdr): one slot on one drafter (−1 the chooser); a slot's next draft calls
+  // scripted (drafter 0 / 1, drafts each — a replay of another run's trace); the (drafter, drafts) of the slot's draft
+  // calls since its reply began
+  m.def("dfl_force_slot", [](int s, int f) { g_e->dfl_force_slot(s, f); });
+  m.def("pick_script", [](int s, const std::vector<int>& d, const std::vector<int>& n) { g_e->pick_script(s, d, n); });
+  m.def("pick_trace", [](int s) { return g_e->pick_trace(s); });
   // P3303 tests (conc_prof.py 'dth='): the block drafter's stopping thresholds of drafts 2, 3, … (sampled and greedy
   // alike; empty: keep) → the ones in effect (both ranks: the same values, or the ranks' rounds part)
   m.def("dfl_th", [](const std::vector<double>& th) {

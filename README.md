@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.20** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -96,17 +96,19 @@ from that code ([docs/model.md](docs/model.md)) with kernels written for GB10 ([
   exactly, attention partials are exchanged once. The 34 KDA layers split their 64 heads, the experts and MLPs their
   intermediates.
 - **MTP speculative decoding** with the drafter in the checkpoint (layer 45: DSA + MoE), drafts drawn with the
-  request's own sampling, and **copy drafts** for replies that repeat text of their history. A request decoding
-  alone drafts by a stopping rule: the next draft is made and verified only while the drafts so far are probable
-  enough by the drafter's own probabilities (1 to 5 a round) — sampled requests and, since 1.5.14, requests at
-  temperature 0, which drafted a fixed 2 before. Rounds of several requests draft 2 each.
+  request's own sampling, and **copy drafts** for replies that repeat text of their history. The drafts of a round
+  follow a stopping rule: the next draft is verified only while the drafts so far are probable enough by the
+  drafter's own probabilities (1 to 5 a round), greedy or sampled. In a round of several requests the MTP drafts one
+  chain of 2 to 5 for all of them (from how many each kept before), and each request's drafts are cut by the same
+  rule.
 - **The DFlash2 block drafter** ([`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2),
-  its layers run from 4-bit NVFP4 copies) beside the MTP: one forward gives 7 drafts. A request at temperature 0
-  decoding alone is drafted by one of the two, chosen round by round from the request's own rounds (tokens emitted
-  for the time the rounds take: it starts on the MTP, tries the block drafter, and stays with the faster one); the
-  block's drafts are verified as far as the same stopping rule keeps them. Sampled requests and rounds of several
-  requests draft with the MTP exactly as before. Whichever drafts, the target model verifies every token, so the reply
-  is plain decoding's.
+  its layers run from 4-bit NVFP4 copies) beside the MTP: one forward gives 7 drafts. Every request, greedy or
+  sampled, is drafted by one of the two, chosen from the request's own rounds (expected tokens for the time the rounds
+  take: it starts on the MTP, tries the block drafter only after rounds whose drafts were all accepted, and stays with
+  the faster one). A round of several requests takes one drafter for all of them — the one that gives the whole round
+  the most tokens a millisecond — and the block drafts them in one batched forward. The block's drafts are verified as
+  far as its stopping rule keeps them. Whichever drafts, the target model verifies every token: greedy replies are
+  plain decoding's tokens, sampled ones the same distribution.
 - **The vision tower** on rank 0 (MXFP8 attention, NVFP4 W4A16 MLP), images and video prepared by the rules of Z.ai's
   serving frontend.
 - **Two-rail RDMA all-reduce** over both halves of the ConnectX-7 port (one-sided writes and a CPU proxy, no SMs).
@@ -153,8 +155,8 @@ default), default sampling (T 1.0, top_p 0.95), seed 1; served defaults (4 slots
 weights FP4-Local. Decode is tokens written after the first over the writing time. The 1.5.14 columns are the same
 measurement with the same script on 2026-12-12 (two nodes, the served defaults of 1.5.14): the 128K-token context
 at one and four at once, every item at an 8K-token context, one cold 8,058-token prompt and its next turn. The read
-by prompt length up to 995K and the next turn at 995K are 1.2.0's only. These are sampled requests, which
-draft with the MTP; a request at temperature 0 decoding alone may also be drafted by the block drafter (above).
+by prompt length up to 995K and the next turn at 995K are 1.2.0's only. These are sampled requests, which on 1.5.14
+drafted with the MTP; since 1.5.21 the block drafter may draft sampled requests and rounds of several too (above).
 
 The summary is at the top. In detail:
 
@@ -293,7 +295,8 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
   `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the 4 slots.
 
 - The block drafter takes 2.0–2.5 GiB a node (free memory after loading, measured with and without it): its weights
-  1.41 GiB a rank, its context rows 0.31 GiB, workspaces and 21 MiB a slot.
+  1.41 GiB a rank, its context rows 0.31 GiB, workspaces and 31 MiB a slot (rings, and its context rows of a slot's
+  MTP rounds kept aside).
 
 **KV pool** (plus 1.5.14 · memory_free_gib 10 · the start's pool line with both drafters loaded; tokens = the pool
 over 3,366 B a node)
@@ -361,7 +364,7 @@ every prompt row, the arithmetic the decode path's logits use:
 N is at most 20. Such a request reads its prompt from position 0 (`cached_tokens` 0). `logprobs` without `echo` and
 the chat endpoint's `logprobs` fields get a 400.
 
-**Thinking.** On by default; the reasoning comes back as `reasoning`. Turn it off with
+**Thinking.** On by default; the reasoning comes back as `reasoning_content` and as `reasoning` (the same text). Turn it off with
 `reasoning_effort: "none"` or `chat_template_kwargs: {"enable_thinking": false}`: the template has no off switch, so
 the server closes the generation prompt's `<think>` at once, with the empty `<think></think>` the template itself
 writes for a turn without reasoning. GLM's template has three reasoning levels (low, high, max); the effort names map
@@ -392,7 +395,7 @@ no cap beyond those limits).
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 86 numbered patches, one line each, 79 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 87 numbered patches, one line each, 81 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -418,10 +421,10 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 2500, 2502 | The KDA prefill core, warp-specialized |
 | 2602, 2609, 2707–2708 | MoE W4A4: the prefill router with the activation quantization fused, the decode routing launched before the shared expert (2609), 128-row prefill tiles, grouped down inputs |
 | 3000–3001 | MTP drafting: PDL, q rows on a side stream |
-| 3300–3303, 3305 | The DFlash2 block drafter: NVFP4 copies of its layers (3300), loaded beside the MTP (3301), the drafter of a round chosen for a request at temperature 0 decoding alone (3302), its verify rows by the stopping rule (3303); sampled requests for the chooser too (3305, off) |
+| 3300–3303, 3309–3310 | The DFlash2 block drafter: NVFP4 copies of its layers (3300), loaded beside the MTP (3301), the drafter of a request chosen from its own rounds (3302) for every reply, greedy or sampled (3309), one drafter for a round of several requests by the whole round's tokens a millisecond, each request's drafts cut by its drafter's stopping rule (3310); the block's verify rows by the stopping rule (3303) |
 | 4000–4001, 4004, 4006 | One gather a DSA layer, decode PDL of the glue kernels; the decoder experts W4A16 for every row that is not a prompt row, as NVIDIA's serving recipe for this checkpoint (4004: higher activation precision than the label's A4 at the same speed, checked by the reference gate); a prompt chunk without its last row's logits, which nothing reads (4006) |
 
-Off by default (measured, not faster here, or a part not in use): 133, 230, 709, 750, 772, 773, 3305.
+Off by default (measured, not faster here, or a part not in use): 133, 230, 709, 750, 772, 773.
 
 ## Layout
 
