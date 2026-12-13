@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.23 — 2026-12-13
+- common: prompt-end prefix checkpoints make room in a full pool (warm long prompts reuse len − 1 again); chunk-end checkpoints thinned; /metrics prefix_ckpt counters
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.22 — 2026-12-13
 - decode: copy drafts in rounds of several requests too (`decode.copy_shared`, on; the binding's `spec_round_copy`): each request whose reply repeats text of its history verifies its copied tokens in the shared round in place of its drafts, the others their drafts — at most min(12, the logit rows / the round's requests − 1) copied tokens a request (8 slots: 12 at 4 requests, 7 at 8), each taken as a one-token greedy draft under the round's acceptance, so greedy replies keep plain decoding's tokens and sampled ones its distribution. A copying request's round is not counted as its drafter's (`Engine::copy_round`: the chooser of P3309 / P3310 skips it). Before, copies ran only while one request decoded
 - measured (8 slots, served sampling, two nodes, the same 4 requests at once in both arms, seeds 1 … 4, 2,048 tokens a stream, copy_shared off → on in one load): a 1.6K-token file rewritten with one rename (thinking off) 223.0 → 271.7 tok/s together; prose on an 8K-token document (thinking on) 77.2 → 78.1. Greedy replies in mixed copy rounds have plain decoding's tokens; each request replayed alone gives the shared round's tokens
