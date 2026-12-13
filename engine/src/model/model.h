@@ -183,6 +183,9 @@ class Engine {
   // a new reply in the slot: the chooser starts over. greedy: the reply decodes at temperature 0 — the chooser's
   // sequences of the base chooser (P3302; a sampled one with P3309 pick_every)
   void pick_begin(int slot, bool greedy);
+  // decode.copy_shared (the binding's spec_round_copy): the slot's next round verifies a copy, not its drafter's drafts —
+  // not the chooser's round (its book and the counters skip it; nothing without both drafters)
+  void copy_round(int slot);
   std::vector<std::pair<const char*, double>> pick_stats(bool reset);  // sequence-rounds, rows, tokens by drafter, …
   // tests: one slot on one drafter (−1 the chooser, 0 the MTP, 1 DFlash2), between replies
   void dfl_force_slot(int slot, int f);
