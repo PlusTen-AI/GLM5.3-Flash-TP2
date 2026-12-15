@@ -62,6 +62,7 @@ constexpr float kNormEps = 1e-5f;       // rms_norm_eps
 // selects (found 12-12: a 16-row copy round that kept one row)
 constexpr int kMaxSeqRows = std::min(kKdaRecRows, kIdxRing - (kIdxPool - 1));
 static_assert(kMaxSeqRows == 13, "server/model.py VERIFY_ROWS and serve.model.toml copy_rows name this value");
+static_assert(kDflMaxDraft + 1 <= kMaxSeqRows, "model/dflash.h: a block's drafts + 1 verify rows within kMaxSeqRows");
 constexpr int kDecMaxRows = 128;        // a decode-kind step's rows (kernels' kDec limit)
 constexpr int kMaxLanes = 16;
 inline bool is_dsa(int L) { return L < kLayers && L % 4 == 3; }
@@ -123,7 +124,7 @@ class Engine {
 
   // One step. ids / pos [M] (positions consecutive per sequence, the first at the slot's history), slot [B],
   // seq_start [B + 1] (host). prefill: the step's kind (a prompt chunk) — false for decode-kind rows (decode, a draft
-  // source, verify). verify (decode kind, ≤ 16 rows a sequence): the KDA states record the rows instead of advancing
+  // source, verify). verify (decode kind, ≤ kMaxSeqRows 13 rows a sequence): the KDA states record the rows instead of advancing
   // (commit() keeps a prefix). Logit rows: every row (all_logits, M ≤ logit_rows), else `rows` (step rows, any order)
   // if not empty, else the last row of each sequence. Returns device fp32 [R][kVocab] on both ranks (valid until the
   // next step).

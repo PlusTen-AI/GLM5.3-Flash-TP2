@@ -18,8 +18,6 @@ namespace glm53f {
 // as a programmatic dependent (launch_dependents + griddepcontrol.wait at entry, then the same code: same bits).
 void rms_pair(const bf16* x, long ldx, int M, int na, const bf16* wa, bf16* ya, long lda, int nb, const bf16* wb,
               bf16* yb, long ldb, float eps, cudaStream_t s, bool pdl = false);
-// One RMSNorm over n columns (the same arithmetic as rms_pair's parts).
-void rms_rows(const bf16* x, long ldx, int M, int n, const bf16* w, bf16* y, long ldy, float eps, cudaStream_t s);
 // ids [M] (device) → e [M][H] bf16 (H % 8 == 0): table [rows][H] holds ids lo … lo + rows − 1.
 void embed_half(const bf16* table, int lo, int rows, int H, const int* ids, int M, bf16* e, cudaStream_t s);
 

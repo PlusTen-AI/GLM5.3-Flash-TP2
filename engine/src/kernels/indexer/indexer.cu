@@ -1,7 +1,9 @@
 // indexer.cu — GLM-5.3-Flash DSA indexer kernels (contract and numerics: indexer.h).
 // Starting point: HY4's IndexPool in its final form (base + P2114 sampled bound, P2117 lean epilogue, P2118 row tiles)
 // generalised by the shape constants; GLM's pooling (softmax(gate + ape) of LayerNorm'ed keys), query rotation and
-// head-weight scaling follow upstream's Triton kernels (nvidia/ops/kpool_compress.py) operation by operation.
+// head-weight scaling follow upstream's Triton kernels (nvidia/ops/kpool_compress.py) operation by operation. The score
+// kernels (k_score, P2108 / P2112 / P2122) and the head-weight GEMV are the common kernels/idxsel/score.cuh's, shared
+// with GLM-5.3 (the same code, the pool pages as idxsel::Keys).
 #include "kernels/indexer/indexer.h"
 
 #include <algorithm>
@@ -9,10 +11,14 @@
 
 #include "core/log.h"
 #include "kernels/idxsel/idxsel.cuh"  // the selection (dense path, P2109 / P2112 / P2113 selects, P2111 merge, merge)
+#include "kernels/idxsel/score.cuh"   // the score kernels (base, P2108, P2112 / P2122) and the head weights
 #include "kernels/misc/p380_pdl.cuh"
 #include "model/patches.h"
 
 namespace glm53f {
+static_assert(kIdxHeads == idxsel::kKeyHeads && kIdxDim == idxsel::kKeyDim && kIdxKeyBytes == idxsel::kKeyBytes &&
+                  kIdxPagePools == idxsel::kBlkEnt && kIdxPage == idxsel::kKeyBlock,
+              "the pool pages the score kernels read (kernels/idxsel/score.cuh)");
 namespace {
 
 constexpr unsigned kFull = 0xffffffffu;
@@ -20,8 +26,6 @@ constexpr float kHad = 0.08838834764831845f;  // 128^-½ (Triton's constant, as 
 constexpr float kLog2e = 1.4426950408889634f;  // Triton's exp lowering: ex2.approx(x · 0x3FB8AA3B)
 constexpr float kWNorm = 0.015625f;             // (128 · 32)^-½, exact
 constexpr float kInv448 = float(1.0 / 448.0);    // upstream's fp8_max_inv
-constexpr int kHalves = kIdxHeads / 16;         // 16-head halves a row (2)
-constexpr int kNSeg = kIdxHid / 128;            // head-weight K segments (32)
 
 __device__ __forceinline__ float bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 __device__ __forceinline__ float bf(bf16 x) { return __bfloat162float(x); }
@@ -53,14 +57,6 @@ __device__ __forceinline__ void pdl_enter() {
 // (every token is selected: idx_merge writes them without scores)
 __host__ __device__ inline int row_local(int p, int rank, int nrank) { return idxsel::row_local<IdxRule>(p, rank, nrank); }
 
-// D += A · B, m16n8k32 e4m3 × e4m3 → fp32
-__device__ __forceinline__ void mma_e4m3(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                         uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
 // ---- RFQ on one warp: lane l holds dims 4l … 4l+3 --------------------------------------------------------------------
 // natural-order FWHT, strides 1, 2 in the lane, 4 … 64 over lanes (xor 1 … 16): lower a + b, upper a − b
 __device__ __forceinline__ void fwht128(float (&v)[4], int l) {
@@ -102,95 +98,6 @@ __device__ __forceinline__ float rfq(float (&v)[4], uint8_t* out, uint8_t* stage
   reinterpret_cast<uint32_t*>(out)[l] = reinterpret_cast<const uint32_t*>(stage)[l];
   __syncwarp();
   return scale;
-}
-
-// ---- head weights ----------------------------------------------------------------------------------------------------
-// block = 16·RT rows × HB heads (thread = RT rows × 1 head); per output 32 FMA chains of 128 k from 0, added in order
-template <int RT, int HB, bool PDL = false>
-__global__ void __launch_bounds__(16 * HB) k_hw(const bf16* __restrict__ x, int M, const bf16* __restrict__ wp,
-                                                float* __restrict__ out) {
-  pdl_enter<PDL>();
-  constexpr int R = 16 * RT, NT = 16 * HB;
-  __shared__ float xs[R][129];
-  __shared__ float ws[HB][129];
-  const int r0 = blockIdx.x * R, h0 = blockIdx.y * HB, tid = threadIdx.x;
-  const int th = tid % HB, tr = tid / HB;  // rows tr + 16·i? no: rows RT·tr … RT·tr + RT − 1
-  float tot[RT];
-#pragma unroll
-  for (int i = 0; i < RT; i++) tot[i] = 0.f;
-  for (int s = 0; s < kNSeg; s++) {
-    for (int i = tid; i < R * 16; i += NT) {
-      const int r = i >> 4, q = i & 15;
-      uint4 v = make_uint4(0, 0, 0, 0);
-      if (r0 + r < M) v = __ldg(reinterpret_cast<const uint4*>(x + (size_t)(r0 + r) * kIdxHid + 128 * s) + q);
-      const bf16* e = reinterpret_cast<const bf16*>(&v);
-#pragma unroll
-      for (int j = 0; j < 8; j++) xs[r][8 * q + j] = bf(e[j]);
-    }
-    for (int i = tid; i < HB * 16; i += NT) {
-      const int h = i >> 4, q = i & 15;
-      const uint4 v = __ldg(reinterpret_cast<const uint4*>(wp + (size_t)(h0 + h) * kIdxHid + 128 * s) + q);
-      const bf16* e = reinterpret_cast<const bf16*>(&v);
-#pragma unroll
-      for (int j = 0; j < 8; j++) ws[h][8 * q + j] = bf(e[j]);
-    }
-    __syncthreads();
-    float p[RT];
-#pragma unroll
-    for (int i = 0; i < RT; i++) p[i] = 0.f;
-#pragma unroll 8
-    for (int k = 0; k < 128; k++) {
-      const float wv = ws[th][k];
-#pragma unroll
-      for (int i = 0; i < RT; i++) p[i] = __fmaf_rn(xs[RT * tr + i][k], wv, p[i]);
-    }
-#pragma unroll
-    for (int i = 0; i < RT; i++) tot[i] = __fadd_rn(tot[i], p[i]);
-    __syncthreads();
-  }
-#pragma unroll
-  for (int i = 0; i < RT; i++)
-    if (r0 + RT * tr + i < M) out[(size_t)(r0 + RT * tr + i) * kIdxHeads + h0 + th] = tot[i];
-}
-
-// decode / mid (M ≤ 64): block = one head × ≤ 4 rows, thread = one K segment (its 128 weights in registers, loaded
-// first); the 32 segment chains to smem, folded in order by one thread a row — k_hw's chains and sums: same bits
-constexpr int kHwRows = 4;
-template <bool PDL = false>
-__global__ void __launch_bounds__(32) k_hw_dec(const bf16* __restrict__ x, int M, const bf16* __restrict__ wp,
-                                               float* __restrict__ out) {
-  __shared__ float part[kNSeg][kHwRows];
-  const int s = threadIdx.x, h = blockIdx.x, r0 = blockIdx.y * kHwRows, nr = min(kHwRows, M - r0);
-  uint4 wr[16];
-  const uint4* wsrc = reinterpret_cast<const uint4*>(wp + (size_t)h * kIdxHid + 128 * s);
-#pragma unroll
-  for (int q = 0; q < 16; q++) wr[q] = __ldg(wsrc + q);
-  pdl_enter<PDL>();
-#pragma unroll
-  for (int r = 0; r < kHwRows; r++) {
-    if (r < nr) {
-      const uint4* xs = reinterpret_cast<const uint4*>(x + (size_t)(r0 + r) * kIdxHid + 128 * s);
-      uint4 xv[16];
-#pragma unroll
-      for (int q = 0; q < 16; q++) xv[q] = __ldg(xs + q);
-      float p = 0.f;
-#pragma unroll
-      for (int q = 0; q < 16; q++) {
-        const bf16* xe = reinterpret_cast<const bf16*>(&xv[q]);
-        const bf16* we = reinterpret_cast<const bf16*>(&wr[q]);
-#pragma unroll
-        for (int j = 0; j < 8; j++) p = __fmaf_rn(bf(xe[j]), bf(we[j]), p);
-      }
-      part[s][r] = p;
-    }
-  }
-  __syncthreads();
-  if (s < nr) {
-    float t = 0.f;
-#pragma unroll 8
-    for (int j = 0; j < kNSeg; j++) t = __fadd_rn(t, part[j][s]);
-    out[(size_t)(r0 + s) * kIdxHeads + h] = t;
-  }
 }
 
 // ---- query: warp per (row, head), 4 a block ----------------------------------------------------------------------------
@@ -324,203 +231,13 @@ __global__ void __launch_bounds__(128) k_ring(const bf16* __restrict__ kraw, con
   st4(rg + kIdxDim, v, l);
 }
 
-// ---- scores ----------------------------------------------------------------------------------------------------------
-constexpr int kCG = 256;  // pools a CTA: 8 warps × 2 tiles of 16
-constexpr int kCR = 64;   // rows a CTA (one sequence)
-
+// ---- scores: kernels/idxsel/score.cuh (k_score, P2108 k_sq, P2112 / P2122 k_sqb) with IdxRule ------------------------
+using idxsel::kCG;       // pools a base score CTA (the dense path's score row stride is a multiple of it)
 using idxsel::ns_count;  // the sampled bound's index maps (sample, P2110's pools outside it)
-using idxsel::ns_lg;
 using idxsel::sample_count;
-using idxsel::sample_lg;
-
-// kMode 0: fp32 scores at local index; 1: okeys at sample index (pools of local pages ≡ 0 mod st); 2: (okey, g) with
-// key64 ≥ T0[row] appended to the row's candidates (kSkip, P2110: only the pools outside the sample, in order). Block = 256 pools (warp w: tiles of 16 at 32w, 32w + 16, keys as
-// the MMA A operand in registers) × ≤ 64 rows of one sequence; per row two 16-head halves (B = the query heads),
-// the next half's 16 MMAs issued before this half's epilogue. Per lane at the end: its own pool G (tile hi = t4 >> 1,
-// group g + 8·(t4 & 1)) — the transposed head sum (HY4 P2117): 3 shuffles a half.
-template <int kMode, bool kSkip = false, bool PDL = false>
-__global__ void __launch_bounds__(256, 2) k_score(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
-                                                  const IdxSeq* __restrict__ seqs, int B, int r0, int nrows,
-                                                  IdxCache c, int st, float* __restrict__ L,
-                                                  uint32_t* __restrict__ Lk, int ldl, const uint64_t* __restrict__ T0,
-                                                  int* __restrict__ cnt, uint32_t* __restrict__ ck,
-                                                  int* __restrict__ cg, long cand_ld) {
-  pdl_enter<PDL>();
-  __shared__ int sul[kCR];
-  int t = blockIdx.y, si = -1, tr0 = 0, tn = 0;
-  for (int i = 0; i < B; i++) {
-    const int a = max(seqs[i].row0, r0), b = min(seqs[i].row0 + seqs[i].n, r0 + nrows);
-    const int nt = b > a ? (b - a + kCR - 1) / kCR : 0;
-    if (t < nt) {
-      si = i, tr0 = a + kCR * t, tn = min(kCR, b - tr0);
-      break;
-    }
-    t -= nt;
-  }
-  if (si < 0) return;
-  const IdxSeq q = seqs[si];
-  const int ulmax = row_local(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank);
-  auto bound = [&](int ul) {
-    return kMode == 1 ? sample_count(ul, st) : (kMode == 2 && kSkip) ? ns_count(ul, st) : ul;
-  };
-  auto map = [&](int i) { return kMode == 1 ? sample_lg(i, st) : (kMode == 2 && kSkip) ? ns_lg(i, st) : i; };
-  const int imax = bound(ulmax);
-  if (blockIdx.x * kCG >= imax) return;
-  if (threadIdx.x < tn) {
-    const int ul = row_local(q.pos0 + tr0 + int(threadIdx.x) - q.row0, c.rank, c.nrank);
-    sul[threadIdx.x] = bound(ul);
-  }
-  __syncthreads();
-  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
-  const int odd = t4 & 1, hi = t4 >> 1;
-  const int i0 = blockIdx.x * kCG + 32 * w;
-  if (i0 >= imax) return;
-  const uint8_t* base = c.pool + (size_t)q.slot * c.slot_pages * kIdxPage;
-  uint32_t ka[2][8], kb[2][8];
-  float sown = 0.f;
-  int gown = 0;
-  const int iown = i0 + 16 * hi + g + 8 * odd;
-#pragma unroll
-  for (int u = 0; u < 2; u++) {
-    const int ia = i0 + 16 * u + g, ib = ia + 8;
-    const int la = map(ia), lb = map(ib);
-    uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0, v2 = v0, v3 = v0;
-    float sa = 0.f, sb = 0.f;
-    if (ia < imax) {
-      const uint8_t* pg = base + (size_t)(la >> 6) * kIdxPage;
-      const uint4* p = reinterpret_cast<const uint4*>(pg + (la & 63) * kIdxKeyBytes + 32 * t4);
-      v0 = __ldg(p), v1 = __ldg(p + 1);
-      sa = reinterpret_cast<const float*>(pg + kIdxPagePools * kIdxKeyBytes)[la & 63];
-    }
-    if (ib < imax) {
-      const uint8_t* pg = base + (size_t)(lb >> 6) * kIdxPage;
-      const uint4* p = reinterpret_cast<const uint4*>(pg + (lb & 63) * kIdxKeyBytes + 32 * t4);
-      v2 = __ldg(p), v3 = __ldg(p + 1);
-      sb = reinterpret_cast<const float*>(pg + kIdxPagePools * kIdxKeyBytes)[lb & 63];
-    }
-    ka[u][0] = v0.x, ka[u][1] = v0.y, ka[u][2] = v0.z, ka[u][3] = v0.w;
-    ka[u][4] = v1.x, ka[u][5] = v1.y, ka[u][6] = v1.z, ka[u][7] = v1.w;
-    kb[u][0] = v2.x, kb[u][1] = v2.y, kb[u][2] = v2.z, kb[u][3] = v2.w;
-    kb[u][4] = v3.x, kb[u][5] = v3.y, kb[u][6] = v3.z, kb[u][7] = v3.w;
-    if (u == hi) {
-      sown = odd ? sb : sa;
-      gown = idx_global(odd ? lb : la, c.rank, c.nrank);
-    }
-  }
-  int rs = 0;  // rows ascend in bound: skip those that see none of the warp's pools
-  while (rs < tn && sul[rs] <= i0) rs++;
-  if (rs >= tn) return;
-
-  // half j of row rr: B fragments of heads 16j + g (n-tile 0) and 16j + 8 + g (n-tile 1); weights of the lane's heads
-  auto ldx = [&](int rr, int j, uint4 (&x)[4]) {
-    const int r = tr0 + rr;
-    const uint4* qa = reinterpret_cast<const uint4*>(q8 + ((size_t)r * kIdxHeads + 16 * j + g) * kIdxDim + 32 * t4);
-    const uint4* qb = reinterpret_cast<const uint4*>(q8 + ((size_t)r * kIdxHeads + 16 * j + 8 + g) * kIdxDim + 32 * t4);
-    x[0] = __ldg(qa), x[1] = __ldg(qa + 1), x[2] = __ldg(qb), x[3] = __ldg(qb + 1);
-  };
-  auto ldw = [&](int rr, int j, float2 (&wv)[2]) {
-    const float* wr = wq + (size_t)(tr0 + rr) * kIdxHeads + 16 * j;
-    wv[0] = __ldg(reinterpret_cast<const float2*>(wr + 2 * t4));
-    wv[1] = __ldg(reinterpret_cast<const float2*>(wr + 8 + 2 * t4));
-  };
-  auto mma = [&](const uint4 (&x)[4], float (&d)[2][2][4]) {
-    const uint32_t b0[8] = {x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w};
-    const uint32_t b1[8] = {x[2].x, x[2].y, x[2].z, x[2].w, x[3].x, x[3].y, x[3].z, x[3].w};
-#pragma unroll
-    for (int u = 0; u < 2; u++)
-#pragma unroll
-      for (int h = 0; h < 2; h++)
-#pragma unroll
-        for (int k = 0; k < 4; k++) d[u][h][k] = 0.f;
-#pragma unroll
-    for (int kk = 0; kk < 4; kk++)
-#pragma unroll
-      for (int u = 0; u < 2; u++) {
-        mma_e4m3(d[u][0], ka[u][2 * kk], kb[u][2 * kk], ka[u][2 * kk + 1], kb[u][2 * kk + 1], b0[2 * kk], b0[2 * kk + 1]);
-        mma_e4m3(d[u][1], ka[u][2 * kk], kb[u][2 * kk], ka[u][2 * kk + 1], kb[u][2 * kk + 1], b1[2 * kk], b1[2 * kk + 1]);
-      }
-  };
-  // the half's sum T for the lane's own pool: e(h) = w_h·relu(d_h) + w_{h+8}·relu(d_{h+8}), P_t4 = e(2t4) + e(2t4+1)
-  // for each of the lane row's 4 pools, then (P0 + P1) + (P2 + P3) across the quad (adds commute)
-  auto half_sum = [&](const float (&d)[2][2][4], const float2 (&wv)[2]) {
-    float P[4];
-#pragma unroll
-    for (int u = 0; u < 2; u++)
-#pragma unroll
-      for (int h = 0; h < 2; h++) {
-        const float e0 = __fadd_rn(__fmul_rn(wv[0].x, fmaxf(d[u][0][2 * h], 0.f)),
-                                   __fmul_rn(wv[1].x, fmaxf(d[u][1][2 * h], 0.f)));
-        const float e1 = __fadd_rn(__fmul_rn(wv[0].y, fmaxf(d[u][0][2 * h + 1], 0.f)),
-                                   __fmul_rn(wv[1].y, fmaxf(d[u][1][2 * h + 1], 0.f)));
-        P[2 * u + h] = __fadd_rn(e0, e1);
-      }
-    const float r0v = __shfl_xor_sync(kFull, odd ? P[0] : P[1], 1);
-    const float r1v = __shfl_xor_sync(kFull, odd ? P[2] : P[3], 1);
-    const float q0 = __fadd_rn(odd ? P[1] : P[0], r0v), q1 = __fadd_rn(odd ? P[3] : P[2], r1v);
-    const float rv = __shfl_xor_sync(kFull, hi ? q0 : q1, 2);
-    return __fadd_rn(hi ? q1 : q0, rv);
-  };
-  // mode 2: the previous row's appends (its slot's atomic issued a row earlier)
-  unsigned pm = 0;
-  int pat = 0;
-  uint32_t pk = 0;
-  size_t prow = 0;
-  const unsigned lt = (1u << lane) - 1;
-  auto finish = [&](int rr, float T0v, float T1v) {
-    const int r = tr0 + rr;
-    const float v = __fmul_rn(__fadd_rn(T0v, T1v), sown);
-    const bool ok = iown < sul[rr];
-    if (kMode == 0) {
-      if (ok) L[(size_t)(r - r0) * ldl + iown] = v;
-    } else if (kMode == 1) {
-      if (ok) Lk[(size_t)(r - r0) * ldl + iown] = okey(v);
-    } else {
-      const uint32_t kv = okey(v);
-      const bool keep = ok && key64(kv, gown) >= __ldg(T0 + (r - r0));
-      if (pm) {
-        const int at = __shfl_sync(kFull, pat, 0);
-        if (pm >> lane & 1) {
-          const size_t o = prow + at + __popc(pm & lt);
-          ck[o] = pk, cg[o] = gown;
-        }
-      }
-      pm = __ballot_sync(kFull, keep);
-      pk = kv, prow = (size_t)(r - r0) * cand_ld;
-      if (lane == 0 && pm) pat = atomicAdd(cnt + (r - r0), __popc(pm));
-    }
-  };
-  static_assert(kHalves == 2, "two 16-head halves a row");
-  uint4 x[4];
-  float2 w0[2], w1[2];
-  float d0[2][2][4], d1[2][2][4];
-  ldx(rs, 0, x), ldw(rs, 0, w0);
-  mma(x, d0);
-  for (int rr = rs; rr < tn; rr++) {
-    ldx(rr, 1, x), ldw(rr, 1, w1);
-    mma(x, d1);  // half 1 of row rr
-    const float T0v = half_sum(d0, w0);
-    if (rr + 1 < tn) {  // half 0 of row rr + 1 (warp-uniform)
-      ldx(rr + 1, 0, x), ldw(rr + 1, 0, w0);
-      mma(x, d0);
-    }
-    finish(rr, T0v, half_sum(d1, w1));
-  }
-  if (kMode == 2 && pm) {
-    const int at = __shfl_sync(kFull, pat, 0);
-    if (pm >> lane & 1) {
-      const size_t o = prow + at + __popc(pm & lt);
-      ck[o] = pk, cg[o] = gown;
-    }
-  }
-}
 
 // ---- selection: kernels/idxsel (the dense path's k_sel0 + merge tree, the sampled path's k_t0 / k_csel, P2109 / P2112
 // k_dsel, P2113 k_t0s / k_csels, P2111 k_merge2, the final merge) with IdxRule ----------------------------------------------
-using idxsel::kC0;
-using idxsel::kFan;
-
-#include "kernels/indexer/p640_score.cuh"
-#include "kernels/indexer/p645_dec.cuh"
 
 // tests: the LayerNorm of k_pool / k_ring, warp per row
 __global__ void __launch_bounds__(128) k_knorm(const bf16* __restrict__ kraw, int M, IdxW w, bf16* __restrict__ kn) {
@@ -542,28 +259,12 @@ int g_cap = 0;                  // tests (idx_dsel_cap)
 int stride_for(int nmax) { return g_stride ? g_stride : idxsel::sample_stride(nmax); }
 constexpr int kMinN = 12288;  // the sampled path from this many local pools (prefill kind, M > 64)
 
-struct Plan {
-  bool sampled;
-  int nmax, ldl, nch, nch1;  // dense
-  int st, ldk, ldc;          // sampled
-  size_t per_row;
-};
+// a pass's workspace layout (kernels/idxsel/score.cuh plan_of): the path by this model's gates, its sample stride
+using Plan = idxsel::Plan;
 Plan plan(int M, int max_pos, int rank, int nrank, bool prefill) {
-  Plan p{};
-  p.nmax = std::max(1, row_local(max_pos, rank, nrank));
-  p.sampled = g_path >= 0 ? g_path == 1 : (prefill && M > 64 && p.nmax >= kMinN);
-  if (p.sampled) {
-    p.st = stride_for(p.nmax);
-    p.ldk = round_up(sample_count(p.nmax, p.st), 4);
-    p.ldc = round_up(p.nmax, 4);  // 16-byte candidate rows (P2113 reads them as uint4)
-    p.per_row = size_t(p.ldk) * 4 + size_t(p.ldc) * sizeof(IdxCand) + 16;
-  } else {
-    p.ldl = round_up(p.nmax, kCG);
-    p.nch = cdiv(p.nmax, kC0);
-    p.nch1 = p.nch > 1 ? cdiv(p.nch, kFan) : 0;
-    p.per_row = size_t(p.ldl) * 4 + size_t(p.nch + p.nch1) * kIdxList * sizeof(IdxCand);
-  }
-  return p;
+  const int nmax = std::max(1, row_local(max_pos, rank, nrank));
+  const bool sampled = g_path >= 0 ? g_path == 1 : (prefill && M > 64 && nmax >= kMinN);
+  return idxsel::plan_of<IdxRule>(nmax, sampled, sampled ? stride_for(nmax) : 0);
 }
 
 // launches: the PDL instance (P380 dec_pdl, M ≤ 64) or the plain one — the same kernel body
@@ -573,79 +274,26 @@ void go(bool pdl, void (*kb)(P...), void (*kp)(P...), dim3 g, dim3 b, size_t sme
   else kb<<<g, b, smem, s>>>(static_cast<P>(args)...);
 }
 
-int sm_count() {
-  static const int n = [] {
-    int d = 0, v = 0;
-    CUDA_CHECK(cudaGetDevice(&d));
-    CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d));
-    return std::max(1, v);
-  }();
-  return n;
-}
 bool al16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; }
+// the score kernels' view of this rank's pool pages (64 pools a page = idxsel's 64-entry key blocks)
+idxsel::Keys keys_of(const IdxCache& c) { return idxsel::Keys{c.pool, c.slot_pages, c.rank, c.nrank}; }
 // P2108's tiles stage up to 16 rows (66 KiB): the dynamic shared memory limit raised once
-void sq_init() {
-  static const bool done = [] {
-    const int b = int(p640::kSmem);
-    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<0, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    CUDA_CHECK(cudaFuncSetAttribute(p640::k_sq<1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    return true;
-  }();
-  (void)done;
-}
-// P2112's ring + staged rows + counts: up to 98 KiB. CPA: P2122's form — only the form that runs is touched (the bulk
-// form's first use raises the context's stack limit: p645_dec.cuh)
-template <bool CPA>
-void sqh_init() {
-  static const bool done = [] {
-    const int b = int(p645::kSmemMax);
-    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<false, CPA>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    CUDA_CHECK(cudaFuncSetAttribute(p645::k_sqb<true, CPA>, cudaFuncAttributeMaxDynamicSharedMemorySize, b));
-    return true;
-  }();
-  (void)done;
-}
-// P2112: one decode-kind score pass (okeys) counting the rows' prefixes into gh — about one wave of CTAs (one an SM),
-// tiles of ≤ 8 rows side by side per pool range
+void sq_init() { idxsel::sq_init<IdxRule>(); }
+// P2112: one decode-kind score pass (okeys) counting the rows' prefixes into gh (P2122 idx_hist_cpa: the form without
+// bulk copies, same bits)
 void score_hist(int imax, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B,
                 int r0, int rows, IdxCache c, uint32_t* Lk, int ldl, int* gh) {
-  if (imax <= 0 || rows <= 0) return;
-  const bool cpa = patch::on(patch::idx_hist_cpa);  // P2122: the form without bulk copies, same bits
-  cpa ? sqh_init<true>() : sqh_init<false>();
-  const int tnm = std::min(rows, p645::kTR);
-  const size_t fixed = size_t(tnm) * (p640::kStage + p645::kHRow);
-  // ring pages: a multiple of 4, so buffer k % np always serves the warp pair (k % 4) that consumed its previous page
-  // (a waiter is never two phases ahead of its mbarrier)
-  const int np = std::min<int>(p645::kNPMax, int((p645::kSmemMax - fixed) / kIdxPage)) & ~3;
-  const int tiles = std::max(B, cdiv(rows, p645::kTR)), rounds = cdiv(imax, p645::kRound);
-  const int R = std::min(255, std::max(1, cdiv(rounds * tiles, sm_count())));  // ≤ 65280 pools a CTA (16-bit counts)
-  const int ppc = p645::kRound * std::min(R, rounds);
-  go(pdl, cpa ? p645::k_sqb<false, true> : p645::k_sqb<false, false>,
-     cpa ? p645::k_sqb<true, true> : p645::k_sqb<true, false>, dim3(cdiv(rows, p645::kTR) + B, cdiv(imax, ppc)),
-     dim3(p645::kNT), fixed + size_t(np) * kIdxPage, s, q8, wq, seqs, B, r0, rows, c, ppc, np, Lk, ldl, gh);
+  idxsel::score_hist<IdxRule>(imax, pdl, s, q8, wq, seqs, B, r0, rows, keys_of(c), Lk, ldl, gh,
+                              patch::on(patch::idx_hist_cpa));
 }
-
 // one score pass over local (or sample / outside-sample) indices [0, imax): the base k_score, or (sq: decode-kind
-// steps at long context) P2108's k_sq — ≤ 16-row tiles staged once, rounds of 256 pools, about one wave of CTAs
+// steps at long context) P2108's k_sq
 template <int kMode, bool kSkip = false>
 void score(int imax, bool sq, bool pdl, cudaStream_t s, const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B,
            int r0, int rows, IdxCache c, int st, float* L, uint32_t* Lk, int ldl, const uint64_t* T0, int* cnt,
            uint32_t* ck, int* cg, long cand_ld) {
-  if (imax <= 0 || rows <= 0) return;
-  if (!sq || kSkip) {
-    go(pdl, k_score<kMode, kSkip, false>, k_score<kMode, kSkip, true>, dim3(cdiv(imax, kCG), cdiv(rows, kCR) + B),
-       dim3(256), 0, s, q8, wq, seqs, B, r0, rows, c, st, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
-    return;
-  }
-  const size_t smem = size_t(std::min(rows, p640::kTR)) * p640::kStage;
-  const int per_sm = smem <= size_t(48) << 10 ? 2 : 1;  // CTAs an SM (shared memory; ≤ 128 registers a thread)
-  const int rounds = cdiv(imax, p640::kRound), tiles = cdiv(rows, p640::kTR);
-  const int R = std::max(1, cdiv(rounds * tiles, per_sm * sm_count()));
-  const int ppc = p640::kRound * std::min(R, rounds);
-  go(pdl, p640::k_sq<kMode, false>, p640::k_sq<kMode, true>, dim3(cdiv(imax, ppc), cdiv(rows, p640::kTR) + B),
-     dim3(p640::kNT), smem, s, q8, wq, seqs, B, r0, rows, c, st, ppc, L, Lk, ldl, T0, cnt, ck, cg, cand_ld);
+  idxsel::score<IdxRule, kMode, kSkip>(imax, sq, pdl, s, q8, wq, seqs, B, r0, rows, keys_of(c), st, L, Lk, ldl, T0, cnt,
+                                       ck, cg, cand_ld);
 }
 
 // P2108 / P2109 from this many local pools (decode kind; ~96K context): measured 11-30 better at 128K and 1M, slower
@@ -658,11 +306,8 @@ int min_rows() { return g_min_rows >= 0 ? g_min_rows : 64; }
 
 // ---- host --------------------------------------------------------------------------------------------------------------
 void idx_weights(const bf16* x, int M, const IdxW& w, float* out, cudaStream_t s) {
-  if (M <= 0) return;
-  if (M <= 64)
-    go(p380::on(M), k_hw_dec<false>, k_hw_dec<true>, dim3(kIdxHeads, cdiv(M, kHwRows)), dim3(32), 0, s, x, M, w.wp,
-       out);
-  else k_hw<4, 16><<<dim3(cdiv(M, 64), kIdxHeads / 16), 256, 0, s>>>(x, M, w.wp, out);
+  if (M <= 0) return;  // kernels/idxsel/score.cuh's GEMV, 32 K segments, w as summed
+  idxsel::head_weights<kIdxHid, kIdxHeads>(x, M, w.wp, idxsel::HwPlain{}, out, p380::on(M), s);
 }
 
 void idx_query(const bf16* q, const float* w, int M, uint8_t* q8, float* wq, cudaStream_t s) {
@@ -713,7 +358,7 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
   if (sq && patch::on(patch::idx_dec_sel)) {  // P2109: okeys at the local index, then a CTA a row
     const bool hist = patch::on(patch::idx_dec_hist);  // P2112
     const int ldk = round_up(nmax, 4);
-    const size_t per_row = size_t(ldk) * 4 + (hist ? size_t(p645::kBins) * 4 : 0);
+    const size_t per_row = size_t(ldk) * 4 + (hist ? size_t(idxsel::p645::kBins) * 4 : 0);
     const int P = int(std::min<size_t>(M, ws_bytes / per_row));
     if (P < 1) qlog::fail("indexer", "workspace %zu B < one row (%zu B)", ws_bytes, per_row);
     uint32_t* Lk = reinterpret_cast<uint32_t*>(w);
@@ -723,7 +368,7 @@ void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, i
       const int rows = std::min(P, M - r0);
       IdxCand* o = cand + (size_t)r0 * kIdxList;
       if (hist) {
-        go(pdl, p645::k_hzero<false>, p645::k_hzero<true>, dim3(rows), dim3(256), 0, s, gh);
+        go(pdl, idxsel::p645::k_hzero<false>, idxsel::p645::k_hzero<true>, dim3(rows), dim3(256), 0, s, gh);
         score_hist(nmax, pdl, s, q8, wq, seqs, B, r0, rows, c, Lk, ldk, gh);
         go(pdl, idxsel::k_dsel<IdxRule, false, true>, idxsel::k_dsel<IdxRule, true, true>, dim3(rows),
            dim3(idxsel::kDselThreads), 0, s, Lk, ldk, seqs, B, r0, c.rank, c.nrank, o, cap, (const int*)gh);

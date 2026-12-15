@@ -29,7 +29,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <thread>
 
 #include "core/log.h"
 #include "core/stage.h"
@@ -42,6 +41,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/sample/sample.h"
 #include "model/patches.h"
+#include "model/util.h"  // dmalloc, mx_to_bf16
 
 namespace glm53f {
 
@@ -58,34 +58,6 @@ const std::string kP = "model.language_model.layers.45.";
 // stage marks (core/stage.h: sync mode 1 names a failing stage, 2 times them by line; lines 6144 + this file's)
 #define MTP_CHK(s, what) chk_stage(s, what, 6144 + __LINE__)
 
-template <typename T>
-T* dmalloc(size_t n) {
-  T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  return p;
-}
-uint16_t f2bf(float f) {  // round to nearest even (finite inputs)
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  u += 0x7fff + ((u >> 16) & 1);
-  return uint16_t(u >> 16);
-}
-float e4m3f(uint8_t b) { return e4m3_to_float(b); }
-// MXFP8 [n, k] (e4m3, ue8m0 per 32) → bf16, exact (3 mantissa bits times a power of two)
-std::vector<uint16_t> mx_to_bf16(const std::vector<uint8_t>& w, const std::vector<uint8_t>& s, long n, int k) {
-  std::vector<uint16_t> o(size_t(n) * k);
-  const int nt = std::max(1, std::min<int>(16, int(std::thread::hardware_concurrency())));
-  std::vector<std::thread> th;
-  for (int t = 0; t < nt; t++)
-    th.emplace_back([&, t] {
-      for (long r = t; r < n; r += nt)
-        for (int j = 0; j < k; j++)
-          o[size_t(r) * k + j] = f2bf(e4m3f(w[size_t(r) * k + j]) * ue8m0_to_float(s[size_t(r) * (k / 32) + j / 32]));
-    });
-  for (auto& x : th) x.join();
-  return o;
-}
 template <typename T>
 T* up(const std::vector<T>& v) {
   T* d = dmalloc<T>(v.size());
@@ -151,7 +123,6 @@ struct Mtp::Impl {
   int k_lat = -1, k_idx = -1, k_ring = -1, w_idx = -1, w_mla = -1;
   MlaCache mc;
   IdxCache ic;
-  uint8_t* idx_own = nullptr;               // fallback indexer pool (see bind)
   void *mla_ws = nullptr, *idx_ws = nullptr;
   size_t idx_wsb = 0;
 
@@ -341,7 +312,7 @@ Mtp::~Mtp() {
                   (void*)P.LF, (void*)P.CM, (void*)P.C2, (void*)P.LIST, (void*)P.CNT, (void*)P.TOK, (void*)P.PRB, (void*)P.IDS, (void*)P.UH, (void*)P.kvb, (void*)P.kvb8, (void*)P.kvbs,
                   (void*)P.enorm, (void*)P.hnorm, (void*)P.in_norm, (void*)P.post_norm, (void*)P.sh_norm,
                   (void*)P.qa_norm, (void*)P.kva_norm, (void*)P.wp, (void*)P.kn_w, (void*)P.kn_b, (void*)P.ape,
-                  (void*)P.router, (void*)P.rbias, (void*)P.idx_own})
+                  (void*)P.router, (void*)P.rbias})
     if (x) cudaFree(x);
   if (P.htok) cudaFreeHost(P.htok);
   if (P.hprb) cudaFreeHost(P.hprb);
@@ -385,22 +356,17 @@ void Mtp::bind(const Caches& c) {
     }
   }
   // the indexer pool: IdxCache addresses slot s's local page j at pool + (s·slot_pages + j)·kIdxPage — the paged kind
-  // keeps each slot's local pages contiguous (core/cache) at a slot stride the pool rounds to 2 MiB chunks
+  // keeps each slot's local pages contiguous (core/cache) at a slot stride of whole pages (core/cache rounds a pooled
+  // paged kind's stride to them; a stride that is not fails, as the target's idx_cache)
   const int r = P.c.rank, tp = P.c.tp;
   const long p_own = long(kIdxPagePools) * kIdxPool * r;  // the first position of this rank's first page
   uint8_t* b0 = c.row_at(P.k_idx, 0, 0, p_own);
   const long long stride = P.S > 1 ? (long long)(c.row_at(P.k_idx, 0, 1, p_own) - b0) : 0;
   const long pages = ((P.c.max_pos + kIdxPool - 1) / kIdxPool + kIdxPagePools - 1) / kIdxPagePools;
   const long local = (pages + tp - 1) / tp;
-  if (b0 && (P.S == 1 || (stride > 0 && stride % kIdxPage == 0))) {
-    P.ic.pool = b0, P.ic.slot_pages = P.S > 1 ? long(stride / kIdxPage) : local;
-  } else {  // a slot stride that is not a whole number of pages (the pooled kinds' 2 MiB chunks): own memory
-    qlog::warn("mtp", "indexer pool: slot stride %lld B is not a multiple of %d (IdxCache has no byte stride) — "
-               "private %.1f MiB (outside the KV pool, no checkpoint of its open page)", stride, kIdxPage,
-               double(local) * kIdxPage * P.S / 1048576.0);
-    P.idx_own = dmalloc<uint8_t>(size_t(local) * kIdxPage * P.S);
-    P.ic.pool = P.idx_own, P.ic.slot_pages = local;
-  }
+  if (!b0 || (P.S > 1 && (stride <= 0 || stride % kIdxPage)))
+    qlog::fail("mtp", "indexer cache stride %lld not whole pages", stride);
+  P.ic.pool = b0, P.ic.slot_pages = P.S > 1 ? long(stride / kIdxPage) : local;
   const StateView rv = c.state(P.k_ring, 0);
   if (rv.pages != 1 || rv.stride != kRingBytes) qlog::fail("mtp", "ring state %lld B × %d pages", rv.stride, rv.pages);
   P.ic.ring = reinterpret_cast<bf16*>(rv.base), P.ic.rank = r, P.ic.nrank = tp;

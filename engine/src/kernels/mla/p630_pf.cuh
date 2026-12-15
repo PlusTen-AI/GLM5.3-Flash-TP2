@@ -1,6 +1,7 @@
-// p630_pf.cuh — P2016 mla_pf_ws: kPrefill attention on an fp8_ds_mla cache with bf16 Q / P (the default form), the
-// base's arithmetic bit for bit (mla.h "Bits" kPrefill: 16-key tiles from the row's first valid entry, the four dims
-// quarters' m16n8k16 chains summed ((q0 + q1) + (q2 + q3)), P rounded against the tile's own max, the same lane sums,
+// p630_pf.cuh — P2016 mla_pf_ws: kPrefill attention on an fp8_ds_mla cache with bf16 Q / P (runs only with P2036
+// mla_pf_qp16: served prefill is FP8 Q / P, p631), the base's arithmetic bit for bit (mla.h "Bits" kPrefill: 16-key
+// tiles from the row's first valid entry, the four dims quarters' m16n8k16 chains summed ((q0 + q1) + (q2 + q3)), P
+// rounded against the tile's own max, the same lane sums,
 // the final scale one division a head), scheduled after ERNIE P2014 (hca_attn_1p) instead of the base's k_pf:
 //   · persistent CTAs (one an SM) over items i = blockIdx.x + k · gridDim.x, item = (row i / npr, head pair i % npr);
 //     384 threads = 8 consumer warps (two warpgroups, setmaxnreg 184) + 4 producer warps (one warpgroup, 136):

@@ -11,8 +11,8 @@
 #                   position — 1M = 3.29 GiB
 #   server.checkpoints  each ~70.4 MiB of the KV pool (a sequence's KDA state; the positional rows stay where they are)
 #   decode.draft    the checkpoint's MTP layer (server/model.py DRAFTS drafts a round, chained); its drafts are drawn
-#                   from the MTP's distribution and verified whole for a sampling request (PROB_DRAFTS): P230 shortens
-#                   only greedy sequences. The MTP has no confidence head: P230's estimates are by draft position.
+#                   from the MTP's distribution and verified whole for a sampling request (PROB_DRAFTS); how many a
+#                   round makes is P684's rule (patches.def).
 
 [paths]
 weights_repo = "nvidia/GLM-5.3-Flash-FP4-Local"
@@ -27,8 +27,24 @@ memory_free_gib = 10
 # whatever sequences share the step, and a LAST step of several runs each sequence's rows on its own kernels (the
 # binding's step_k; checked packed vs alone 12-13)
 prefill_pack = true
+# on an idle server a new prompt's first read waits until 40 ms after it came (serve.toml server.prefill_gather_idle_ms;
+# boss 12-14): a burst's requests reach the server spread over tens of ms and now share one fill and one LAST step
+# (12-13 on GLM, 8 slots, with a 60 ms window: c4 first token 1.07 → 0.64 s, c8 1.29 → 0.85 s); a lone request on an
+# idle server waits the 40 ms; nothing while anything decodes. Same output (only the calls change)
+prefill_gather_idle_ms = 40
+# long prompts arriving together are read fewest-rows-left first, one that waited 4 chunks of others' rows first
+# (32,768 rows, as Ergo's 8 × 4,096; serve.toml server.prefill_shortest; boss 12-14): the first of a staggered burst
+# gets its first token about as if read alone instead of all near the end. Same output (only the order of reads changes)
+prefill_shortest = 4
+# while other requests decode, a prompt is read in pieces of 4,096 rows with one decode round after each (serve.toml
+# server.decode_chunk / decode_rounds; boss 12-14): a running reply waits one piece, not a whole chunk (12-13 bench c4
+# staggered: longest gap 2.43 s) — the prompt itself takes longer while others decode (smaller steps). Same output
+decode_chunk = 4096
+decode_rounds = 1
 # server.checkpoint_inside stays off: the binding has no fill_ckpt (tried 12-13, retired P4005 — a fill split at the
 # planned point costs GLM no more than the save inside it: cold 8K / 32K first token the same)
+# pool_full (serve.toml): a reply that finds the pool full pauses; the newest request is preempted and read again
+pool_full = "preempt"
 
 [decode]
 # 2 … 13: server/model.py VERIFY_ROWS — the rows of one sequence a verify step may roll back (the indexer's ring: 16
@@ -41,7 +57,7 @@ copy_shared = true
 
 [thinking]
 # The chat template's efforts are its reasoning_effort levels low / high / max (the header "Reasoning Effort: …";
-# max when none is named). Requests map onto them (server/chat.py EFFORT_LEVEL):
+# max when none is named). Requests map onto them (server/chat_model.py EFFORT_LEVEL):
 #   reasoning_effort none / no_think, chat_template_kwargs {"enable_thinking": false}, think false → thinking off (the
 #   template has no off switch: the generation prompt's <think> is closed at once, <think></think>)
 #   minimal, low → low · medium, high → high · xhigh, max, none named → max · any other effort → 400

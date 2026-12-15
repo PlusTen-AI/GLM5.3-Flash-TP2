@@ -7,7 +7,6 @@
 #include "kernels/mla/mla.h"
 
 #include <algorithm>
-#include <cstdlib>
 
 #include "core/log.h"
 #include "kernels/gemm/gemm_fmt.cuh"  // gk::act_q8_group (P1017: the merge_v output quantized for o_proj)
@@ -377,7 +376,8 @@ static_assert(latent::dec::kSlab == kSlab && latent::dec::kSlot == kSlot && late
 #include "kernels/mla/p633_dec.cuh"
 
 // ================================================================================================================
-// Attention with FP8 Q and P (the default on an fp8 cache, both kinds) — upstream's math on GB10: FlashInfer 0.7.4
+// Attention with FP8 Q and P, kDec (decode / verify on an fp8 cache with P2035 mla_dec_qp8; off by default — prefill's
+// FP8 Q / P is p631_q8pf.cuh's rule) — upstream's math on GB10: FlashInfer 0.7.4
 // (the version upstream vLLM @1b9e16f pins) include/flashinfer/attention/sparse_mla_sm120, GLM53_NOPE (528-byte rows,
 // ARBITRARY_FP32 scales): compute/q_stage.cuh quantize_q_to_smem, compute/scale_mma.cuh, kernels/dsv32_fp8/decode.cuh,
 // kernels/fp8_prefill/prefill_sg.cuh.
@@ -936,18 +936,14 @@ __global__ void __launch_bounds__(64) k_kv_store(const bf16* __restrict__ kvn, l
 }
 
 // ---- host helpers ----------------------------------------------------------------------------------------------
-// Default (11-30): on an fp8 cache, Q and P stay bf16 (the exact-dequant bf16 MMA path) — today it is both faster
-// (prefill 4096 @128K 13.3 vs 23.7 ms) and closer to fp32 than upstream's FP8 Q / P. G53_MLA_QP_FP8=1 runs upstream's
-// FlashInfer SM120 FP8 Q / P form (q8::k_q8); a stage-4 item: make it faster than bf16 (floor 4.6 ms), then flip.
-// (read at every call)
-// Default since 11-30 session 2: prefill chunks use upstream's FP8 Q / P (P2028: 9.99 vs 12.83 ms bf16 at 4096 @128K),
-// decode / verify keep bf16 Q / P (FP8 slower there: M 24 .158 vs .111 ms). G53_MLA_QP_FP8=1: FP8 in both kinds;
-// =0: bf16 Q / P in both kinds; =pf: the default.
+// Q / P on an fp8 cache, by the step kind (default since 11-30 session 2): prefill chunks FP8 Q / P — upstream's
+// FlashInfer SM120 math in the prefill rule (p631_q8pf.cuh, P2018 / P2019; 4096 @128K 9.99 vs 12.83 ms bf16) — and
+// decode / verify bf16 Q / P (the exact-dequant bf16 MMA path: P2017 p633 or the library's k_dec; FP8 is slower there,
+// M 24 .158 vs .111 ms). Two patches, both off, switch a kind's form (not the same bits): P2035 mla_dec_qp8 — decode /
+// verify with FP8 Q / P too (q8::k_q8); P2036 mla_pf_qp16 — prefill with bf16 Q / P too (P2016 p630 or the library's
+// one-pass k_pf). A bf16 cache is always bf16 Q / P.
 bool qp_bf16(MlaKind kind) {
-  const char* e = std::getenv("G53_MLA_QP_FP8");
-  if (e && e[0] == '1') return false;
-  if (e && e[0] == '0') return true;
-  return kind != kMlaPrefill;
+  return kind == kMlaPrefill ? patch::on(patch::mla_pf_qp16) : !patch::on(patch::mla_dec_qp8);
 }
 
 int sm_count() {
@@ -1065,7 +1061,7 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
     launch(k, dim3(std::min(M * P.npr, sm_count())), dim3(p631::kTh), smem, s, P);
     return;
   }
-  if (c.fp8 && !qp_bf16(kind)) {  // FP8 Q and P (upstream's math), kDec
+  if (c.fp8 && !qp_bf16(kind)) {  // FP8 Q and P (upstream's math), kDec: P2035 mla_dec_qp8
     constexpr size_t smem = sizeof(q8::Smem);
     static bool attr = false;
     if (!attr) set_smem(q8::k_q8, smem), attr = true;
@@ -1077,7 +1073,7 @@ void mla_attn(const bf16* q_lat, int H, const int* list, int ld, const int* cnt,
     if (P.G > 1) launch(latent::k_dec_fold<LatPol<false>>, dim3(rs * 32), dim3(128), 0, s, P, P.ws);
     return;
   }
-  if (kind == kMlaPrefill && c.fp8 && patch::on(patch::mla_pf_ws)) {  // P2016: the same bits, P2014's schedule
+  if (kind == kMlaPrefill && c.fp8 && patch::on(patch::mla_pf_ws)) {  // P2016 (with P2036): the same bits, P2014's
     constexpr size_t smem = sizeof(p630::Smem);
     static bool attr = false;
     if (!attr) set_smem(p630::k_pf, smem), attr = true;

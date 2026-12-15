@@ -24,7 +24,6 @@ using lib::post1;
 using lib::rbf;
 using lib::unpack8;
 
-bool g_base = false;
 int g_pf_nb = 4;  // P2407: row blocks a CTA (G53_MHC_PF_NB 2 / 4)
 
 // ---- head: the last post + hc_contract (+ model.norm): one CTA (256 threads) a row ------------------------------------
@@ -94,7 +93,6 @@ void run(const MhcW& m, const bf16* in, bf16* R, int r0, int M, float* post, flo
   const void* w = MODE == 2 ? static_cast<const void*>(m.fnb) : static_cast<const void*>(m.fnq);
   if (!w) qlog::fail("mhc", MODE == 2 ? "layer-0 pre on a mixer without fnb" : "mixer not uploaded");
   lib::Args a = lib::make_args(w, m.sb, m.nw, in, R, r0, M, post, comb, inp);
-  if (g_base) return lib::base<Policy, MODE>(a, s);
   // P2417: the schedules' cpa forms — the chunk's fn by cp.async pieces instead of the bulk copy (the same bits; the
   // bulk forms are never launched then: their first launch raises the context's stack limit, mhc_lib.cuh cpa_load)
   const bool cpa = patch::on(patch::mhc_fn_cpa);
@@ -154,25 +152,7 @@ void release(MhcW& m) {
 
 void reserve(int max_rows) {
   lib::reserve<Policy>(max_rows);
-  if (const char* e = std::getenv("G53_MHC_PF_NB")) pf_blocks(std::atoi(e));
-}
-
-void pre_embed(const MhcW& m, const bf16* e, bf16* R, int M, float* post, float* comb, bf16* inp, Kind k,
-               cudaStream_t s) {
-  run<2>(m, e, R, 0, M, post, comb, inp, k, s);
-}
-void post_pre(const MhcW& m, const bf16* out, bf16* R, int M, float* post, float* comb, bf16* inp, Kind k,
-              cudaStream_t s) {
-  if (k == Kind::prefill) run<3>(m, out, R, 0, M, post, comb, inp, k, s);
-  else run<1>(m, out, R, 0, M, post, comb, inp, k, s);
-}
-void pre(const MhcW& m, const bf16* R, int M, float* post, float* comb, bf16* inp, Kind k, cudaStream_t s) {
-  run<0>(m, nullptr, const_cast<bf16*>(R), 0, M, post, comb, inp, k, s);
-}
-void head(const bf16* out, const bf16* R, const float* post, const float* comb, int M, bf16* Rout, const bf16* norm_w,
-          bf16* h, cudaStream_t s) {
-  if (M <= 0) return;
-  lib::launch_pdl(k_head, dim3(M), 256, 0, s, out, R, post, comb, Rout, norm_w, h);
+  if (const char* e = std::getenv("G53_MHC_PF_NB")) g_pf_nb = std::atoi(e) == 2 ? 2 : 4;
 }
 
 void post_pre_rows(const MhcW& m, const Step& st, int r0, int n, Kind k, cudaStream_t s) {
@@ -188,10 +168,5 @@ void head_rows(const Step& st, int r0, int n, bf16* Rout, const bf16* norm_w, bf
   lib::launch_pdl(k_head, dim3(n), 256, 0, s, st.out + o * kHidden, st.R + o * kHcDim, st.post + o * 4, st.comb + o * 16,
                   Rout ? Rout + o * kHcDim : nullptr, norm_w, h + o * kHidden);
 }
-
-void force_base(bool on) { g_base = on; }
-float* workspace() { return lib::g_ws; }
-size_t workspace_bytes() { return lib::ws_bytes(); }
-void pf_blocks(int nb) { g_pf_nb = nb == 2 ? 2 : 4; }
 
 }  // namespace glm53f::mhc

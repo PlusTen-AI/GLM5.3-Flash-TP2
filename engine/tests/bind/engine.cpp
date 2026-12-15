@@ -32,6 +32,7 @@
 #include "model/vision.h"
 #include "iface_bind.h"
 #include "lp_bind.h"
+#include "spec_bind.h"
 
 using namespace glm53f;
 
@@ -44,7 +45,7 @@ std::map<int, SpecSeq> g_sq;     // per slot
 // slots whose spec_begin(draft false) left their first drafts to spec_draft (server.prefill_gather_ms: a packed LAST
 // step's sequences — their drafts are made from their held prompt rows there, not from a verify's kept rows)
 std::set<int> g_first;
-std::vector<PenSeen> g_pen;      // per slot; cnt == nullptr until pen_begin
+spb::Pens g_pen;                 // per slot (spec_bind.h)
 const float* g_last_verify = nullptr;
 float* g_cat = nullptr;  // step_k: a split step's logit rows in the step's order (made at the first split: slots rows)
 int g_dcap = 0;  // tests (drafter_use): the MTP's drafts kept a round below its init count (its chain runs that many)
@@ -55,54 +56,8 @@ void dcap(const std::vector<SpecSeq*>& q) {
 }
 int g_last_verify_rows = 0;
 
-template <typename T>
-T* dalloc(size_t n) {
-  T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  return p;
-}
-struct Samp {
-  int cap = 0;
-  float *temp = nullptr, *top_p = nullptr, *min_p = nullptr, *prob = nullptr;
-  int *top_k = nullptr, *tok = nullptr, *start = nullptr, *ids = nullptr;
-  uint64_t *seed = nullptr, *ctr = nullptr;
-  PenSeq* seqs = nullptr;
-  int ids_cap = 0;
-} g_s;
-
-void samp_init(int cap) {
-  g_s.cap = cap;
-  g_s.temp = dalloc<float>(cap), g_s.top_p = dalloc<float>(cap), g_s.min_p = dalloc<float>(cap);
-  g_s.prob = dalloc<float>(cap), g_s.top_k = dalloc<int>(cap), g_s.tok = dalloc<int>(cap);
-  g_s.start = dalloc<int>(cap + 1), g_s.seed = dalloc<uint64_t>(cap), g_s.ctr = dalloc<uint64_t>(cap);
-  g_s.seqs = dalloc<PenSeq>(cap);
-  std::vector<int> st(cap + 1);
-  for (int i = 0; i <= cap; i++) st[i] = i;
-  CUDA_CHECK(cudaMemcpy(g_s.start, st.data(), st.size() * 4, cudaMemcpyHostToDevice));
-}
-void samp_free() {
-  for (void* p : {(void*)g_s.temp, (void*)g_s.top_p, (void*)g_s.min_p, (void*)g_s.prob, (void*)g_s.top_k,
-                  (void*)g_s.tok, (void*)g_s.start, (void*)g_s.ids, (void*)g_s.seed, (void*)g_s.ctr, (void*)g_s.seqs})
-    if (p) cudaFree(p);
-  for (auto& p : g_pen) cudaFree(p.cnt), cudaFree(p.ids), cudaFree(p.n);
-  g_pen.clear();
-  g_s = Samp{};
-}
-const int* dev_ids(const std::vector<int>& v, cudaStream_t s) {
-  if (int(v.size()) > g_s.ids_cap) {
-    if (g_s.ids) cudaFree(g_s.ids);
-    g_s.ids_cap = std::max<int>(int(v.size()), 4096);
-    g_s.ids = dalloc<int>(g_s.ids_cap);
-  }
-  CUDA_CHECK(cudaMemcpyAsync(g_s.ids, v.data(), v.size() * 4, cudaMemcpyHostToDevice, s));
-  return g_s.ids;
-}
-torch::Tensor rows_out(const float* lg, int R) {
-  auto out = torch::empty({R, kVocab}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
-  CUDA_CHECK(cudaMemcpyAsync(out.data_ptr<float>(), lg, size_t(R) * kVocab * 4, cudaMemcpyDeviceToDevice, g_e->stream()));
-  CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
-  return out;
-}
+spb::Samp g_s;  // run()'s sampling state (spec_bind.h)
+torch::Tensor rows_out(const float* lg, int R) { return spb::rows_out(lg, R, kVocab, g_e->stream()); }
 
 int drafter_of(const std::string& d) {
   if (d == "mtp") return kDraftMtp;
@@ -136,8 +91,8 @@ py::dict init(const py::dict& cfg) {
   {
     py::gil_scoped_release nogil;
     g_e = std::make_unique<Engine>(c);
-    samp_init(g_e->cfg().logit_rows);
-    g_pen.assign(k.slots, PenSeen{nullptr, nullptr, nullptr});
+    g_s.init(g_e->cfg().logit_rows);
+    g_pen.init(k.slots, kVocab);
   }
   g_ndraft_facts = !k.draft ? 0 : g_e->both() ? g_e->max_drafts() : g_e->drafter() == kDraftDflash ? g_e->dflash()->ndraft() : c.ndraft;
   return ifb::facts(k.world, kVocab, kMaxSeqRows, g_ndraft_facts);
@@ -147,7 +102,7 @@ void engine_close() {
   g_vis.reset();
   g_sq.clear(), g_first.clear();
   g_spec.reset();
-  samp_free();
+  g_s.free_all(), g_pen.free_all();
   if (g_cat) cudaFree(g_cat), g_cat = nullptr;
   g_e.reset();
 }
@@ -241,58 +196,11 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
   if (B > g_s.cap) qlog::fail("run", "%d sequences > %d", B, g_s.cap);
   cudaStream_t s = g_e->stream();
   float* lg = const_cast<float*>(step_k(kind, ids, pos, slot, ss, false, {}, {}));  // (each sequence's last row)
-  std::vector<float> t(B), tp(B), mp(B);
-  std::vector<uint64_t> sd(B), ct(B);
-  std::vector<PenSeq> pq(B);
-  bool pen = false;
-  for (int b = 0; b < B; b++) {
-    t[b] = float(temp[b]), tp[b] = float(top_p[b]), mp[b] = float(min_p[b]);
-    sd[b] = uint64_t(seed[b]), ct[b] = uint64_t(ctr[b]);
-    const bool on = rep[b] != 1.0 || freq[b] != 0.0 || pres[b] != 0.0;
-    if (on && !g_pen.at(slot[b]).cnt) qlog::fail("run", "slot %d: penalties without pen_begin", slot[b]);
-    pq[b] = PenSeq{on ? g_pen[slot[b]] : PenSeen{nullptr, nullptr, nullptr}, float(rep[b]), float(freq[b]),
-                   float(pres[b])};
-    pen |= on;
-  }
-  CUDA_CHECK(cudaMemcpyAsync(g_s.temp, t.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.top_p, tp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.min_p, mp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.top_k, top_k.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.seed, sd.data(), B * 8, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(g_s.ctr, ct.data(), B * 8, cudaMemcpyHostToDevice, s));
-  if (pen) {
-    CUDA_CHECK(cudaMemcpyAsync(g_s.seqs, pq.data(), B * sizeof(PenSeq), cudaMemcpyHostToDevice, s));
-    penalize_rows(lg, kVocab, 0, kVocab, kVocab, B, g_s.start, nullptr, nullptr, B, g_s.seqs, s);
-  }
-  sample_rows(lg, B, kVocab, g_s.temp, g_s.top_k, g_s.top_p, g_s.min_p, g_s.seed, g_s.ctr, g_s.tok, g_s.prob, s);
-  if (pen) penalty_add(g_s.seqs, B, g_s.tok, g_s.start, nullptr, nullptr, kVocab, s);
-  std::vector<int> out(B);
-  CUDA_CHECK(cudaMemcpyAsync(out.data(), g_s.tok, B * 4, cudaMemcpyDeviceToHost, s));
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  return out;
+  const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
+  return g_s.draw(lg, B, kVocab, pen, s);
 }
-void pen_begin(int slot, const std::vector<int>& prompt) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt) p = PenSeen{dalloc<uint32_t>(kVocab), dalloc<int>(kVocab), dalloc<int>(1)};
-  cudaStream_t s = g_e->stream();
-  penalty_reset(p, kVocab, s);
-  if (!prompt.empty()) penalty_prompt(p, dev_ids(prompt, s), int(prompt.size()), kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-}
-void pen_add(int slot, const std::vector<int>& toks) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt || toks.empty()) return;
-  cudaStream_t s = g_e->stream();
-  PenSeq q{p, 1.f, 0.f, 0.f};
-  PenSeq* dq = dalloc<PenSeq>(1);
-  int* st = dalloc<int>(2);
-  const int h[2] = {0, int(toks.size())};
-  CUDA_CHECK(cudaMemcpyAsync(dq, &q, sizeof q, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(st, h, 8, cudaMemcpyHostToDevice, s));
-  penalty_add(dq, 1, dev_ids(toks, s), st, nullptr, nullptr, kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  cudaFree(dq), cudaFree(st);
-}
+void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, g_e->stream()); }
+void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
 
 // ---- speculative rounds (core/spec + the model's target) --------------------------------------------------------
 void draft_make() {
@@ -316,29 +224,15 @@ void draft_make() {
     dcap(q);
   };
 }
-std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) {
-  std::vector<SpecSeq*> v;
-  for (int s : slots) {
-    auto it = g_sq.find(s);
-    if (it == g_sq.end()) qlog::fail("spec", "slot %d has no speculative sequence (spec_begin)", s);
-    v.push_back(&it->second);
-  }
-  return v;
-}
+std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) { return spb::seqs_of(g_sq, slots); }
 // the first token from logit row lrow of the last step (the slot's prompt end), then the drafts (draft false: the slot is
 // marked and the caller's spec_draft makes them — server.prefill_gather_ms, a packed LAST step's sequences)
 int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p, double rep,
                double freq, double pres, bool draft) {
   if (!g_spec) draft_make();
   g_first.erase(slot);
-  SpecSeq q;
-  q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k, q.top_p = float(top_p);
-  q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
+  SpecSeq q = spb::seq_of(g_pen, slot, temp, seed, top_k, top_p, min_p, rep, freq, pres, "spec");
   q.pos = int(g_e->history(slot));
-  if (rep != 1.0 || freq != 0.0 || pres != 0.0) {
-    if (!g_pen.at(slot).cnt) qlog::fail("spec", "slot %d: penalties without pen_begin", slot);
-    q.pen = g_pen[slot];
-  }
   g_sq[slot] = q;
   SpecSeq& r = g_sq[slot];
   if (lrow < 0 || lrow >= g_e->logit_rows_last()) qlog::fail("spec", "logit row %d of %d", lrow, g_e->logit_rows_last());
@@ -365,8 +259,7 @@ void spec_draft(const std::vector<int>& slots) {
 }
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
   if (!g_spec) draft_make();
-  auto v = seqs_of(slots);
-  for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps.empty() ? 0 : caps.at(i);
+  auto v = spb::round_seqs(g_sq, slots, caps, spb::kCapsSet);
   return g_spec->round(g_tg, v, draft_next, false, 0.f);
 }
 // *opt* decode.copy_shared (P168 copy drafts in shared rounds): spec_round with copies[i] (not empty) verified in place

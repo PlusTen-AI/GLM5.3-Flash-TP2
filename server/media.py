@@ -27,21 +27,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
-import ipaddress
 import json
 import math
 import os
-import socket
 import struct
 import sys
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 
 import numpy as np
+
+import mediaurl  # (the common server's: server.fetch_urls and its guards)
 
 IMAGE_ID, VIDEO_ID, BEGIN_IMAGE, END_IMAGE = 154854, 154855, 154830, 154831
 PATCH = 1176                                   # bytes a patch row (3 × 2 × 14 × 14)
@@ -513,69 +510,10 @@ def _decode_video(data: bytes, picks: list) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------------------------------------- fetch
-class _NoPrivateRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _check_url(url: str):
-    """smg's default: a fetch reaches only public addresses (no loopback, private, link-local, reserved)."""
-    u = urllib.parse.urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise MediaError(f"media URL must be http(s) or data:, got {url[:80]!r}")
-    try:
-        addrs = {ai[4][0] for ai in socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)}
-    except OSError as e:
-        raise MediaError(f"fetching {url[:80]!r}: {e}") from None
-    if any(not ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs):
-        raise MediaError(f"fetching {url[:80]!r}: the host is not a public address")
-
-
-def fetch(url: str, cap: int, timeout: float, allow_private: bool = False) -> bytes:
-    """data: (base64 or percent-encoded) or http(s) with a deadline (connect to last byte) and a size cap."""
-    if url[:5].lower() == "data:":
-        head, sep, payload = url[5:].partition(",")
-        if not sep:
-            raise MediaError("malformed data: URL")
-        if head.lower().endswith(";base64"):
-            if len(payload) // 4 * 3 > cap + 3:
-                raise MediaError(f"media is larger than {cap} bytes")
-            try:
-                data = base64.b64decode(payload)
-            except ValueError as e:
-                raise MediaError(f"data: URL: {e}") from None
-        else:
-            data = urllib.parse.unquote_to_bytes(payload)
-        if len(data) > cap:
-            raise MediaError(f"media is larger than {cap} bytes")
-        return data
-    if allow_private:
-        u = urllib.parse.urlsplit(url)
-        if u.scheme not in ("http", "https") or not u.hostname:
-            raise MediaError(f"media URL must be http(s) or data:, got {url[:80]!r}")
-        opener = urllib.request.build_opener()
-    else:
-        _check_url(url)
-        opener = urllib.request.build_opener(_NoPrivateRedirects)
-    deadline, buf = time.monotonic() + timeout, bytearray()
-    try:
-        with opener.open(urllib.request.Request(url, headers={"User-Agent": "glm53f-plus"}), timeout=timeout) as r:
-            if int(r.headers.get("Content-Length") or 0) > cap:
-                raise MediaError(f"media is larger than {cap} bytes")
-            while chunk := r.read(1 << 20):
-                buf += chunk
-                if len(buf) > cap:
-                    raise MediaError(f"media is larger than {cap} bytes")
-                if time.monotonic() > deadline:
-                    raise MediaError(f"fetching {url[:80]!r}: over {timeout:g} s")
-    except MediaError:
-        raise
-    except urllib.error.HTTPError as e:
-        raise MediaError(f"fetching {url[:80]!r}: HTTP {e.code}") from None
-    except Exception as e:
-        raise MediaError(f"fetching {url[:80]!r}: {e}") from None
-    return bytes(buf)
+def fetch(url: str, cap: int, timeout: float) -> bytes:
+    """data: (base64 or percent-encoded) or http(s) — the common fetch (server/mediaurl.py: server.fetch_urls, public
+    addresses only as smg's default, redirects checked, a deadline from connect to last byte) with this size cap."""
+    return mediaurl.get(url, cap, timeout, "media", "glm53f-plus", MediaError)
 
 
 # ----------------------------------------------------------------------------------------------------------- API
@@ -668,7 +606,7 @@ def _part(part):
 
 
 class Media:
-    def __init__(self, model_dir: str, allow_private_hosts: bool = False, workers: int = 8):
+    def __init__(self, model_dir: str, workers: int = 8):
         with open(os.path.join(model_dir, "processor_config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         image = cfg.get("image_processor") or cfg
@@ -677,7 +615,7 @@ class Media:
         self._table = _norm_table(self.image)
         if not np.array_equal(self._table.view(np.uint32), _norm_table(self.video).view(np.uint32)):
             raise MediaError("image and video normalization differ: the engine takes one table")
-        self.allow_private, self.workers = allow_private_hosts, workers
+        self.workers = workers
 
     def norm_table(self) -> np.ndarray:
         """float32 [3, 256]: channel c, byte v → the f32 the reference's processor feeds the tower."""
@@ -698,10 +636,10 @@ class Media:
 
     def _item(self, kind: str, url: str, fps) -> Item:
         if kind == "image":
-            px = decode_image(fetch(url, IMAGE_BYTES, FETCH_TIMEOUT, self.allow_private))
+            px = decode_image(fetch(url, IMAGE_BYTES, FETCH_TIMEOUT))
             patches, grid = preprocess_frames([px], False, self.image)
             return Item(kind, patches, grid, [], _digest(kind, grid, patches))
-        data = fetch(url, VIDEO_BYTES, VIDEO_FETCH_TIMEOUT, self.allow_private)
+        data = fetch(url, VIDEO_BYTES, VIDEO_FETCH_TIMEOUT)
         with _VIDEO_SLOTS:  # the decoded frames are let go inside
             frames, seconds = self.video_frames(data, fps)
             patches, grid = preprocess_frames(frames, True, self.video)

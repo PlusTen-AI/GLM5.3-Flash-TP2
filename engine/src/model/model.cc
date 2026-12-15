@@ -37,15 +37,16 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 
 #include "core/iface.h"
 #include "core/log.h"
+#include "core/mem.h"
 #include "core/stage.h"
 #include "kernels/misc/misc.h"
 #include "kernels/vision/vision.h"
 #include "model/layer.h"
 #include "model/patches.h"
+#include "model/util.h"  // dmalloc
 
 #if __has_include("model/mtp.cc")
 #define GLM53F_MTP 1
@@ -56,35 +57,7 @@
 namespace glm53f {
 
 namespace {
-template <class T>
-T* dmalloc(size_t n) {
-  void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  return static_cast<T*>(p);
-}
 constexpr long kSlack = 64;  // positions mapped past a reservation (core/cache.h)
-double mem_free_local() {  // MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
-  std::ifstream f("/proc/meminfo");
-  std::string k, unit;
-  long v = 0;
-  while (f >> k >> v >> unit)
-    if (k == "MemAvailable:") return double(v) / (1 << 20);
-  return 0.0;
-}
-// [rank 0's v, rank 1's v]: one 4-byte all-gather on s (both ranks call it; the copies on s too — a legacy-stream copy
-// does not order with the non-blocking stream)
-std::array<float, 2> both_ranks(Comm& c, float v, cudaStream_t s) {
-  std::array<float, 2> h{v, v};
-  float* d = nullptr;
-  CUDA_CHECK(cudaMalloc(&d, 3 * sizeof(float)));
-  CUDA_CHECK(cudaMemcpyAsync(d + 2, &v, sizeof v, cudaMemcpyHostToDevice, s));
-  c.all_gather_f32(d + 2, d, 1, s);
-  CUDA_CHECK(cudaMemcpyAsync(h.data(), d, 2 * sizeof(float), cudaMemcpyDeviceToHost, s));
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  CUDA_CHECK(cudaFree(d));
-  return h;
-}
 // idx_select's max_pos of a step: rounded up so that a decode graph serves 16K positions (the lists are exact, the
 // bound only sizes the grid / workspace)
 int pos_bucket(int p, long cap) { return int(std::min<long>(((long(p) >> 14) + 1) << 14, cap)); }
@@ -121,7 +94,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     // on every rank whatever its own patch state (a rank without the files, or with the patch off, decides for both)
     const bool have = ask && !::access((dfl_dir + "/model.safetensors").c_str(), R_OK) &&
                       !::access((dfl_dir + "/config.json").c_str(), R_OK);
-    const auto h = both_ranks(*comm_, have ? 1.f : 0.f, s_);
+    const auto h = all_ranks(*comm_, have ? 1.f : 0.f, s_);
     if (h[0] > 0.f && h[1] > 0.f) c_.pick = true, c_.drafter = kDraftBoth;
     else if (ask)
       qlog::warn("dflash", "rank %d · patch dflash2 is on but %s — the MTP alone", c_.rank,
@@ -197,7 +170,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same choice on both ranks
                 // (the node with less free memory decides); kv_pool_init sizes it by the free memory (the server)
-    const auto f = both_ranks(*comm_, float(mem_free_local()), s_);
+    const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);
     size_t want = cache_->need(c_.ctx) * c_.slots + 16;
     if (double(want) * 2 / 1024 > double(std::min(f[0], f[1])) - 20.0)
       want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 16;
@@ -426,9 +399,9 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
         for (int b = 0; b < B; b++)
           if (slot[b] == m.slot && pos[ss[b]] == m.pos0 + m.n) nx = ids[ss[b]];
         r.next.push_back(nx);
-        if (nx < 0) {
-          hold_pos_[m.slot] = m.pos0 + m.n - 1;
-          CUDA_CHECK(cudaMemcpyAsync(hold_ + size_t(m.slot) * kHidden, HN_ + size_t(m.row + m.n - 1) * kHidden,
+        if (nx < 0) {  // (r: the kept rows as they were — m's row count is 0 by now)
+          hold_pos_[m.slot] = r.pos0 + r.n - 1;
+          CUDA_CHECK(cudaMemcpyAsync(hold_ + size_t(m.slot) * kHidden, HN_ + size_t(r.row + r.n - 1) * kHidden,
                                      kHidden * 2, cudaMemcpyDeviceToDevice, s_));
         }
         rws.push_back(std::move(r));
@@ -542,7 +515,7 @@ void Engine::run_step() {
       pm.sides = patch::on(patch::dec_sides), pm.l2pf = patch::on(patch::l2pf), pm.nside = 3;
       if (patch::on(patch::graph_split)) pm.cuts = prog_.auto_cuts(2, 3.0);
     } else if (prefill_ && B == 1 && M >= 1024 && patch::on(patch::pf_lanes)) {
-      const char* e = std::getenv("G53_PF_LANES");
+      const char* e = std::getenv(PLUS_ENV("PF_LANES"));
       const int want = std::clamp(e && *e ? std::atoi(e) : 4, 2, kMaxLanes);
       lanes_.plan(M, want, 128);
       if (lanes_.n() >= 2) {
@@ -783,13 +756,16 @@ long Engine::ckpt_share(int dst, int id) {
   return q;
 }
 
-std::array<float, 2> Engine::mem_free_gib() { return both_ranks(*comm_, float(mem_free_local()), s_); }
+std::array<float, 2> Engine::mem_free_gib() {
+  const auto f = all_ranks(*comm_, float(mem_available_gib(false)), s_);  // (MemAvailable; 0 without /proc/meminfo)
+  return {float(f[0]), float(f[1])};
+}
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (!pool_) return 0;
   // each rank's room for the caches: its MemAvailable + the pool it holds now; the smaller one decides on both ranks (the
   // same numbers there), so both take the same chunk count whatever pool each started with
-  const auto f = both_ranks(*comm_, float(mem_free_local() + double(cache_->total_chunks()) * 2 / 1024), s_);
+  const auto f = all_ranks(*comm_, float(mem_available_gib(false) + double(cache_->total_chunks()) * 2 / 1024), s_);
   double gib = double(std::min(f[0], f[1])) - reserve_gib;
   if (max_gib > 0) gib = std::min(gib, max_gib);
   const size_t want = size_t(std::max(0.0, gib) * 512);

@@ -11,8 +11,9 @@ TP2 rounding is emulated (--tp 2): row-parallel partials and per-rank MoE sums a
 Dumps: <out>/meta.json, pass00.safetensors … passNN.safetensors, mtp.safetensors (keys: docs/model.md "Reference dumps").
 usage (dev container): python tools/ref/glm53f_ref.py [--weights /models/GLM-5.3-Flash-FP4-Local] [--out /work/dumps/ref]
        [--decode 8] [--tp 2] [--device cuda] [--layers 45] [--ids 1,2,3]   (--layers/--ids: smoke runs)
-       [--experts-decode a16]   (decode passes' decoder experts W4A16, NVIDIA's recipe; the engine's P4004 — its gate
-                                 run takes these dumps with G53_PATCHES=+moe_dec_a16)
+       [--experts-decode a16|a4]   (decode passes' decoder experts: a16 = W4A16, NVIDIA's recipe and the engine's
+                                    default P4004 moe_dec_a16 — the default; a4 = W4A4, gated with -moe_dec_a16;
+                                    meta.json experts_decode, which gate.py checks against the engine)
 """
 import argparse
 import json
@@ -594,10 +595,11 @@ def main():
                     help="engine: decode steps mix from the unrounded fp32 post sum, prefill from bf16 R' (what "
                          "upstream's tilelang path does at M<=32 / M>32 for these passes); bf16: bf16 R' always")
     ap.add_argument("--ids", default="", help="comma token ids instead of the chat prompt (smoke runs)")
-    ap.add_argument("--experts-decode", choices=("a4", "a16"), default="a4",
-                    help="decoder experts in the decode passes: a4 = NVFP4 W4A4 as labelled (prefill too); a16 = W4A16 "
-                         "(bf16 x, no input_scale) as NVIDIA's recipe serves decode rows (engine P4004 moe_dec_a16); "
-                         "the prefill pass stays W4A4 either way")
+    ap.add_argument("--experts-decode", choices=("a4", "a16"), default="a16",
+                    help="decoder experts in the decode passes: a16 (default, what the engine serves: P4004 "
+                         "moe_dec_a16 on) = W4A16 (bf16 x, no input_scale) as NVIDIA's recipe serves decode rows; a4 = "
+                         "NVFP4 W4A4 as labelled (prefill too; gate with G53_PATCHES=-moe_dec_a16); the prefill pass "
+                         "stays W4A4 either way. gate.py refuses a dump whose form differs from the engine's")
     args = ap.parse_args()
     dev = torch.device(args.device)
     os.makedirs(args.out, exist_ok=True)

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "kernels/expert/fmt_nvfp4.cuh"  // expert::nvfp4::hmul2
 #include "kernels/vision/vision.h"
 
 namespace glm53f::vis {
@@ -54,11 +55,7 @@ __device__ __forceinline__ float bf16r(float v) { return __bfloat162float(__floa
 __device__ __forceinline__ uint32_t e2m1x2(uint32_t c) {
   return ((c & 0x7u) << 6) | ((c & 0x8u) << 12) | ((c & 0x70u) << 18) | ((c & 0x80u) << 24);
 }
-__device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
-  uint32_t d;
-  asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(d) : "r"(a), "r"(b));
-  return d;
-}
+using expert::nvfp4::hmul2;  // bf16x2 multiply, mul.rn.bf16x2 (kernels/expert/fmt_nvfp4.cuh)
 
 // ---- the GEMM -------------------------------------------------------------------------------------------------------
 constexpr int BM = 128, BN = 128, BK = 64, kThreads = 256;

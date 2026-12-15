@@ -33,9 +33,6 @@ class Ckpt:
             h = self._h[shard] = safe_open(os.path.join(self.root, shard), framework="pt", device="cpu")
         return h.get_tensor(name).to(device)
 
-    def quant(self, module):  # quantization_config entry of one module (None = bf16)
-        return self.cfg["quantization_config"]["quantized_layers"].get(module)
-
 
 # ---- dequantizers ------------------------------------------------------------------------------------------------
 
@@ -110,40 +107,6 @@ def csf_decode(bases, codes, page_bases, offsets, exceptions, rows, cols):
     return logical
 
 
-def csf_decode_loop(bases, codes, page_bases, offsets, exceptions, rows, cols):
-    """Direct port of the official stream decoder (slow; used once to cross-check csf_decode)."""
-    bases = bases.view(torch.uint8).tolist()
-    codes = codes.view(torch.uint8).tolist()
-    pb = (page_bases.view(torch.int32).to(torch.int64) & 0xFFFFFFFF).tolist()
-    of = (offsets.view(torch.int16).to(torch.int64) & 0xFFFF).tolist()
-    ex = (exceptions.view(torch.int16).to(torch.int64) & 0xFFFF).tolist()
-    logical = [[0] * cols for _ in range(rows)]
-    block = group = cursor = 0
-    for tr in range(0, rows, 128):
-        for tc in range(0, cols, 4):
-            for c in range(tc, min(tc + 4, cols), 2):
-                for r in range(tr, min(tr + 128, rows), 32):
-                    width = min(2, cols - c)
-                    size = 32 * width * 4 // 8
-                    nib = []
-                    for byte in codes[cursor:cursor + size]:
-                        nib += [byte & 15, byte >> 4]
-                    vals = [[bases[r + i] + nib[i * width + j] for j in range(width)] for i in range(32)]
-                    page = group // 32
-                    start, stop = of[block + page], of[block + page + 1]
-                    origin = pb[page] // 2
-                    for rec in ex[origin + start: origin + stop]:
-                        row, col = divmod(rec & 255, 2)
-                        vals[row][col] = rec >> 8
-                    for i in range(32):
-                        for j in range(width):
-                            logical[r + i][c + j] = vals[i][j]
-                    block += 1
-                    cursor += size
-            group += 1
-    return torch.tensor(logical, dtype=torch.uint8)
-
-
 def expert_scales(ck, prefix, rows, cols, device):
     """NVFP4 block scales of one expert projection: csf planes (layers 3–44) or a plain e4m3 tensor (MTP)."""
     if ck.has(prefix + ".weight_scale"):
@@ -157,10 +120,6 @@ def expert_scales(ck, prefix, rows, cols, device):
 def lin(x, w_bf16):
     """bf16 activation × bf16 (exact) weight, fp32 accumulate → bf16."""
     return (x.float() @ w_bf16.float().t()).to(torch.bfloat16)
-
-
-def lin_f32(x, w_bf16):
-    return x.float() @ w_bf16.float().t()
 
 
 def mxfp8_act(x):

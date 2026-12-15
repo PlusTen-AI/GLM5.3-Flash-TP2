@@ -27,7 +27,7 @@ MTP_DRAFTS = 5      # the MTP's own drafts a round (the official recipe's count;
 # MODEL: which drafter (engine/src/model: "mtp" = the checkpoint's MTP layer, model/mtp — with patch 3301 dflash2 the
 # DFlash2 block drafter incoai/GLM-5.3-Flash-DFlash2 is loaded beside it and drafts the one-sequence rounds the
 # chooser gives it (patch 3302 draft_pick; model/dfl_pick.cc); "dflash" = the block drafter alone, model/dflash —
-# official 7 drafts, block 8; DRAFTS then counts its mask rows, ≤ 15). init's cfg.draft.kind and draft_init's kind
+# official 7 drafts, block 8; DRAFTS then counts its mask rows, ≤ 12: VERIFY_ROWS − 1). init's cfg.draft.kind and draft_init's kind
 # (server/main.py).
 DRAFTER = "mtp"
 
@@ -71,7 +71,6 @@ PATCH_FIXED = {
     "dflash2": "init (model.cc: the second drafter loaded at start)",
     "draft_pick": "init (model/dfl_pick.cc: the chooser made at start)",
     "copy_draft": "server (scheduler: copy drafts)",
-    "verify_cost": "server (scheduler: VerifyCost)",
 }
 # tests (conc_prof.py 'dth=NAME'): core/spec.h's θ = λ · ΔT / 1000 for the block drafter's stopping thresholds (th_j = θ /
 # r_j) — λ 52.3 tok/s (the default's three RigMark contents pooled, 12-12), ΔT 6.2 ms a verify row → 0.324. The same
