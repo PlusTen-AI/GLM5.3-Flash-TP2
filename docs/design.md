@@ -8,7 +8,7 @@ The model's math is [model.md](model.md). This page is how the engine computes i
 |---|---|---|
 | KDA q / k / v / o, dense MLP (layers 0–2), lm_head | MXFP8: e4m3 + UE8M0 per 32 along K | `kernels/gemm`: the activation → MXFP8 per token and 32-block (vLLM's torch rule), `mma.sync kind::mxf8f6f4.block_scale` e4m3 × e4m3 with both UE8M0 scales, fp32 sums |
 | DSA q_a / kv_a / q_b / o, shared experts (3–44) | FP8 e4m3, fp32 scales per 128 × 128 block (`FP8_PB_WO`) | `kernels/gemm`: the activation → e4m3 per token and 128-group (`s = amax / 448`, fp32), an e4m3 MMA chain a 128-k group, `fma(group, s_x · s_w, acc)` in fp32 |
-| routed experts (layers 3–44) | NVFP4: e2m1 + E4M3 per 16 (csf_32x2_v1 compressed) + an fp32 global scale | `kernels/moe`: router fp32 (sigmoid + bias, top-8, lower id on ties, renorm × 2.5); the activation → NVFP4 once a token with one global scale a layer for gate/up and one for down (vLLM's GB10 form); `kind::mxf4nvf4` e2m1 × e2m1; SwiGLU clamped at 10; combine `bf16(Σ_k w_k · y_k)` of the bf16 `y_k` as one fp32 FMA chain in expert-id order; P1200 reads the scales compressed |
+| routed experts (layers 3–44) | NVFP4: e2m1 + E4M3 per 16 (csf_32x2_v1 compressed) + an fp32 global scale | `kernels/moe`: router fp32 (sigmoid + bias, top-8, lower id on ties, renorm × 2.5); prompt rows W4A4: the activation → NVFP4 once a token with one global scale a layer for gate/up and one for down (vLLM's GB10 form), `kind::mxf4nvf4` e2m1 × e2m1; decode / verify / forced-token rows W4A16 (P4004, on: NVIDIA's recipe for this checkpoint — bf16 activations, the same stored experts read as exact bf16, fp32 sums × the global scale); SwiGLU clamped at 10; combine `bf16(Σ_k w_k · y_k)` of the bf16 `y_k` as one fp32 FMA chain in expert-id order; P1200 reads the scales compressed |
 | MTP experts (layer 45), vision MLP and merger | NVFP4 (plain E4M3 scales), W4A16 | `kernels/moe` / `kernels/vision`: bf16 activations, the weights exact in bf16 |
 | MLA latent cache (11 DSA layers + the MTP's) | FP8 `fp8_ds_mla`: 512 e4m3 + 4 fp32 scales a row (Z.ai's Blackwell serving format; the writer bitwise vLLM's) | `kernels/mla`: decode / verify read the rows back exactly and run bf16 Q / P MMAs; prefill runs FP8 Q / P as FlashInfer's `sparse_mla_sm120` (the prefill rule); fp32 softmax and partials |
 | indexer keys and queries | e4m3 with power-of-two scales after the 128-point Hadamard; keys pooled 4 tokens to one | `kernels/indexer`: pooled keys and query rows bit-identical to vLLM's Triton kernels; e4m3 MMA scores with fp32 head weights, exact top-512 pools (higher score, then lower pool), the open tail always kept |
@@ -76,7 +76,8 @@ and its verify records, ~38 MiB.
 - **HTTP front** (`server/app.py`): vLLM-shaped API and errors; requests are queued to the scheduler thread, which
   is the only thread that calls the engine. Image and video requests are fetched and prepared in a 2-thread pool,
   off the event loop.
-- **Chat side** (`server/chat.py`, the common chat front; `server/chat_model.py` and `server/proto/`, GLM's part):
+- **Chat side** (`server/chat.py`, the common chat front; `server/chat_model.py` and `server/proto/`, GLM's part — the
+  common `server/proto/glm47.py`, GLM-5.3's too):
   the chat template rendered with client text marked (so client text never becomes a control token), effort /
   thinking decisions, incremental detokenizing, the reasoning / tool-call parser on token ids. The template is the
   checkpoint's file; its markers are `<think>` / `</think>` and `<tool_call>` name `<arg_key>` k `</arg_key>`
@@ -91,7 +92,8 @@ and its verify records, ~38 MiB.
 ## Scheduler (`server/scheduler.py`)
 
 - Slots (`server.slots`, 1 … 16): each running request holds one; prompts are read in `server.chunk`-row prefill
-  chunks (optionally in `decode_chunk` pieces between decode rounds); prompts read together share a call
+  chunks (while others decode, in `decode_chunk` pieces of 4,096 rows with `decode_rounds` 1 decode round after each;
+  long prompts fewest rows left first, `prefill_shortest` 4); prompts read together share a call
   (`server.prefill_pack`: the fills of several sequences in one step, their last rows in one step that runs each
   sequence's rows on the kernels it gets alone); a prompt's images run through the tower before the chunk that holds
   them.
@@ -101,9 +103,7 @@ and its verify records, ~38 MiB.
   ones the same distribution (acceptance with the request's own sampling, penalties and seed).
 - Forced tokens (thinking budget, loop guard, tool_choice forcing) replace the last token (`spec_last`): that
   sequence's drafts are dropped and its next round verifies none.
-- Verify lengths: every draft made (the base). How many are made is the drafter's: P684 (below). P230 `verify_cost`
-  (off) would verify, for all sequences of a round together, the drafts with the most expected tokens per ms; with the
-  MTP's drawn drafts it shortens only greedy sequences.
+- Verify lengths: every draft made (the base). How many are made is the drafter's: P684 (below).
 - `/metrics` speculative counters (vLLM's names, also per draft position) count the scheduler's rounds; the warm-up
   is not in them.
 
@@ -186,9 +186,9 @@ and its verify records, ~38 MiB.
 | family | what |
 |---|---|
 | `gemm` | MXFP8 and FP8-block linears: one skeleton (decode, mid and prefill tiles, K splits by shape, fused activation quantization, SwiGLU epilogues) × the format's tile load and scales |
-| `moe` | router + top-8, NVFP4 W4A4 experts (decode and mid rows as two persistent launches — the routing, launched before the shared expert, then the experts and the combine: P2609; 128-row prefill tiles P2707), W4A16 for the MTP, compressed scales (P1200), combine in expert-id order |
-| `mla` | absorb (W_UK), sparse attention over the FP8 cache (bf16 Q / P at decode P2017, FP8 Q / P in prefill P2028–P2019, warp-specialized P2016), partial merge, W_UV |
-| `indexer` | head weights, query rotation, LayerNorm + pooling + ring, e4m3 scores, exact top-512 selection (long-context decode P2108–P2112, prefill P2110 / P2113), the two-rank merge (P2111) — the selection kernels from the common `kernels/idxsel` |
+| `moe` | router + top-8, NVFP4 experts (W4A4 for prompt rows, W4A16 for decode / verify rows: P4004; decode and mid rows as two persistent launches — the routing, launched before the shared expert, then the experts and the combine: P2609; 128-row prefill tiles P2707), W4A16 for the MTP, compressed scales (P1200), combine in expert-id order — the decode tail and plan, the prefill routing and plan and the router from the common `kernels/moe_common/glm.cuh` (shared with GLM-5.3) |
+| `mla` | absorb (W_UK), sparse attention over the FP8 cache (bf16 Q / P at decode P2017, FP8 Q / P in prefill P2018–P2019; the other form a kind by P2035 / P2036, off), partial merge, W_UV |
+| `indexer` | head weights, query rotation, LayerNorm + pooling + ring, e4m3 scores, exact top-512 selection (long-context decode P2108–P2112, prefill P2110 / P2113), the two-rank merge (P2111) — the selection kernels, the e4m3 score kernels and the head weights from the common `kernels/idxsel` (`score.cuh`, shared with GLM-5.3) |
 | `kda` | the KDA core: decode / verify recurrence with records, the chunked prefill core (warp-specialized P2500 / P2502), snapshots |
 | `mhc` | the mHC boundary (post + pre fused, Sinkhorn), decode and prefill kinds (P2407 / P2408) |
 | `vision` | the tower's W4A16 and bf16 GEMM epilogues, bidirectional varlen attention, q / k norms and 2-D RoPE, the merger |

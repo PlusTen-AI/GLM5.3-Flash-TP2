@@ -72,10 +72,6 @@ void rms_pair(const bf16* x, long ldx, int M, int na, const bf16* wa, bf16* ya, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-void rms_rows(const bf16* x, long ldx, int M, int n, const bf16* w, bf16* y, long ldy, float eps, cudaStream_t s) {
-  rms_pair(x, ldx, M, n, w, y, ldy, 0, nullptr, nullptr, 8, eps, s);
-}
-
 void embed_half(const bf16* table, int lo, int rows, int H, const int* ids, int M, bf16* e, cudaStream_t s) {
   if (M <= 0) return;
   if (H % 8) qlog::fail("glue", "embed_half: H %d", H);

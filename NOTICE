@@ -15,8 +15,8 @@ This product includes code ported from or written after:
     written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code).
   vLLM (https://github.com/vllm-project/vllm @ 1b9e16f), Apache License 2.0, Copyright the vLLM authors — the indexer's
     kpool Triton kernels (vllm/models/glm5next/nvidia/ops/kpool_compress.py), copied unchanged into
-    engine/tests/test_indexer.py as the test's reference; server/chat.py's reasoning split, tool-call grammar and
-    argument typing are written after its glm47 reasoning and tool parsers (vllm/parser/glm47_moe.py,
+    engine/tests/test_indexer.py as the test's reference; server/proto/glm47.py's reasoning split, tool-call grammar
+    and argument typing are written after its glm47 reasoning and tool parsers (vllm/parser/glm47_moe.py,
     vllm/parser/engine/, vllm/tool_parsers/utils.py).
   smg (https://github.com/smg-project/smg @ f23bf087), Apache License 2.0 — server/media.py ports the image and video
     rules of its llm-multimodal crate, which vLLM's Rust frontend runs for this model: geometry, resize, patch layout
@@ -25,7 +25,7 @@ This product includes code ported from or written after:
     normalization table as its PixelNorm::table_f32 does.
   local-inference-lab/vllm (https://github.com/local-inference-lab/vllm @ 8244d1c4), Apache License 2.0 — the
     csf_32x2_v1 scale decoder (tests/quantization/csf_fixtures.py), ported to tools/ref/glm53f_load.py
-    (csf_decode_loop) to cross-check the engine's own decoder (engine/src/model/csf.cc).
+    (csf_decode, vectorised in the same stream order), which the reference forward uses for the experts' scales.
 
 The model's math (docs/model.md) and the reference forwards (tools/ref/glm53f_ref.py, tools/ref/glm53f_vision_ref.py)
 are written from vLLM @ 1b9e16f (vllm/models/glm5next, vllm/model_executor/layers/mhc.py,

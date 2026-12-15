@@ -19,11 +19,12 @@
 // (no DCP). Inside the attention (the reference's kernel is TRTLLM-Gen, not in the tree): scores fp32, scaled into
 // base 2 (s·(log2 e / 16), one fp32 constant), online softmax with exp2 (ex2.approx.ftz), fp32 max / sum of the
 // unrounded p, P rounded to bf16 for the P·V MMA, fp32 sums, o / l → bf16 — the standard flash form. KV cache:
-// upstream's fp8_ds_mla rows (MlaCache, decided 11-30). On an fp8 cache the default (decided 11-30) is upstream's attention
-// math on GB10 — FlashInfer 0.7.4 sparse_mla_sm120 GLM53_NOPE: Q per (head, 128 dims) and P per (head, 128-dim V
-// chunk, 64-key block) quantized to e4m3 inside the kernel, Q·K and P·V on e4m3 MMAs (mla.cu "FP8 Q and P");
-// Default since 11-30: bf16 Q / P (the cache read back exactly, bf16 MMAs); G53_MLA_QP_FP8=1 = upstream's FP8 Q / P in
-// both kinds, =pf in prefill chunks only (FP8 kPrefill rule below). Position split (decided 11-30):
+// upstream's fp8_ds_mla rows (MlaCache, decided 11-30). On an fp8 cache the default (11-30 session 2) is by the step
+// kind: prefill chunks run upstream's attention math on GB10 — FlashInfer 0.7.4 sparse_mla_sm120 GLM53_NOPE: Q per
+// (head, 128 dims) and P per (head, 128-dim V chunk, 64-key block) quantized to e4m3 inside the kernel, Q·K and P·V on
+// e4m3 MMAs (the FP8 kPrefill rule below, p631_q8pf.cuh); decode / verify run bf16 Q / P (the cache read back exactly,
+// bf16 MMAs). Patches, off: P2035 mla_dec_qp8 = FP8 Q / P in decode / verify too (mla.cu "FP8 Q and P"), P2036
+// mla_pf_qp16 = bf16 Q / P in prefill too (mla.cu qp_bf16). Position split (decided 11-30):
 // each rank attends all 64 heads over the selected tokens it owns → partial (o / l, lse) → the model exchanges
 // heads → mla_merge (exact, fp32) → W_UV.
 //

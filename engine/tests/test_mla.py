@@ -4,7 +4,7 @@ position split: partial + lse per rank) → merge → W_UV.
 
   python3 engine/tests/test_mla.py build      compile the binding only (no GPU work)
   python3 engine/tests/test_mla.py check      once each: the fp8 store vs a torch emulation of upstream's
-                                              concat_and_cache_ds_mla (bitwise); the FP8 Q / P attention (G53_MLA_QP_FP8=1, set for this test) vs
+                                              concat_and_cache_ds_mla (bitwise); the FP8 Q / P attention (P2035 on, P2036 off: set for this test) vs
                                               a torch emulation of upstream's FlashInfer 0.7.4 GLM53_NOPE math; the
                                               bf16 Q / P path (the engine default since 11-30) == the same kernels on a bf16
                                               cache of the dequantized rows (bitwise); two-rank split + merge vs full
@@ -21,7 +21,6 @@ Floor (tools/floor.py's model and constants): max(bytes / 273 GB/s, FLOPs / 90 T
 rows the step's lists touch on this rank × 528 B. Timed calls are L2-cold (a 256 MiB read before each), median of 9.
 """
 import os
-os.environ["G53_MLA_QP_FP8"] = "1"  # the test starts on the FP8 Q / P path; bf16 cases pop it
 import sys
 
 import torch
@@ -43,7 +42,16 @@ def mod():
     global _m
     if _m is None:
         _m = ext.load("mla", ["src/kernels/mla/mla.cu", "src/model/patches.cc"], log=os.environ.get("G53_EXT_LOG", "/tmp/mla-build.log"))
+        qp_fp8(True, _m)  # the test starts on the FP8 Q / P path (both kinds); bf16 cases switch it
     return _m
+
+
+def qp_fp8(on, m=None):
+    """Q / P in FP8 for both step kinds (P2035 mla_dec_qp8 on, P2036 mla_pf_qp16 off) or bf16 for both (P2035 off,
+    P2036 on) — the old G53_MLA_QP_FP8=1 / =0"""
+    m = m or mod()
+    m.patch("mla_dec_qp8", on)
+    m.patch("mla_pf_qp16", not on)
 
 
 # ---- the fp8_ds_mla row (upstream csrc/cache_kernels.cu concat_and_cache_ds_mla, NoPE) ------------------------------
@@ -267,15 +275,15 @@ def check():
         c = Case(M, ctx, nseq, g, block)
         ql = absorb(c.q, kvb64, kind)
         kv_deq = fp8_rows_deq(c.kv8)
-        # 1. FP8 Q / P (G53_MLA_QP_FP8=1) vs the torch emulation of upstream's math; vs fp32 exact (for scale)
+        # 1. FP8 Q / P (P2035 on) vs the torch emulation of upstream's math; vs fp32 exact (for scale)
         o8, o328 = attn(ql, c.list, c.slot, c.kv8, c.tf, 1, 0, kind, ws, poison=True)
         e_emu = rel(o328, emu_q8(ql, c))
         e_ref = rel(o328, ref_attn(ql, c, kv_deq))
         # the bf16 Q / P path (engine default): fp8 cache == bf16 cache of the dequantized rows (bitwise)
         kv16 = kv_deq.to(BF).contiguous().view(torch.uint8).view(-1, RB16)
-        os.environ["G53_MLA_QP_FP8"] = "0"
+        qp_fp8(False)
         ob8, ob328 = attn(ql, c.list, c.slot, c.kv8, c.tf, 1, 0, kind, ws, poison=True)
-        os.environ["G53_MLA_QP_FP8"] = "1"
+        qp_fp8(True)
         o16, o3216 = attn(ql, c.list, c.slot, kv16, c.tf, 1, 0, kind, ws, poison=True)
         same = bitwise(ob8, o16) and bitwise(ob328, o3216)
         # 2. split + merge vs full
@@ -381,11 +389,11 @@ def with_patch(name, on, fn):
 
 def bf16_qp(fn):
     """run fn on the bf16 Q / P path (both kinds; the engine's decode default — prefill defaults to FP8 Q / P)"""
-    os.environ["G53_MLA_QP_FP8"] = "0"
+    qp_fp8(False)
     try:
         return fn()
     finally:
-        os.environ["G53_MLA_QP_FP8"] = "1"
+        qp_fp8(True)
 
 
 def emu_q8pf(ql, c, rank, rows_idx=None):
@@ -511,7 +519,7 @@ def check2():
         print(f"[mla] P2016 prefill 4096 rows @{ctx >> 10}K == base (both ranks{', and as 1000 + 3096' if ctx == 131072 else ''}; "
               f"bitwise, poisoned): {'OK' if same else 'FAIL'}")
         del c
-    # P2028: FP8 Q / P prefill (G53_MLA_QP_FP8=1) vs its torch emulation per rank; merged vs fp32 exact (scale)
+    # P2028: FP8 Q / P prefill (P2036 off) vs its torch emulation per rank; merged vs fp32 exact (scale)
     for M, ctx, picks in ((256, 32768, None), (4096, 4096, [0, 1, 2, 63, 255, 256, 257, 511, 1000, 2047, 2048, 4095])):
         c = Case(M, ctx, 1, g, 64)
         ql = absorb(c.q, kvb64, PF)

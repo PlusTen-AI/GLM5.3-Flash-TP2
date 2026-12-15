@@ -37,10 +37,9 @@
 //     restore (its row q − 1 keeps the earlier continuation's next token: draft quality only).
 //   · core/spec's Spec built with ndraft ≥ MtpCfg::ndraft (spec.qs is [slots][Spec::ndraft()][vocab]: the q rows are
 //     written at the round loop's stride — a second, longer drafter beside this one sizes it, patch 3301).
-//   · open (kernels/indexer): IdxCache addresses a slot's pages as slot · slot_pages · kIdxPage, but core/cache's pooled
-//     kinds (P125) give 2 MiB-chunk slot strides, not whole pages (8448 B) — bind() then keeps the drafter's indexer pool
-//     in private memory (a warning; 17 MiB a slot at 1M). A byte slot stride in IdxCache removes it (the target's 11
-//     layers have the same need).
+//   · the indexer pool (kernels/indexer): IdxCache addresses a slot's pages as slot · slot_pages · kIdxPage; core/cache
+//     rounds a pooled paged kind's slot stride to whole pages, so the drafter's pool lives in the KV pool as the
+//     target's 11 layers do (bind() fails on a stride that is not whole pages, as the target's idx_cache).
 // What it gives core/spec: q.drafts (ndraft tokens), q.conf empty (no confidence head); for temp > 0 the drafts are
 // drawn from the draft logits with the sequence's own temp / top_k / top_p / min_p (sample_rows, seed q.seed, counter =
 // position | nonce << 32 — a per-slot draw count ≥ 1, so no draft reuses a target draw's or an earlier round's
@@ -57,7 +56,8 @@
 // (32 a rank); o_proj in-split → all-reduce; experts + shared expert intermediate halved → one all-reduce; embed vocab
 // half → all-reduce (exact); lm_head vocab half → the fp32 rows all-gathered. Indexer pools split by position (64-pool
 // pages alternate, kernels/indexer) + candidate all-gather + idx_merge, as the target's layers. The latent cache is
-// replicated (MQA rows on both ranks, 1 KiB a token a rank).
+// split by position as the target's (fp8_ds_mla rows, 528 B; a 256-token page on rank (t >> 8) & 1): all 64 heads over
+// this rank's tokens, the partials exchanged and merged (mla_merge).
 // Collectives per draft call (both ranks in the same order): step 0 — embed AR, [u AG], [indexer candidates AG], o AR,
 // MoE AR, logits AG; each chained draft — embed AR, [u AG], o AR, MoE AR, logits AG ([…]: eh_split / long context).
 //

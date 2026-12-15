@@ -1,5 +1,6 @@
-// p631_q8pf.cuh — kPrefill attention with FP8 Q and P (G53_MLA_QP_FP8=1: upstream FlashInfer 0.7.4 sparse_mla_sm120
-// GLM53_NOPE math, mla.cu "FP8 Q and P"), the prefill rule for that form (11-30 session 2; not k_q8's chunk bits):
+// p631_q8pf.cuh — kPrefill attention with FP8 Q and P (upstream FlashInfer 0.7.4 sparse_mla_sm120 GLM53_NOPE math,
+// mla.cu "FP8 Q and P"; the prefill default on an fp8 cache, off with P2036 mla_pf_qp16), the prefill rule for that
+// form (11-30 session 2; not k_q8's chunk bits):
 //   a row's valid entries (this rank's tokens, list order) in blocks of 64 keys from the first — ONE online softmax
 //   over the row (no 128-entry chunks, no fold): per block w = 2^(s2 − m'), m' = max(m, max_block s2) (padding keys:
 //   s2 = −inf → w = 0; their rows the zero row); per head and V chunk c: sc = max(max_key w·s_k,c, 1e-10) / 448,

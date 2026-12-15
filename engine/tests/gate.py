@@ -56,6 +56,16 @@ E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldfl
 say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s")
 E.init(iface.cfg(a.model, a.table, a.rank, 2, a.head_ip, a.port, 1, 4096, 256, 64))  # (the target alone: no drafter)
 say(f"[gate] loaded · {time.time() - t0:.0f} s")
+# the dump's expert form of the decode passes must be the engine's (P4004 moe_dec_a16: W4A16 decode rows); a dump
+# without the key is W4A4 (glm53f_ref.py before experts_decode was recorded)
+want = "a16" if E.patch_on("moe_dec_a16") else "a4"
+have = meta.get("experts_decode", "a4")
+if have != want:
+    E.close()
+    raise SystemExit(f"[gate] the dump's decode experts are {have}, the engine's {want} (P4004 moe_dec_a16 "
+                     f"{'on' if want == 'a16' else 'off'}): dump with glm53f_ref.py --experts-decode {want}, or run "
+                     f"with G53_PATCHES={'-' if want == 'a16' else '+'}moe_dec_a16")
+say(f"[gate] decode experts {want}: dump and engine alike")
 
 
 def rel(x, y):
@@ -71,7 +81,8 @@ def logit_stats(lg, ref):
 
 
 SIDES = ("attn", "ffn")
-lines, summary = [], {"passes": []}
+lines, summary = [], {"passes": [], "experts_decode": want}
+tp0 = lg0 = None  # pass 0's taps (when it is compared layer by layer) and logits: the noise reference below
 E.reset(0)
 toks = []
 for p in range(NP):
@@ -93,11 +104,12 @@ for p in range(NP):
     if R0:
         ln = [f"pass {p:02d} ({len(step_ids)} rows, {'prefill' if p == 0 else 'decode'}, {dt * 1e3:.0f} ms): token "
               f"{tk} vs reference {gen[p]} {'same' if tk == gen[p] else 'DIFFERENT'}"]
+        if p == 0:
+            lg0 = lg.clone()
         if layered:
             tp = E.taps()
             if p == 0:
                 tp0 = {k: v[-1].clone() for k, v in tp.items()}  # the last prompt row (the noise reference below)
-                lg0 = lg.clone()
             if "embed" in tp:
                 r, m = rel(tp["embed"], D["embed"])
                 ln.append(f"  embed            rel {r:.2e}  max {m:.3g}")
@@ -150,8 +162,9 @@ if R0:
     D = load_file(os.path.join(a.ref, meta["passes"][0]), device="cuda")
     tpD = E.taps()
     ln = [f"noise reference — the prompt through {T} decode steps (engine decode) vs the prefill step (engine prefill), "
-          f"both vs the reference prefill; last prompt row per layer, rel L2:"]
-    for L in range(LAYERS):
+          f"both vs the reference prefill; last prompt row per layer, rel L2" +
+          (":" if tp0 is not None else ": (pass 0 not compared layer by layer — --layers-passes: logits only)")]
+    for L in range(LAYERS if tp0 is not None else 0):
         parts = []
         for sd in SIDES:
             for k in ("in", "out"):

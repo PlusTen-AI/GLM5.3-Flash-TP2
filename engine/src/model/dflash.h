@@ -50,7 +50,7 @@
 
 namespace glm53f {
 
-constexpr int kDflMaxDraft = 15;  // drafts a round at most (a sequence verifies ≤ 16 rows)
+constexpr int kDflMaxDraft = 12;  // drafts a round at most: a sequence verifies ≤ 13 rows (model.h kMaxSeqRows)
 constexpr int kDflBlock = 8;      // the checkpoint's block_size (official: 7 drafts)
 constexpr int kDflMask = 154856;  // dflash_config.mask_token_id
 constexpr int kDflAux = 5;        // aux rows a target row ([5][4096] bf16)

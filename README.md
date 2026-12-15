@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.23** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.24** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -203,11 +203,14 @@ Decode depends on how predictable the text is (accepted = drafts the model kept)
 | 512K | 161.3 s | 3,251 |
 | 995K | **326.4 s** | **3,048** |
 
-- A prompt is read in 8,192-row chunks (2.3 s each at the start of a prompt), one chunk a step. Prompts that arrive
-  together take turns, one chunk each (the one served longest ago first), so their first tokens come close together
-  (four 128K prompts at once: 138–154 s each on 1.5.14), and the others whose rest fits in the chunk are read in the
-  same call (`server.prefill_pack`: their fills in one call, their last rows in one step, each prompt's bits as alone);
-  requests that are decoding run a round between chunks.
+- A prompt is read in 8,192-row chunks (2.3 s each at the start of a prompt), one chunk a step. Long prompts that
+  arrive together are read fewest rows left first, one that has waited while 4 chunks of the others' rows were read
+  going first (`server.prefill_shortest`, since 1.5.24; before, they took turns, one chunk each: four 128K prompts at
+  once 138–154 s each on 1.5.14), and the others whose rest fits in the chunk are read in the same call
+  (`server.prefill_pack`: their fills in one call, their last rows in one step, each prompt's bits as alone). On an
+  idle server a new prompt's first read waits until 40 ms after it came, so a burst shares one call
+  (`server.prefill_gather_idle_ms`). While requests decode, a prompt is read in 4,096-row pieces with a decode round
+  after each (`server.decode_chunk`).
 - A conversation that continues at 995K tokens (+6,474 new tokens, 99% reused) gets its first token in 4.3 s (1.2.0).
 - The same prompt sent again gets its first token in ~0.05 s (only its last row runs again).
 
@@ -308,8 +311,11 @@ over 3,366 B a node)
 | FP4-Local | 10.1 GiB | **~3.2M** | **3** |
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
-  running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
-  `finish_reason: length` only when the pool is full. A prompt no pool could hold gets a 400.
+  running requests' reservations; otherwise it waits. A longer reply takes more as it goes; when the pool is full it
+  pauses until room frees, and when no running reply can go on, the request placed last is preempted — its caches
+  given back, read again from its prompt and reply so far when room frees, its stream going on with the same tokens
+  (`server.pool_full = "preempt"`); only a reply running alone ends with `finish_reason: length`. A prompt no pool
+  could hold gets a 400.
 - **Prefix checkpoints**: before every prompt's last row, at the start of its last message, 1,024 tokens before its end
   and every 8,192 prefill tokens the state that cannot step back (the 34 KDA layers' recurrent state and short-conv
   history, the indexer's ring of the last raw keys: ~70 MiB a node) is kept in the pool — 128 checkpoints all slots
@@ -336,10 +342,13 @@ defaults; put only what differs in `serve.local.toml` ([serve.local.toml.example
 | `server.served_name` | `zai-org/GLM-5.3-Flash` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time (1 … 16) |
 | `server.context`, `server.max_tokens` | `1048576`, `131072` | Tokens a request at most; reply tokens of a request that sends no `max_tokens` |
-| `server.decode_chunk` | `0` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt) |
+| `server.decode_chunk`, `server.decode_rounds` | `4096`, `1` | Prompt rows a prefill step reads while others decode (0 = the whole chunk; ≥ 512: smoother streams, slower prompt), and the decode rounds between two such steps |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `10`, `0` | Memory kept free on each node; a cap on the pool (0 = all the room) |
 | `server.checkpoints`, `server.checkpoint_every` | `128`, `8192` | Prefix checkpoints all slots share (least recently used go first), and how often a prefill takes one at a chunk end |
 | `server.prefill_pack` | `true` | Prompts being read together share prefill calls: their fills in one call, their last rows in one step; each prompt's bits as alone |
+| `server.prefill_gather_idle_ms` | `40` | On an idle server a new prompt's first read waits this long after it came, so a burst shares one call (0 = off) |
+| `server.prefill_shortest` | `4` | Long prompts read fewest rows left first; one that has waited this many chunks of others' rows goes first (0 = they take turns) |
+| `server.pool_full` | `preempt` | A reply that finds the pool full pauses, and the request placed last is preempted and read again (`end`: the reply ends with `length`) |
 | `decode.draft` | `true` | Speculative decoding with the checkpoint's MTP layer and the block drafter (`false`: plain decoding, no drafter loaded) |
 | `decode.copy`, `copy_rows`, `copy_match` | `true`, `13`, `8` | Copy drafts for a request decoding alone; `copy_rows` 2 … 13 (the rows of one request a verify step can take back; more is refused at the start) |
 | `decode.copy_shared` | `true` | Copy drafts in rounds of several requests too: a copying request's copy, at most min(12, the logit rows / the round's requests − 1) tokens, beside the others' drafts (`false`: copies only while one request decodes) |
@@ -398,7 +407,7 @@ no cap beyond those limits).
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 87 numbered patches, one line each, 81 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 88 numbered patches, one line each, 81 on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order (the FP8 Q / P attention, the
@@ -409,7 +418,7 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | Patches | What they do |
 | --- | --- |
 | 1–168 | The common layer: two-rail RDMA all-reduce, all-gathers, the small-call path and copy-engine staging, prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, block verification, the KV pool, prefix checkpoints, copy drafts |
-| 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), verify lengths by cost, prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
+| 201–383, 530–531 | Step CUDA graphs (cut in parts, more of them cached), prefill lanes and sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 16 sequences a step |
 | 670–684, 809 | Grouped small projections, side chains, the MoE reduce-scatter by lane; the drafts of a round by a stopping rule, for requests at temperature 0 too (809; their tokens unchanged) |
 | 708–709 | The RDMA transport's call count kept through CUDA-graph replays: prefill all-reduces keep the copy-engine path after the first decode graph; the ring's bulk calls (709, off: two nodes) |
 | 750–753 | Decode side streams; the MTP graph in two parts and its L2 prefetch |
@@ -418,16 +427,17 @@ with its earlier number (was P…). P2113 `idx_pf_hist` still takes its earlier 
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
 | 1014–1017, 1101 | FP8-block and MXFP8 prefill GEMM tiles and main loops, the shared expert's SwiGLU quantization inside the decode GEMM, the attention merge writing the output projection's quantized input |
 | 1200 | MoE W4A4: the compressed block scales read in the kernels |
-| 2015–2019, 2034 | Sparse attention: the absorbed query of all heads in prefill, warp-specialized prefill and decode kernels over the FP8 cache, the FP8 Q / P prefill producer; the bf16 prompt attention without bulk copies |
+| 2015–2019, 2034–2036 | Sparse attention: the absorbed query of all heads in prefill, warp-specialized prefill and decode kernels over the FP8 cache, the FP8 Q / P prefill producer; the bf16 prompt attention without bulk copies; the other Q / P form of each kind, for tests and comparisons (2035 FP8 in decode, 2036 bf16 in prefill; off) |
 | 2108–2113, 2122 | Indexer: long-context decode scores and selection, prefill selection in one pass, the two-rank merge; the long-context decode pass without bulk copies |
 | 2407–2409, 2417 | mHC: the prefill boundary, the decode rows launched early; every schedule without bulk copies (with 2034 and 2122: CUDA's per-thread stack stays small, 1.0 GiB a node) |
 | 2500, 2502 | The KDA prefill core, warp-specialized |
 | 2602, 2609, 2707–2708 | MoE W4A4: the prefill router with the activation quantization fused, the decode routing launched before the shared expert (2609), 128-row prefill tiles, grouped down inputs |
 | 3000–3001 | MTP drafting: PDL, q rows on a side stream |
 | 3300–3303, 3309–3310 | The DFlash2 block drafter: NVFP4 copies of its layers (3300), loaded beside the MTP (3301), the drafter of a request chosen from its own rounds (3302) for every reply, greedy or sampled (3309), one drafter for a round of several requests by the whole round's tokens a millisecond, each request's drafts cut by its drafter's stopping rule (3310); the block's verify rows by the stopping rule (3303) |
-| 4000–4001, 4004, 4006 | One gather a DSA layer, decode PDL of the glue kernels; the decoder experts W4A16 for every row that is not a prompt row, as NVIDIA's serving recipe for this checkpoint (4004: higher activation precision than the label's A4 at the same speed, checked by the reference gate); a prompt chunk without its last row's logits, which nothing reads (4006) |
+| 4000–4001, 4004, 4006 | One gather a DSA layer, decode PDL of the glue kernels; the decoder experts W4A16 for every row that is not a prompt row, as NVIDIA's serving recipe for this checkpoint (4004: higher activation precision than the label's A4, checked by the reference gate; a verify step of one sequence as fast as with A4, of four 10–14 % slower); a prompt chunk without its last row's logits, which nothing reads (4006) |
 
-Off by default (measured, not faster here, or a part not in use): 133, 230, 709, 750, 772, 773.
+Off by default (measured, not faster here, a part not in use, or a numeric form for tests): 133, 709, 750, 772, 773,
+2035, 2036.
 
 ## Layout
 
@@ -438,9 +448,10 @@ Off by default (measured, not faster here, or a part not in use): 133, 230, 709,
 - `engine/tests` — the gate, patch_check and the kernel tests (development).
 - `server` — the HTTP front, the scheduler (draft and copy rounds, prefix checkpoints, admission by the pool), the
   command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `chat.py` (the chat
-  front: efforts, detokenizing, the parser frame), `model.py` and `chat_model.py` (the model's server hooks; GLM's
-  reasoning / tool-call parser on token ids, tool argument typing), `media.py` (images and video), `proto/` (the chat
-  template, its renderer with client text marked, the span tokenizer).
+  front: efforts, detokenizing, the parser frame), `model.py` and `chat_model.py` (the model's server hooks),
+  `media.py` (images and video), `proto/` (the chat template, its renderer with client text marked, the span
+  tokenizer, and `glm47.py`: GLM's markers, efforts and reasoning / tool-call parser on token ids with tool argument
+  typing, shared with the GLM-5.3 engine).
 - `docker/Dockerfile` — the image; `tools/tensor_table.py` — the checkpoint's placement over the two ranks;
   `tools/ref/` — the reference forwards (text and vision).
 - `docs/model.md` — the model's math; `docs/design.md` — how the engine computes it; `docs/iface.md` — the engine

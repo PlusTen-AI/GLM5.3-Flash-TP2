@@ -11,19 +11,13 @@
 #include "model/csf.h"
 #include "model/layer.h"
 #include "model/patches.h"
+#include "model/util.h"  // f2bf
 
 namespace glm53f {
 
 namespace {
 const std::string P = "model.language_model.";
 
-uint16_t f2bf(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t((u >> 16) | 0x40);
-  u += 0x7fff + ((u >> 16) & 1);
-  return uint16_t(u >> 16);
-}
 template <class T>
 T* dev_copy(const void* h, size_t bytes) {
   void* d = nullptr;

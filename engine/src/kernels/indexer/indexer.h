@@ -41,11 +41,13 @@
 // list is ascending. Upstream's short-sequence shortcut (seq ≤ 2048 tokens: every token) gives the same lists.
 // Position split: pool g lives on rank (g >> 6) % nrank at local index ((g >> 6) / nrank) · 64 + (g & 63) (64-pool
 // pages = 256 tokens alternate); nrank = 1: one rank holds everything. The ring is replicated (both ranks keep it).
-// Variants (patches.def 640–643, same lists): P2108 decode-kind score tiles with staged queries and P2109 the decode-kind
+// Variants (patches.def 2108–2111, same lists): P2108 decode-kind score tiles with staged queries and P2109 the decode-kind
 // selection from order keys (both at ≥ 12288 local pools), P2110 the sampled path scoring no pool twice, P2111 the 2-rank
 // merge above 64 rows; P2112 P2109's first-level counts taken in the score pass, P2113 the sampled path's T0 / candidate
-// selection by P2109's prefix levels (patches.def 645–646); the selection kernels (dense path, P2109 / P2112 k_dsel, P2111,
-// P2113, the merge) are the common kernels/idxsel's with IdxRule;
+// selection by P2109's prefix levels (patches.def 2112–2113), P2122 the P2112 score pass without bulk copies; the
+// selection kernels (dense path, P2109 / P2112 k_dsel, P2111, P2113, the merge) are the common kernels/idxsel's with
+// IdxRule, and so are the score kernels (kernels/idxsel/score.cuh: k_score, P2108, P2112 with P2122 — one
+// implementation with GLM-5.3's) and the head-weight GEMV (score.cuh k_hw / k_hw_dec at hidden 4096);
 // P380 (dec_pdl) launches every kernel here as a programmatic dependent at M ≤ 64.
 // Byte order: q8 rows and pooled keys are stored in MMA order — byte P = 32t + 8kk + 4h + i holds dim
 // D = 32kk + 16h + 2t + {0,1,8,9}[i] — so one 32-byte load a lane feeds the 4 k-steps with b12x's dim blocks.

@@ -1,22 +1,26 @@
-// p640_score.cuh — P2108 idx_score_sq: k_score for decode-kind steps at long context (indexer.cu gates it: ≥ 12288
-// local pools) — a tile of ≤ 16 rows of one sequence with its e4m3 query fragments and head weights staged in shared
-// memory once (cp.async), the CTA's pools in rounds of 256 (8 warps × 32) with about one wave of CTAs, the next round's
-// keys bulk-prefetched into L2 — instead of 64-row tiles of one 256-pool round each. Included by indexer.cu inside its
-// anonymous namespace (k_score's helpers in scope).
+// p640_score.cuh — P2108 idx_score_sq: k_score for decode-kind steps at long context (the model gates it: GLM-5.3-Flash
+// and GLM-5.3 from 12288 local entries) — a tile of ≤ 16 rows of one sequence with its e4m3 query fragments and head
+// weights staged in shared memory once (cp.async), the CTA's entries in rounds of 256 (8 warps × 32) with about one wave
+// of CTAs, the next round's keys bulk-prefetched into L2 — instead of 64-row tiles of one 256-entry round each.
+// Included by score.cuh (k_score's helpers in scope). From GLM-5.3-Flash's P2108 ("pools" there, single tokens in
+// GLM-5.3: one entry of the local index either way, 64-entry blocks of 8448 B).
 //
-// Same operands, same chains, same bits as k_score: per (row, pool) the 4-step e4m3 MMA chain over the b12x dim blocks
+// Same operands, same chains, same bits as k_score: per (row, entry) the 4-step e4m3 MMA chain over the b12x dim blocks
 // from 0, the same w·relu terms, the same transposed head-sum tree and (T0 + T1) · s — only where the query fragments
 // come from (shared memory, 16-byte chunk c of head h at (c ^ (h & 1)) · 16: conflict-free fragment loads) and how
-// the pools are spread over CTAs change. Measured 11-30 (tests/test_indexer.py --time, one GPU): mid 64 rows (4 × 16)
-// @1M score 0.559 ms (base ~0.67, 2× its MMA floor); M 1 @1M 0.144 (base 0.136: both bound by plain loads at
-// ~120 GB/s); 64-row prefill tiles of this form were ~10 % slower than k_score (not kept).
+// the entries are spread over CTAs change. Measured 11-30 (GLM-5.3-Flash tests/test_indexer.py --time, one GPU): mid
+// 64 rows (4 × 16) @1M score 0.559 ms (base ~0.67, 2× its MMA floor); M 1 @1M 0.144 (base 0.136: both bound by plain
+// loads at ~120 GB/s); 64-row prefill tiles of this form were ~10 % slower than k_score (not kept).
 #pragma once
 
+namespace PLUS_NS {
+namespace idxsel {
+namespace {
 namespace p640 {
 
-constexpr int kW = 8, kNT = 32 * kW, kRound = 32 * kW;          // 256 pools a round (warp w: 32 of them)
-constexpr int kQRow = kIdxHeads * kIdxDim;                      // 4096 B of e4m3 query a row
-constexpr int kStage = kQRow + kIdxHeads * 4;                   // + 128 B of head weights: 4224 B a staged row
+constexpr int kW = 8, kNT = 32 * kW, kRound = 32 * kW;          // 256 entries a round (warp w: 32 of them)
+constexpr int kQRow = kKeyHeads * kKeyDim;                      // 4096 B of e4m3 query a row
+constexpr int kStage = kQRow + kKeyHeads * 4;                   // + 128 B of head weights: 4224 B a staged row
 constexpr int kTR = 16;                                         // tile rows (all staged)
 constexpr size_t kSmem = size_t(kTR) * kStage;                  // 67584
 
@@ -38,23 +42,23 @@ __device__ __forceinline__ void stage(uint8_t* buf, const uint8_t* __restrict__ 
     uint8_t* dst = buf + rr * kStage;
     if (ch < 256) {
       const int h = ch >> 3, k = ch & 7;
-      cp16(dst + h * 128 + ((k ^ (h & 1)) << 4), q8 + (size_t(row0 + rr) * kIdxHeads + h) * kIdxDim + (k << 4));
+      cp16(dst + h * 128 + ((k ^ (h & 1)) << 4), q8 + (size_t(row0 + rr) * kKeyHeads + h) * kKeyDim + (k << 4));
     } else {
       const int k = ch - 256;
-      cp16(dst + kQRow + (k << 4), wq + size_t(row0 + rr) * kIdxHeads + (k << 2));
+      cp16(dst + kQRow + (k << 4), wq + size_t(row0 + rr) * kKeyHeads + (k << 2));
     }
   }
 }
 
-template <int kMode, bool PDL = false>
+template <class R, int kMode, bool PDL = false>
 __global__ void __launch_bounds__(kNT, 2) k_sq(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
-                                               const IdxSeq* __restrict__ seqs, int B, int r0, int nrows, IdxCache c,
-                                               int st, int ppc, float* __restrict__ L, uint32_t* __restrict__ Lk,
-                                               int ldl, const uint64_t* __restrict__ T0, int* __restrict__ cnt,
+                                               const Seq* __restrict__ seqs, int B, int r0, int nrows, Keys c, int st,
+                                               int ppc, float* __restrict__ L, uint32_t* __restrict__ Lk, int ldl,
+                                               const uint64_t* __restrict__ T0, int* __restrict__ cnt,
                                                uint32_t* __restrict__ ck, int* __restrict__ cg, long cand_ld) {
   extern __shared__ __align__(16) uint8_t sm[];
   __shared__ int sul[kTR];
-  pdl_enter<PDL>();
+  enter<PDL>();
   int t = blockIdx.y, si = -1, tr0 = 0, tn = 0;
   for (int i = 0; i < B; i++) {
     const int a = max(seqs[i].row0, r0), b = min(seqs[i].row0 + seqs[i].n, r0 + nrows);
@@ -66,14 +70,14 @@ __global__ void __launch_bounds__(kNT, 2) k_sq(const uint8_t* __restrict__ q8, c
     t -= nt;
   }
   if (si < 0) return;  // CTA-uniform
-  const IdxSeq q = seqs[si];
+  const Seq q = seqs[si];
   auto bound = [&](int ul) { return kMode == 1 ? sample_count(ul, st) : ul; };
   auto map = [&](int i) { return kMode == 1 ? sample_lg(i, st) : i; };
-  const int imax = bound(row_local(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank));
+  const int imax = bound(row_local<R>(q.pos0 + tr0 + tn - 1 - q.row0, c.rank, c.nrank));
   const int ib = blockIdx.x * ppc, ie = min(imax, ib + ppc);
   if (ib >= imax) return;  // CTA-uniform
   const int tid = threadIdx.x;
-  if (tid < tn) sul[tid] = bound(row_local(q.pos0 + tr0 + tid - q.row0, c.rank, c.nrank));
+  if (tid < tn) sul[tid] = bound(row_local<R>(q.pos0 + tr0 + tid - q.row0, c.rank, c.nrank));
   stage(sm, q8, wq, tr0, tn);
   cp_commit();
   cp_wait<0>();
@@ -81,7 +85,7 @@ __global__ void __launch_bounds__(kNT, 2) k_sq(const uint8_t* __restrict__ q8, c
 
   const int w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
   const int odd = t4 & 1, hi = t4 >> 1, sw = g & 1;
-  const uint8_t* base = c.pool + (size_t)q.slot * c.slot_pages * kIdxPage;
+  const uint8_t* base = c.keys + (size_t)q.slot * c.slot_blocks * kKeyBlock;
   const unsigned lt = (1u << lane) - 1;
 
   for (int rb = ib; rb < ie; rb += kRound) {
@@ -99,16 +103,16 @@ __global__ void __launch_bounds__(kNT, 2) k_sq(const uint8_t* __restrict__ q8, c
         uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0, v2 = v0, v3 = v0;
         float sa = 0.f, sb = 0.f;
         if (ia < imax) {
-          const uint8_t* pg = base + (size_t)(la >> 6) * kIdxPage;
-          const uint4* p = reinterpret_cast<const uint4*>(pg + (la & 63) * kIdxKeyBytes + 32 * t4);
+          const uint8_t* pg = base + (size_t)(la >> 6) * kKeyBlock;
+          const uint4* p = reinterpret_cast<const uint4*>(pg + (la & 63) * kKeyBytes + 32 * t4);
           v0 = __ldg(p), v1 = __ldg(p + 1);
-          sa = reinterpret_cast<const float*>(pg + kIdxPagePools * kIdxKeyBytes)[la & 63];
+          sa = reinterpret_cast<const float*>(pg + kBlkEnt * kKeyBytes)[la & 63];
         }
         if (ibb < imax) {
-          const uint8_t* pg = base + (size_t)(lb >> 6) * kIdxPage;
-          const uint4* p = reinterpret_cast<const uint4*>(pg + (lb & 63) * kIdxKeyBytes + 32 * t4);
+          const uint8_t* pg = base + (size_t)(lb >> 6) * kKeyBlock;
+          const uint4* p = reinterpret_cast<const uint4*>(pg + (lb & 63) * kKeyBytes + 32 * t4);
           v2 = __ldg(p), v3 = __ldg(p + 1);
-          sb = reinterpret_cast<const float*>(pg + kIdxPagePools * kIdxKeyBytes)[lb & 63];
+          sb = reinterpret_cast<const float*>(pg + kBlkEnt * kKeyBytes)[lb & 63];
         }
         ka[u][0] = v0.x, ka[u][1] = v0.y, ka[u][2] = v0.z, ka[u][3] = v0.w;
         ka[u][4] = v1.x, ka[u][5] = v1.y, ka[u][6] = v1.z, ka[u][7] = v1.w;
@@ -116,23 +120,22 @@ __global__ void __launch_bounds__(kNT, 2) k_sq(const uint8_t* __restrict__ q8, c
         kb[u][4] = v3.x, kb[u][5] = v3.y, kb[u][6] = v3.z, kb[u][7] = v3.w;
         if (u == hi) {
           sown = odd ? sb : sa;
-          gown = idx_global(odd ? lb : la, c.rank, c.nrank);
+          gown = global<R>(odd ? lb : la, c.rank, c.nrank);
         }
       }
-      // the warp's slice of the next round into L2 (its keys are one 4 KiB run of a page, its scales 128 B)
+      // the warp's slice of the next round into L2 (its keys are one 4 KiB run of a block, its scales 128 B)
       const int nx = i0 + kRound;
       if (lane == 0 && nx < ie) {
         const int ln = map(nx);
-        const uint8_t* pg = base + (size_t)(ln >> 6) * kIdxPage;
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(pg + (ln & 63) * kIdxKeyBytes), "r"(4096)
+        const uint8_t* pg = base + (size_t)(ln >> 6) * kKeyBlock;
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(pg + (ln & 63) * kKeyBytes), "r"(4096)
                      : "memory");
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(pg + kIdxPagePools * kIdxKeyBytes +
-                                                                          (ln & 63) * 4),
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(pg + kBlkEnt * kKeyBytes + (ln & 63) * 4),
                      "r"(128)
                      : "memory");
       }
     }
-    int rs = 0;  // rows ascend in bound: skip those that see none of the warp's pools
+    int rs = 0;  // rows ascend in bound: skip those that see none of the warp's entries
     if (live)
       while (rs < tn && sul[rs] <= i0) rs++;
 
@@ -242,3 +245,6 @@ __global__ void __launch_bounds__(kNT, 2) k_sq(const uint8_t* __restrict__ q8, c
 }
 
 }  // namespace p640
+}  // namespace
+}  // namespace idxsel
+}  // namespace PLUS_NS

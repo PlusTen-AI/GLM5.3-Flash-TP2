@@ -5,8 +5,10 @@
 // mxf4nvf4 fragments, activation quantization); both share the queue, routing, plan and combine. The engine-independent
 // parts live in the common library kernels/moe_common: the queue / ordering / cache-hint primitives (sync.cuh: take,
 // leave, ticket, wait_ge, …), the top-8 argmax rounds (route.cuh topk_strided) and the down tiles' ordered combine
-// chains (chain.cuh chain16, with ChainA4 as this engine's policy); the row-mask plan below stays here (its masks come
-// out of the routing tail / top-k kernel itself).
+// chains (chain.cuh chain16); the parts both GLM MoE kernels have — the decode tail and the row-mask plan (its masks come
+// out of the routing tail / top-k kernel itself), the prefill routing and plan, the router, the ChainA4 combine policy —
+// are moe_common/glm.cuh's, instantiated here with 288 experts, hidden 4096 and this model's routing function
+// (route_row), x quantization (NvQuant) and test timestamps (TsStamp).
 //
 // kDec (M ≤ 128): k_dec<A4>, one persistent launch of resident warps on one integer queue —
 //   router items   (tile of 16 experts, K part of 128, row group of 32): bf16 router fragments × x rows (mma, fp32),
@@ -44,6 +46,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/expert/pair_chain.cuh"
 #include "kernels/moe_common/chain.cuh"
+#include "kernels/moe_common/glm.cuh"   // the GLM MoE kernels' shared part (plan, router, combine policy)
 #include "kernels/moe_common/route.cuh"
 #include "kernels/moe_common/sync.cuh"
 #include "core/log.h"
@@ -54,6 +57,7 @@ namespace glm53f::moe {
 namespace {
 namespace FN = expert::nvfp4;     // format policies (common kernels/expert): W4A16
 namespace F4 = expert::nvfp4a4;   // W4A4
+namespace MG = moe_common::glm;   // the GLM MoE kernels' shared part
 using F = FN::Pairs<kH, kI>;      // this rank's expert blocks in the pair layout
 using CL = F4::cs::Layout<F>;     // P1200: the same in the compressed-scale layout
 static_assert(F::kUpBytes == kUpBytes && F::kDnBytes == kDnBytes && CL::kExpert == 6743040, "expert block layouts");
@@ -83,16 +87,10 @@ constexpr int kTileP = 64;            // prefill rows (pairs) a tile
 constexpr int kThreads = 256;
 constexpr double kPoolFrac = 0.02;    // P1200 escape pool room while packing (fraction of the super-chunks)
 
-struct DecPlan {
-  int ngrp, npair, ndist, pad;
-  int4 grp[kMaxGrpD];      // (expert, first pair, rows, -)
-  int prow[kMaxPairsD];    // row of a pair (pairs by expert id, rows ascending)
-  int rpair[kMaxPairsD];   // [row][combine slot] → pair (combine slots: the row's experts in id order)
-  int ids[kMaxPairsD];     // [row][slot] expert
-  float wts[kMaxPairsD];   // [row][slot] weight (routing slots: argmax rounds)
-  float cw[kMaxPairsD];    // [row][combine slot] weight
-  int eoff[kE];            // first pair of an expert (plan scratch)
-};
+// the decode plan (kernels/moe_common/glm.cuh: the GLM MoE kernels' shared part)
+using DecPlan = moe_common::glm::DecPlanT<kE, kDecMax, kTopK, kGR>;
+static_assert(sizeof(DecPlan::grp) / sizeof(int4) == kMaxGrpD && sizeof(DecPlan::prow) / sizeof(int) == kMaxPairsD,
+              "the plan's groups and pairs");
 struct DecSync {           // all zero between calls
   unsigned queue, exits, taildone, plan_ready;
   unsigned rtile[kRT * kNRG];
@@ -354,6 +352,17 @@ __device__ __forceinline__ void route_row(const float* lrow, const float* bias, 
   for (int i = 0; i < 9; i++) bv[i] = __ldg(bias + 32 * i + lane);
   route_row_b(lrow, bv, lane, id_out, w_out);
 }
+// route_row as the shared kernels' routing function (moe_common/glm.cuh dec_tail, k_pf_topk)
+struct Route {
+  __device__ __forceinline__ void operator()(const float* lrow, const float* bias, int lane, int& id_out,
+                                             float& w_out) const {
+    route_row(lrow, bias, lane, id_out, w_out);
+  }
+};
+// the tests' timestamps of the tail and the plan (DecSync ts: 1 plan ready, 5 tail, 6 / 7 tail item 0 started / routed)
+struct TsStamp {
+  __device__ __forceinline__ void operator()(const DecArgs& a, int k) const { a.S->ts[k] = gtime(); }
+};
 
 // ---- kDec: router item ----------------------------------------------------------------------------------------------
 template <int NB, bool A4, bool X16 = false>
@@ -461,103 +470,7 @@ __device__ void dec_router(const DecArgs& a, int t, int p, int rg, int lane, boo
   }
 }
 
-// ---- kDec: plan (one warp, after every tail item) -------------------------------------------------------------------
-__device__ void dec_plan(const DecArgs& a, int lane) {
-  __threadfence();
-  const int M = a.M, NW = (M + 31) >> 5;
-  DecPlan* P = a.P;
-  unsigned m[9][kDecMax / 32];
-  int cnt[9], sd = 0, sc = 0, sg = 0;
-#pragma unroll
-  for (int i = 0; i < 9; i++) {  // lane owns experts 9·lane … 9·lane + 8 (id order across lanes)
-    const int e = 9 * lane + i;
-    cnt[i] = 0;
-#pragma unroll
-    for (int w = 0; w < kDecMax / 32; w++) {
-      m[i][w] = w < NW ? __ldcg(&a.S->msk[e][w]) : 0u;
-      cnt[i] += __popc(m[i][w]);
-    }
-    sd += cnt[i] > 0;
-    sc += cnt[i];
-    sg += (cnt[i] + kGR - 1) / kGR;
-  }
-  int id = sd, ic = sc, ig = sg;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int xd = __shfl_up_sync(~0u, id, o), xc = __shfl_up_sync(~0u, ic, o), xg = __shfl_up_sync(~0u, ig, o);
-    if (lane >= o) { id += xd; ic += xc; ig += xg; }
-  }
-  int pb = ic - sc, gb = ig - sg;
-#pragma unroll
-  for (int i = 0; i < 9; i++) {
-    const int e = 9 * lane + i;
-    P->eoff[e] = pb;
-    if (cnt[i]) {
-      for (int g = 0; g * kGR < cnt[i]; g++) P->grp[gb + g] = make_int4(e, pb + kGR * g, min(kGR, cnt[i] - kGR * g), 0);
-      int k = pb;
-#pragma unroll
-      for (int w = 0; w < kDecMax / 32; w++)
-        for (unsigned b = m[i][w]; b; b &= b - 1) P->prow[k++] = 32 * w + __ffs(b) - 1;
-    }
-    pb += cnt[i];
-    gb += (cnt[i] + kGR - 1) / kGR;
-  }
-  __syncwarp();
-  for (int idx = lane; idx < M * kTopK; idx += 32) {  // combine slot (the expert's rank by id in the row) → pair
-    const int row = idx / kTopK, e = __ldcg(&P->ids[idx]);
-    int rank = 0, pos = 0;
-#pragma unroll
-    for (int w = 0; w < kDecMax / 32; w++)
-      if (w < (row >> 5)) rank += __popc(__ldcg(&a.S->msk[e][w]));
-    rank += __popc(__ldcg(&a.S->msk[e][row >> 5]) & ((1u << (row & 31)) - 1u));
-#pragma unroll
-    for (int j = 0; j < kTopK; j++) pos += __ldcg(&P->ids[row * kTopK + j]) < e;
-    P->rpair[row * kTopK + pos] = __ldcg(&P->eoff[e]) + rank;
-    P->cw[row * kTopK + pos] = __ldcg(&P->wts[idx]);
-  }
-  __syncwarp();
-#pragma unroll
-  for (int i = 0; i < 9; i++)
-#pragma unroll
-    for (int w = 0; w < kDecMax / 32; w++)
-      if (w < NW) a.S->msk[9 * lane + i][w] = 0u;
-  if (lane == 31) {
-    P->ngrp = ig;
-    P->npair = ic;
-    P->ndist = id;
-  }
-  __threadfence();
-  __syncwarp();
-  if (lane == 0) {
-    a.S->ts[1] = gtime();
-    atomicExch(&a.S->plan_ready, 1u);
-  }
-}
-
-// tail item: rows 4·ti … 4·ti + 3
-__device__ __forceinline__ void dec_tail(const DecArgs& a, int ti, int lane, int ntail) {
-  const int M = a.M, r0 = 4 * ti;
-  wait_ge(&a.S->rgdone[r0 / kRG], kRT, lane);
-  __threadfence();
-  if (ti == 0 && lane == 0) a.S->ts[6] = gtime();
-  for (int row = r0; row < min(r0 + 4, M); row++) {
-    int id;
-    float w;
-    route_row(a.logits + size_t(row) * kE, a.bias, lane, id, w);
-    if (lane < kTopK) {
-      a.P->ids[row * kTopK + lane] = id;
-      a.P->wts[row * kTopK + lane] = w;
-      if (a.ids_out) a.ids_out[row * kTopK + lane] = id;
-      if (a.w_out) a.w_out[row * kTopK + lane] = w;
-      atomicOr(&a.S->msk[id][row >> 5], 1u << (row & 31));
-    }
-  }
-  if (ti == 0 && lane == 0) a.S->ts[7] = gtime();
-  if (ticket(&a.S->taildone, lane) == unsigned(ntail - 1)) {
-    if (lane == 0) a.S->ts[5] = gtime();
-    dec_plan(a, lane);
-  }
-}
+// ---- kDec: tail items and the plan — moe_common/glm.cuh dec_tail / dec_plan (Route, TsStamp) ------------------------
 
 // ---- kDec: gate/up item (row group G, pair i) ----------------------------------------------------------------------
 // ---- kDec: gate/up item (row group G, pair i) ----------------------------------------------------------------------
@@ -778,7 +691,7 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
     } else {
       if (first) pdl_wait();
       if (item < B2) {
-        dec_tail(a, item - NR, lane, NT);
+        MG::dec_tail<kE, kDecMax, kTopK, kGR, kRG, kRT>(a, item - NR, lane, NT, Route{}, TsStamp{});
       } else {
         if (ph == 1) break;  // (the routing alone: the last tail item's warp builds the plan)
         if (ngrp < 0) {
@@ -819,81 +732,6 @@ __global__ void __launch_bounds__(kThreads, 2) k_dec(DecArgs a) {
 }
 
 // ---- kPrefill ---------------------------------------------------------------------------------------------------------
-// top-8 per row (warp per row, route_row), per 64-row block expert row masks
-__global__ void __launch_bounds__(256) k_pf_topk(const float* __restrict__ logits, const float* __restrict__ bias, int M,
-                                                 int* ids, float* wts, unsigned long long* bmsk, int* ids_out,
-                                                 float* w_out) {
-  const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + (threadIdx.x >> 5);
-  if (row >= M) return;
-  int id;
-  float w;
-  route_row(logits + size_t(row) * kE, bias, lane, id, w);
-  if (lane < kTopK) {
-    ids[row * kTopK + lane] = id;
-    wts[row * kTopK + lane] = w;
-    if (ids_out) ids_out[row * kTopK + lane] = id;
-    if (w_out) w_out[row * kTopK + lane] = w;
-    atomicOr(&bmsk[size_t(row >> 6) * kE + id], 1ull << (row & 63));
-  }
-}
-
-// one CTA, thread e = expert e: rows of e in earlier blocks, pairs of e, first pair; tiles of TP pairs (expert order)
-template <int TP>
-__global__ void __launch_bounds__(320) k_pf_scan(const unsigned long long* __restrict__ bmsk, int nblk, int* bbase,
-                                                 int* eoff, int4* tiles, int* meta) {
-  __shared__ int ws[10][3];
-  const int e = threadIdx.x, lane = e & 31, w = e >> 5;
-  int cnt = 0;
-  if (e < kE)
-    for (int b0 = 0; b0 < nblk; b0 += 16) {
-      int c[16];
-#pragma unroll
-      for (int j = 0; j < 16; j++) c[j] = b0 + j < nblk ? __popcll(__ldg(bmsk + size_t(b0 + j) * kE + e)) : 0;
-#pragma unroll
-      for (int j = 0; j < 16; j++)
-        if (b0 + j < nblk) {
-          bbase[(b0 + j) * kE + e] = cnt;
-          cnt += c[j];
-        }
-    }
-  const int nt = (cnt + TP - 1) / TP, used = cnt > 0;
-  int ic = cnt, it = nt, iu = used;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int xc = __shfl_up_sync(~0u, ic, o), xt = __shfl_up_sync(~0u, it, o), xu = __shfl_up_sync(~0u, iu, o);
-    if (lane >= o) { ic += xc; it += xt; iu += xu; }
-  }
-  if (lane == 31) { ws[w][0] = ic; ws[w][1] = it; ws[w][2] = iu; }
-  __syncthreads();
-  int pc = ic - cnt, pt = it - nt;
-  for (int i = 0; i < w; i++) { pc += ws[i][0]; pt += ws[i][1]; }
-  if (e < kE) {
-    eoff[e] = pc;
-    for (int j = 0; j < nt; j++) tiles[pt + j] = make_int4(e, pc + TP * j, min(TP, cnt - TP * j), 0);
-  }
-  if (e == 319) {
-    int tt = 0, uu = 0;
-    for (int i = 0; i < 10; i++) { tt += ws[i][1]; uu += ws[i][2]; }
-    meta[0] = tt;
-    meta[1] = uu;
-  }
-}
-
-__global__ void k_pf_place(const int* __restrict__ ids, const unsigned long long* __restrict__ bmsk,
-                           const int* __restrict__ bbase, const int* __restrict__ eoff, const float* __restrict__ w,
-                           int M, int* prow, int* rpair, int* pslot, float* cw) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= M * kTopK) return;
-  const int row = i / kTopK, e = ids[i], b = row >> 6;
-  const int pair = eoff[e] + bbase[b * kE + e] + __popcll(bmsk[size_t(b) * kE + e] & ((1ull << (row & 63)) - 1ull));
-  int pos = 0;  // combine slot: the expert's rank by id among the row's 8
-#pragma unroll
-  for (int j = 0; j < kTopK; j++) pos += ids[row * kTopK + j] < e;
-  prow[pair] = row;
-  rpair[row * kTopK + pos] = pair;
-  pslot[pair] = pos;
-  cw[row * kTopK + pos] = w[i];
-}
 
 // tiles: CTA (row block bx, tile by) = 8 pairs (256 weight rows) × the tile's ≤ 64 pairs of one expert.
 constexpr int kPfST = 4;                       // stages
@@ -919,106 +757,24 @@ __device__ __forceinline__ void ldsm4(uint32_t (&d)[4], uint32_t addr) {
                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
 }
 
-// router: CTA = 32 rows × all 288 experts, 9 warps × 2 expert tiles × 4 n8; the rows through a 2-stage cp.async ring
-// of 128 k (one part a stage); per part one chain of 8 k-steps from zero, added in part order — the kDec fold.
-constexpr int kPrRows = 32, kPrXS = 272;  // rows a CTA, row stride in a stage (256 B + 16: ldmatrix conflict-free)
-__global__ void __launch_bounds__(288) k_pf_router(const uint4* __restrict__ rt, const bf16* __restrict__ x, int ldx,
-                                                   int M, float* logits) {
-  __shared__ __align__(128) uint8_t sx[2][kPrRows * kPrXS];
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r = lane >> 2, q = lane & 3;
-  const int r0 = kPrRows * blockIdx.x, nrow = min(kPrRows, M - r0);
-  auto load = [&](int c) {  // rows × 128 k of part c: 32 × 16 pieces of 16 B
-    for (int i = tid; i < kPrRows * 16; i += 288) {
-      const int rr = i >> 4, pc = i & 15;
-      const bool ok = rr < nrow;
-      cp16(&sx[c & 1][rr * kPrXS + pc * 16], x + size_t(r0 + (ok ? rr : 0)) * ldx + 128 * c + 8 * pc, ok);
-    }
-  };
-  const uint4* A0 = rt + size_t(2 * warp) * (kH / 16) * 32 + lane;
-  const uint4* A1 = A0 + size_t(kH / 16) * 32;
-  float tot[2][4][4] = {};
-  load(0);
-  cp_commit();
-  // lane's ldmatrix row: n8 pair (n8 2np + (lane >> 4)), row lane & 7, k half (lane >> 3) & 1
-  const int lr = 8 * (lane >> 4) + (lane & 7), lk = 8 * ((lane >> 3) & 1);
-#pragma unroll 1
-  for (int c = 0; c < kRP; c++) {
-    if (c + 1 < kRP) load(c + 1);
-    cp_commit();
-    cp_wait<1>();
-    __syncthreads();
-    float acc[2][4][4] = {};
-    const uint32_t sb = smem_u32(&sx[c & 1][0]);
-#pragma unroll
-    for (int j = 0; j < kRKS; j++) {
-      const int ks = c * kRKS + j;
-      const uint4 a0 = __ldg(A0 + ks * 32), a1 = __ldg(A1 + ks * 32);
-#pragma unroll
-      for (int np = 0; np < 2; np++) {
-        uint32_t b[4];  // n8 2np: (k lo, k hi), n8 2np+1: (k lo, k hi)
-        ldsm4(b, sb + uint32_t((16 * np + lr) * kPrXS + (16 * j + lk) * 2));
-#pragma unroll
-        for (int h = 0; h < 2; h++) {
-          mma(acc[0][2 * np + h], a0.x, a0.y, a0.z, a0.w, b[2 * h], b[2 * h + 1]);
-          mma(acc[1][2 * np + h], a1.x, a1.y, a1.z, a1.w, b[2 * h], b[2 * h + 1]);
-        }
-      }
-    }
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int n = 0; n < 4; n++)
-#pragma unroll
-        for (int i = 0; i < 4; i++) tot[t][n][i] = __fadd_rn(tot[t][n][i], acc[t][n][i]);
-    __syncthreads();  // the stage is refilled next round
-  }
-#pragma unroll
-  for (int t = 0; t < 2; t++)
-#pragma unroll
-    for (int n = 0; n < 4; n++)
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const int row = 8 * n + 2 * q + (i & 1), e = 16 * (2 * warp + t) + r + 8 * (i >> 1);
-        if (row < nrow) logits[size_t(r0 + row) * kE + e] = tot[t][n][i];
-      }
-}
-
-// P2602: router CTA = 64 rows (18 warps: 9 pairs of expert tiles × 2 row halves; the router fragments read by two warps,
-// the second from L1 — half the L2 → SM router traffic of k_pf_router) with the x → NVFP4 quantization of the stage's
-// rows fused in (W4A4: xq != nullptr; one thread a 16-k block, k_pf_xquant's arithmetic) — the same chains, fold and
-// quantization: same bits
-constexpr int kPr2Rows = 64;
-__global__ void __launch_bounds__(576) k_pf_router2(const uint4* __restrict__ rt, const bf16* __restrict__ x, int ldx,
-                                                    int M, float* logits, float gs, float rgs, uint8_t* xq, uint8_t* xs) {
-  extern __shared__ __align__(128) uint8_t sxd[];
-  uint8_t(*sx)[kPr2Rows * kPrXS] = reinterpret_cast<uint8_t(*)[kPr2Rows * kPrXS]>(sxd);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r = lane >> 2, q = lane & 3;
-  const int tp = warp % 9, rh = warp / 9;
-  const int r0 = kPr2Rows * blockIdx.x, nrow = min(kPr2Rows, M - r0);
-  auto load = [&](int c) {  // rows × 128 k of part c: 64 × 16 pieces of 16 B
-    for (int i = tid; i < kPr2Rows * 16; i += 576) {
-      const int rr = i >> 4, pc = i & 15;
-      const bool ok = rr < nrow;
-      cp16(&sx[c & 1][rr * kPrXS + pc * 16], x + size_t(r0 + (ok ? rr : 0)) * ldx + 128 * c + 8 * pc, ok);
-    }
-  };
-  const uint4* A0 = rt + size_t(2 * tp) * (kH / 16) * 32 + lane;
-  const uint4* A1 = A0 + size_t(kH / 16) * 32;
-  float tot[2][4][4] = {};
-  load(0);
-  cp_commit();
-  const int lr = 8 * (lane >> 4) + (lane & 7), lk = 8 * ((lane >> 3) & 1);
-#pragma unroll 1
-  for (int c = 0; c < kRP; c++) {
-    if (c + 1 < kRP) load(c + 1);
-    cp_commit();
-    cp_wait<1>();
-    __syncthreads();
+// the prefill router — moe_common/glm.cuh k_pf_router (CTA = 32 rows × all 288 experts, 9 warps × 2 expert tiles × 4 n8,
+// 32 parts of 128 k folded in part order: the kDec fold) and P2602's k_pf_router2 (64-row CTAs, 18 warps) with this
+// model's x → NVFP4 quantization fused in (NvQuant: W4A4, xq != nullptr; one thread a 16-k block, k_pf_xquant's
+// arithmetic) — the same chains, fold and quantization: same bits
+using moe_common::glm::kPr2Rows;
+using moe_common::glm::kPrRows;
+using moe_common::glm::kPrXS;
+// x → NVFP4 of the stage st (64 rows × 128 k of part c): row tid / 8, the part's 16-k block tid % 8; gs / rgs the
+// gate/up quantization's global scale and its inverse; xq null: none
+struct NvQuant {
+  float gs, rgs;
+  uint8_t *xq, *xs;
+  __device__ __forceinline__ void operator()(const uint8_t* st, int tid, int c, int r0, int nrow) const {
     if (xq && tid < kPr2Rows * 8) {  // x → NVFP4: row tid / 8, the part's 16-k block tid % 8
       const int rr = tid >> 3, b = tid & 7;
       if (rr < nrow) {
-        const uint4 u0 = *reinterpret_cast<const uint4*>(&sx[c & 1][rr * kPrXS + 32 * b]);
-        const uint4 u1 = *reinterpret_cast<const uint4*>(&sx[c & 1][rr * kPrXS + 32 * b + 16]);
+        const uint4 u0 = *reinterpret_cast<const uint4*>(st + rr * kPrXS + 32 * b);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(st + rr * kPrXS + 32 * b + 16);
         const uint32_t wv[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
         float v[16], am = 0.f;
 #pragma unroll
@@ -1040,41 +796,8 @@ __global__ void __launch_bounds__(576) k_pf_router2(const uint4* __restrict__ rt
         xs[size_t(r0 + rr) * (kH / 16) + kb] = uint8_t(sb);
       }
     }
-    float acc[2][4][4] = {};
-    const uint32_t sb = smem_u32(&sx[c & 1][0]);
-#pragma unroll
-    for (int j = 0; j < kRKS; j++) {
-      const int ks = c * kRKS + j;
-      const uint4 a0 = __ldg(A0 + ks * 32), a1 = __ldg(A1 + ks * 32);
-#pragma unroll
-      for (int np = 0; np < 2; np++) {
-        uint32_t b[4];
-        ldsm4(b, sb + uint32_t((32 * rh + 16 * np + lr) * kPrXS + (16 * j + lk) * 2));
-#pragma unroll
-        for (int h = 0; h < 2; h++) {
-          mma(acc[0][2 * np + h], a0.x, a0.y, a0.z, a0.w, b[2 * h], b[2 * h + 1]);
-          mma(acc[1][2 * np + h], a1.x, a1.y, a1.z, a1.w, b[2 * h], b[2 * h + 1]);
-        }
-      }
-    }
-#pragma unroll
-    for (int t = 0; t < 2; t++)
-#pragma unroll
-      for (int n = 0; n < 4; n++)
-#pragma unroll
-        for (int i = 0; i < 4; i++) tot[t][n][i] = __fadd_rn(tot[t][n][i], acc[t][n][i]);
-    __syncthreads();  // the stage is refilled next round
   }
-#pragma unroll
-  for (int t = 0; t < 2; t++)
-#pragma unroll
-    for (int n = 0; n < 4; n++)
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const int row = 32 * rh + 8 * n + 2 * q + (i & 1), e = 16 * (2 * tp + t) + r + 8 * (i >> 1);
-        if (row < nrow) logits[size_t(r0 + row) * kE + e] = tot[t][n][i];
-      }
-}
+};
 
 struct PfArgs {
   const uint8_t* ex;
@@ -1301,45 +1024,12 @@ __device__ __forceinline__ void cp4p(void* s, const void* g, bool pred) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(smem_u32(s)), "l"(g), "r"(pred ? 4 : 0) : "memory");
 }
 // ordered-chain primitives (ERNIE P2702 / P2704): kernels/moe_common/sync.cuh; the chain itself: chain.cuh
-__device__ __forceinline__ uint2 pack_bf16x4(float4 v) {
-  const uint32_t lo = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(v.x))) |
-                      uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(v.y))) << 16;
-  const uint32_t hi = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(v.z))) |
-                      uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(v.w))) << 16;
-  return make_uint2(lo, hi);
-}
-__device__ __forceinline__ float4 unpack_bf16x4(uint2 u) {
-  return make_float4(bf16_lo(u.x), bf16_hi(u.x), bf16_lo(u.y), bf16_hi(u.y));
-}
-// the down tiles' combine chains (moe_common chain16): park bf16 (y is bf16-exact), a row's combine slots = its experts
-// by id (rpair → pair, wts = the combine-slot weights), out = bf16(routed) (+ shared, one bf16 add); a __threadfence
-// before each warp barrier that precedes a state update
-struct ChainA4 {
-  bf16* park;
-  const int* rpair;
-  const float* wts;
-  bf16* out;
-  const bf16* shared;
-  int ldo;
-  __device__ __forceinline__ void park_put(int p, int c, float4 v) const {
-    *reinterpret_cast<uint2*>(park + size_t(p) * kH + c) = pack_bf16x4(v);
-  }
-  __device__ __forceinline__ float4 park_get(int p, int c) const {
-    return unpack_bf16x4(__ldcg(reinterpret_cast<const uint2*>(park + size_t(p) * kH + c)));
-  }
-  __device__ __forceinline__ void next(int row, int k, int& p, float& w) const {
-    p = __ldcg(rpair + row * kTopK + k), w = __ldg(wts + row * kTopK + k);
-  }
-  __device__ __forceinline__ void put(int row, int c, float4 y) const {
-    uint2 o = pack_bf16x4(y);
-    if (shared) {
-      const float4 r = unpack_bf16x4(o);
-      const float4 sh = unpack_bf16x4(*reinterpret_cast<const uint2*>(shared + size_t(row) * ldo + c));
-      o = pack_bf16x4(make_float4(r.x + sh.x, r.y + sh.y, r.z + sh.z, r.w + sh.w));
-    }
-    *reinterpret_cast<uint2*>(out + size_t(row) * ldo + c) = o;
-  }
-};
+using moe_common::glm::pack_bf16x4;  // bf16 ×4 ↔ float4 (moe_common/glm.cuh)
+using moe_common::glm::unpack_bf16x4;
+// the down tiles' combine chains (moe_common chain16): moe_common/glm.cuh ChainA4 — park bf16 (y is bf16-exact), a row's
+// combine slots = its experts by id (rpair → pair, wts = the combine-slot weights), out = bf16(routed) (+ shared, one
+// bf16 add); a __threadfence before each warp barrier that precedes a state update (chain16's Fence)
+using ChainA4 = moe_common::glm::ChainA4<kH, kTopK>;
 
 struct PfA4Args {
   const uint8_t* ex;
@@ -1646,15 +1336,6 @@ __global__ void k_set_a4(float* ga4, const float* __restrict__ gs, float a1, con
   ga4[8 * e + 3] = s2;
   ga4[8 * e + 4] = 1.0f / s2;
 }
-// router bf16 [288][4096] → A fragments rt[tile][ks][lane] = {(r, 2q), (r+8, 2q), (r, 2q+8), (r+8, 2q+8)} pairs
-__global__ void k_pack_router(const bf16* __restrict__ w, uint4* rt) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= kRT * (kH / 16) * 32) return;
-  const int lane = i & 31, ks = (i >> 5) % (kH / 16), t = i / (32 * (kH / 16)), r = lane >> 2, q = lane & 3;
-  const uint32_t* row0 = reinterpret_cast<const uint32_t*>(w + size_t(16 * t + r) * kH + 16 * ks + 2 * q);
-  const uint32_t* row8 = reinterpret_cast<const uint32_t*>(w + size_t(16 * t + r + 8) * kH + 16 * ks + 2 * q);
-  rt[i] = make_uint4(row0[0], row8[0], row0[4], row8[4]);
-}
 
 // prefill W4A4 tile kernels: base (64 rows) / P2707 (128 rows), expanded / P1200 compressed scales
 template <bool CS>
@@ -1782,7 +1463,7 @@ size_t moe_bytes(const MoeW* w, unsigned* escaped) {
   return size_t(kE) * (w->cs ? CL::kExpert : kExpertBytes) + (w->cs ? size_t(w->cap) * 256 : 0);
 }
 void moe_set_router(MoeW* w, const bf16* router, const float* bias, cudaStream_t s) {
-  k_pack_router<<<cdiv(kRT * (kH / 16) * 32, 256), 256, 0, s>>>(router, w->rt);
+  MG::k_pack_router<kE, kH><<<cdiv(kRT * (kH / 16) * 32, 256), 256, 0, s>>>(router, w->rt);
   CUDA_CHECK(cudaMemcpyAsync(w->bias, bias, kE * sizeof(float), cudaMemcpyDeviceToDevice, s));
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1797,7 +1478,8 @@ MoeScratch* moe_scratch(int max_pf_rows, cudaStream_t s) {
     CUDA_CHECK(cudaFuncSetAttribute(k_pf_gemm<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kPfSmem));
     pf_attr<false>();
     pf_attr<true>();
-    CUDA_CHECK(cudaFuncSetAttribute(k_pf_router2, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * kPr2Rows * kPrXS));
+    CUDA_CHECK(cudaFuncSetAttribute(MG::k_pf_router2<kE, kH, NvQuant>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    2 * kPr2Rows * kPrXS));
   }
   int occ = 0, occ4 = 0;
   int occ5 = 0;
@@ -1932,16 +1614,17 @@ void moe_forward(const MoeW* w, MoeScratch* sc, Kind kind, const bf16* x, int ld
     CUDA_CHECK(cudaMemsetAsync(sc->bmsk, 0, size_t(nb) * kE * sizeof(unsigned long long), s));
     const bool r2 = patch::on(patch::moe_pf_router2);
     if (r2)
-      k_pf_router2<<<cdiv(m, kPr2Rows), 576, 2 * kPr2Rows * kPrXS, s>>>(w->rt, xr, ldx, m, sc->plogits, w->gs1, w->rgs1,
-                                                                      w->fmt == kW4A4 ? sc->pxq : nullptr, sc->pxs);
-    else k_pf_router<<<cdiv(m, kPrRows), 288, 0, s>>>(w->rt, xr, ldx, m, sc->plogits);
+      MG::k_pf_router2<kE, kH, NvQuant><<<cdiv(m, kPr2Rows), 2 * kE, 2 * kPr2Rows * kPrXS, s>>>(
+          w->rt, xr, ldx, m, sc->plogits, NvQuant{w->gs1, w->rgs1, w->fmt == kW4A4 ? sc->pxq : nullptr, sc->pxs});
+    else MG::k_pf_router<kE, kH><<<cdiv(m, kPrRows), kE, 0, s>>>(w->rt, xr, ldx, m, sc->plogits);
     if (g_prof) CUDA_CHECK(cudaEventRecord(g_prof[4], s));
-    k_pf_topk<<<cdiv(m, 8), 256, 0, s>>>(sc->plogits, w->bias, m, sc->pids, sc->pw, sc->bmsk,
-                                         ids ? ids + size_t(r0) * kTopK : nullptr, wts ? wts + size_t(r0) * kTopK : nullptr);
-    if (t128) k_pf_scan<128><<<1, 320, 0, s>>>(sc->bmsk, nb, sc->bbase, sc->eoff, sc->tiles, sc->meta);
-    else k_pf_scan<kTileP><<<1, 320, 0, s>>>(sc->bmsk, nb, sc->bbase, sc->eoff, sc->tiles, sc->meta);
-    k_pf_place<<<cdiv(m * kTopK, 256), 256, 0, s>>>(sc->pids, sc->bmsk, sc->bbase, sc->eoff, sc->pw, m, sc->prow,
-                                                     sc->rpair, sc->pslot, sc->pcw);
+    MG::k_pf_topk<kE, kTopK, Route><<<cdiv(m, 8), 256, 0, s>>>(sc->plogits, w->bias, m, sc->pids, sc->pw, sc->bmsk,
+                                                            ids ? ids + size_t(r0) * kTopK : nullptr,
+                                                            wts ? wts + size_t(r0) * kTopK : nullptr);
+    if (t128) MG::k_pf_scan<kE, 128><<<1, kE, 0, s>>>(sc->bmsk, nb, sc->bbase, sc->eoff, sc->tiles, sc->meta);
+    else MG::k_pf_scan<kE, kTileP><<<1, kE, 0, s>>>(sc->bmsk, nb, sc->bbase, sc->eoff, sc->tiles, sc->meta);
+    MG::k_pf_place<kE, kTopK><<<cdiv(m * kTopK, 256), 256, 0, s>>>(sc->pids, sc->bmsk, sc->bbase, sc->eoff, sc->pw, m,
+                                                                    sc->prow, sc->rpair, sc->pslot, sc->pcw);
     if (w->fmt == kW4A4) {
       if (!r2) k_pf_xquant<<<cdiv(m * (kH / 16), 256), 256, 0, s>>>(xr, ldx, m, w->gs1, w->rgs1, sc->pxq, sc->pxs);
       // down passes: bpp 256-column blocks a pass (a power of two dividing 16), a pass's running sums ≤ 8 MB — more

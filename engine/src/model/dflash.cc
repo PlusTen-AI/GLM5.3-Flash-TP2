@@ -16,7 +16,6 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
-#include <thread>
 
 #include "core/log.h"
 #include "core/stage.h"
@@ -27,6 +26,7 @@
 #include "kernels/misc/misc.h"
 #include "kernels/sample/sample.h"
 #include "model/patches.h"
+#include "model/util.h"  // dmalloc, f2bf, mx_to_bf16
 
 namespace glm53f {
 
@@ -41,33 +41,6 @@ constexpr int kFcIn = kDflAux * kH;          // 20480
 constexpr int kFcOut = kH / 2;               // fc columns a rank
 constexpr int kCtxKv = dfl::kLayers * 2 * kKv;  // 5120: the context K / V of every layer (own heads)
 #define DFL_CHK(s, what) chk_stage(s, what, 7168 + __LINE__)
-
-template <typename T>
-T* dmalloc(size_t n) {
-  T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  return p;
-}
-uint16_t f2bf(float f) {  // round to nearest even (finite inputs)
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-std::vector<uint16_t> mx_to_bf16(const std::vector<uint8_t>& w, const std::vector<uint8_t>& s, long n, int k) {
-  std::vector<uint16_t> o(size_t(n) * k);
-  const int nt = std::max(1, std::min<int>(16, int(std::thread::hardware_concurrency())));
-  std::vector<std::thread> th;
-  for (int t = 0; t < nt; t++)
-    th.emplace_back([&, t] {
-      for (long r = t; r < n; r += nt)
-        for (int j = 0; j < k; j++)
-          o[size_t(r) * k + j] =
-              f2bf(e4m3_to_float(w[size_t(r) * k + j]) * ue8m0_to_float(s[size_t(r) * (k / 32) + j / 32]));
-    });
-  for (auto& x : th) x.join();
-  return o;
-}
 
 // ---- the checkpoint: one safetensors file, every tensor BF16 ------------------------------------------------------
 struct St {

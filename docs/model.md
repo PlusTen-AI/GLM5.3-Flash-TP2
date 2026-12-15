@@ -271,8 +271,8 @@ oracle, `B:moe/_shared/kernels/reference.py:349-456`); combine `bf16(Σ_k w_k·b
 
 ## Final norm and head
 
-`h = mean_i R_i` → `model.norm` (RMSNorm, bf16 weight) → `lm_head` MXFP8 W8A16 → logits (bf16 linear output, upstream
-upcasts for sampling). Greedy: first index of the max. TP: vocab-parallel (77,440 per rank) + gather.
+`h = mean_i R_i` → `model.norm` (RMSNorm, bf16 weight) → `lm_head` MXFP8 W8A8 → logits (bf16 linear output, upstream
+upcasts for sampling; the engine keeps the fp32 sums, of which those are a rounding). Greedy: first index of the max. TP: vocab-parallel (77,440 per rank) + gather.
 
 ## MTP (layer 45) and the 5-draft chain
 
@@ -308,7 +308,7 @@ bf16; a two-rank sum is order-free. mHC, norms and the router run replicated on 
 | mHC fn/base/scale, all norms, router + bias | replicate | identical inputs on both ranks |
 | KDA q/k/v, b, f_b, g_b, conv, A_log, dt_bias | by head (32/rank) | f_a, g_a, o_norm replicated (upstream shards 4/5 replicated, `kda.py:471-489`) |
 | KDA o_proj | input columns ÷2 (4096/rank) | all-reduce #1 |
-| DSA q_a, kv_a + norms | replicate | latent row replicated (MQA) |
+| DSA q_a, kv_a + norms | replicate | latent row computed on both ranks; the latent cache split by token position (each rank keeps its own tokens' rows, never both; partials exchanged by heads + exact merge) |
 | DSA q_b, kv_b (W_UK/W_UV) | by head (32/rank) | absorbed per local head |
 | DSA o_proj | input columns ÷2 (8192/rank) | all-reduce #1 |
 | indexer projections, gate, ape, k_norm | replicate | pools: split by pool position + exact top-512 merge (= replicated result) |
@@ -328,11 +328,11 @@ computes something different, and what the engine follows.
 | MTP input embedding at position 0 | zeroed (`GN:nvidia/ops/fused_eh_norm.py:39-41`) | not zeroed (`F:models/glm5next/nvidia/mtp.py:101-104`) | zeroed |
 | mHC mixer input | unrounded post sum at ≤ 32 tokens, bf16 R' above (TileLang) | bf16 R' at every M (b12x `B:norm/mhc/_kernels.py:927-958`) | implementation choice: unrounded for decode/verify, bf16 R' for prefill |
 | layer-0 mHC | pre over the 4 expanded copies | b12x pre with `Σ_s fn_s` on e (same math, other fp32 order) | either (same math) |
-| MLA KV cache | bf16 (`kv_cache_dtype` auto) | `fp8_ds_mla` required by b12x (`F:v1/attention/backends/mla/b12x_mla_sparse.py:1277-1282`) | `fp8_ds_mla` (Z.ai's Blackwell recipe, `--kv-cache-dtype fp8`): 512 e4m3 + 4 fp32 scales |
+| MLA KV cache | bf16 (`kv_cache_dtype` auto) | `fp8_ds_mla` required by b12x (`F:v1/attention/backends/mla/b12x_mla_sparse.py:1277-1282`) | engine: `fp8_ds_mla` (Z.ai's Blackwell recipe, `--kv-cache-dtype fp8`): 512 e4m3 + 4 fp32 scales; reference (`tools/ref/glm53f_ref.py`): bf16 latent rows (upstream's `auto`), fp32 softmax |
 | indexer scale | `amax · (1/448)` | `amax / 448` | upstream (differs only at exact power-of-two boundaries) |
 | indexer logits | `Σ_h w_h relu(q8·k8·sk)` (DeepGEMM) | `sk · Σ_h w_h relu(q8·k8)` (b12x) | same math; any fixed order |
-| NVFP4 expert activation scale | one `G₁`, one `G₂` per layer (max over experts; FlashInfer CUTLASS on sm12x) | NVIDIA's recipe (`FORCE_A16` + `W4A16_A4_PREFILL`): prompt rows A4 with one `G₁` per layer (= upstream's) and `G₂` per expert; every other row W4A16, no activation scale (below) | upstream: W4A4, one per layer; P4004 `moe_dec_a16` (off): the recipe's W4A16 for rows that are not prompt rows |
-| NVFP4 expert activation precision by row | W4A4 every row | W4A16 for decode / verify / padding rows, W4A4 for prompt-token rows only (the request's rows with `num_computed < prompt_len`); token count does not decide | W4A4 (default) · P4004: W4A16 for every step whose iface kind is not PROMPT / LAST |
+| NVFP4 expert activation scale | one `G₁`, one `G₂` per layer (max over experts; FlashInfer CUTLASS on sm12x) | NVIDIA's recipe (`FORCE_A16` + `W4A16_A4_PREFILL`): prompt rows A4 with one `G₁` per layer (= upstream's) and `G₂` per expert; every other row W4A16, no activation scale (below) | P4004 `moe_dec_a16` (on, the default since 1.5.18): prompt rows A4 with upstream's one `G₁`, one `G₂` per layer, the other rows the recipe's W4A16; P4004 off: upstream's W4A4 every row |
+| NVFP4 expert activation precision by row | W4A4 every row | W4A16 for decode / verify / padding rows, W4A4 for prompt-token rows only (the request's rows with `num_computed < prompt_len`); token count does not decide | P4004 (on, default): W4A16 for every step whose iface kind is not PROMPT / LAST, W4A4 for those · P4004 off: W4A4 every row |
 | MoE combine | FusedMoE kernel | b12x default `bf16(w·gs)` × bf16 store, atomic sum | `bf16(Σ_k w_k·bf16(y_k))` fp32 sum, fixed order |
 | projections | merged q/k/v/b/f_a/g_a GEMM; FP8/Quark MLA in bf16 | split GEMMs by format; ModelOpt formats | ModelOpt formats as the table above (exact dequant) |
 
@@ -380,7 +380,8 @@ expert), and its W4A16 decode has no activation scale at all — "per-expert sca
 
 `tools/ref/glm53f_ref.py` (one GB10, full weights, formats as labelled — decoder experts W4A4, MTP experts W4A16,
 MXFP8 W8A8, FP8 block W8A8 — TP2 rounding emulated: rank partials rounded to bf16 before the sum; `--experts-decode
-a16`: the decode passes' decoder experts W4A16 as above, P4004's gate) writes `<work>/dumps/ref/`: `meta.json` (prompt text and ids, generated ids, MTP drafts, notes), `pass00.safetensors`
+a16`, the default: the decode passes' decoder experts W4A16 as above, what the engine serves with P4004 on; `a4`:
+W4A4 in every pass, for the engine with P4004 off — gate.py refuses a dump of the other form) writes `<work>/dumps/ref/`: `meta.json` (prompt text and ids, generated ids, MTP drafts, notes), `pass00.safetensors`
 (64-row prefill, positions 0–63) … `pass08.safetensors` (one decode row each, positions 64–71), `mtp.safetensors`.
 Keys per pass: `tokens`, `positions`, `embed`; per layer `L{n}.`: `attn.res` (streams in, [T,4,H]), `attn.post` [T,4],
 `attn.comb` [T,4,4] (comb[i][j]), `attn.in`, `attn.out` (after the all-reduce), `ffn.res`, `ffn.post`, `ffn.comb`,
