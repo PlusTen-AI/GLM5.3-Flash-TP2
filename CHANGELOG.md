@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.25 — 2026-12-17
+- common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
+- image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.24 — 2026-12-15
 - serving: long prompts arriving together are read fewest rows left first, one that has waited while 4 chunks of the others' rows were read going first (`server.prefill_shortest` 4; before, they took turns, one chunk each); on an idle server a new prompt's first read waits until 40 ms after it came, so a burst shares one fill and one last-row step (`server.prefill_gather_idle_ms` 40; 12-13, 8 slots, a 60 ms window: first token at 4 at once 1.07 → 0.64 s, at 8 at once 1.29 → 0.85 s; a lone request on an idle server waits the 40 ms); while others decode, a prompt is read in 4,096-row pieces with one decode round after each (`server.decode_chunk` 4096, `server.decode_rounds` 1; 12-13, 4 staggered streams: the longest gap of a running reply 2.43 s with whole chunks). Only the order and the calls change: the same output
 - serving: a reply that finds the KV pool full pauses until room frees, and when no running reply can go on the request placed last is preempted — its caches given back, read again from its prompt and reply so far, its stream going on with the same tokens (`server.pool_full = "preempt"`); only a reply running alone still ends with `length`
