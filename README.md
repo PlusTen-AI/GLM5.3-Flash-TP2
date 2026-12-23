@@ -59,7 +59,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.5.26** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.27** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) as quantized by NVIDIA
 ([`nvidia/GLM-5.3-Flash-FP4-Local`](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local), `76348dd`) at tensor
 parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable. Rank 0 serves the API;
@@ -395,8 +395,10 @@ to them:
 
 **Tool calls** are parsed from GLM's own tool-call format (`<tool_call>` name, `<arg_key>` / `<arg_value>` pairs) by
 token id and returned as OpenAI `tool_calls` (`tool_choice` auto / required / named / none, streamed deltas); argument
-values are typed as vLLM's glm47 tool parser types them. Text a client writes that looks like a special token is
-encoded as text, so only the template's own markers are control tokens.
+values are typed as vLLM's glm47 tool parser types them; a call cut by `max_tokens` gives no calls, only the text
+before it (finish `length`), a malformed call vLLM would run with an argument lost or empty gives the reply as
+written (no calls), and a tag written as plain text inside a value stays the value's. Text a client writes
+that looks like a special token is encoded as text, so only the template's own markers are control tokens.
 
 **Images and video** come as `image_url` / `video_url` parts of user messages (data URLs, or http(s) URLs of public
 addresses), at most 64 images and 2 videos a request. They are prepared by the rules of Z.ai's serving frontend
@@ -448,7 +450,8 @@ Off by default (measured, not faster here, a part not in use, or a numeric form 
 - `engine/tests` — the gate, patch_check and the kernel tests (development).
 - `server` — the HTTP front, the scheduler (draft and copy rounds, prefix checkpoints, admission by the pool), the
   command link between the ranks, settings, `control.py` (what `start.sh` / `stop.sh` run), `chat.py` (the chat
-  front: efforts, detokenizing, the parser frame), `model.py` and `chat_model.py` (the model's server hooks),
+  front: efforts, detokenizing, the parser frame), `model.py` and `chat_model.py` (the model's server hooks; the
+  reply parser: glm47's with argument tags read as tokens and cut calls dropped),
   `media.py` (images and video), `proto/` (the chat template, its renderer with client text marked, the span
   tokenizer, and `glm47.py`: GLM's markers, efforts and reasoning / tool-call parser on token ids with tool argument
   typing, shared with the GLM-5.3 engine).

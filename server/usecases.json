@@ -1,0 +1,1475 @@
+{
+ "format": "GLM-5.3 glm47 (<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>)",
+ "end": "<|user|>",
+ "cases": [
+  {
+   "id": "basic",
+   "src": "server/proto/chat_template.jinja:51,163-164 (the template's call form); vLLM glm47 coerce_to_schema_type (results/runs/2026-12-11-glm53-s2/srv/parse.md)",
+   "what": "a plain call with a string and an integer",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "I will call the tool.",
+    "</think>",
+    "\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls -la</arg_value><arg_key>timeout</arg_key><arg_value>30</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls -la",
+       "timeout": 30
+      }
+     }
+    ],
+    "content": ""
+   },
+   "why": "the official reply grammar, values typed by the schema (vLLM glm47)"
+  },
+  {
+   "id": "string-param-number-shaped",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json (general: numbers in schema strings); vLLM glm4_moe string-typing issues (see ucold.md)",
+   "what": "string parameters whose values look like a number, a boolean and null",
+   "tools": [
+    {
+     "name": "edit",
+     "params": {
+      "path": "string",
+      "old": "string",
+      "new": "string",
+      "line": "string"
+     }
+    }
+   ],
+   "reply": [
+    "Edit.",
+    "</think>",
+    "<tool_call>edit<arg_key>path</arg_key><arg_value>123</arg_value><arg_key>old</arg_key><arg_value>true</arg_value><arg_key>new</arg_key><arg_value>null</arg_value><arg_key>line</arg_key><arg_value>007</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "edit",
+      "arguments": {
+       "path": "123",
+       "old": "true",
+       "new": "null",
+       "line": "007"
+      }
+     }
+    ]
+   },
+   "why": "a string parameter stays the text written (vLLM glm47: string in the schema → the raw value)"
+  },
+  {
+   "id": "integer-param-not-a-number",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:string-false-not-json (general)",
+   "what": "an integer parameter written as a word",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Run.",
+    "</think>",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>sleep</arg_value><arg_key>timeout</arg_key><arg_value>eight</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "sleep",
+       "timeout": "eight"
+      }
+     }
+    ]
+   },
+   "why": "arguments stay a JSON object (the value as text); the tool reports the type, the session goes on"
+  },
+  {
+   "id": "number-param-nan",
+   "src": "usecases.py strict JSON rule (general: NaN / Infinity)",
+   "what": "number parameters written as NaN and Infinity",
+   "tools": [
+    {
+     "name": "set",
+     "params": {
+      "x": "number",
+      "y": "number"
+     }
+    }
+   ],
+   "reply": [
+    "Set.",
+    "</think>",
+    "<tool_call>set<arg_key>x</arg_key><arg_value>NaN</arg_value><arg_key>y</arg_key><arg_value>Infinity</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "set",
+      "arguments": {
+       "x": "NaN",
+       "y": "Infinity"
+      }
+     }
+    ]
+   },
+   "why": "strict JSON (a JavaScript / Go client refuses NaN): the text kept"
+  },
+  {
+   "id": "object-array-values",
+   "src": "results/runs/2026-12-11-glm53-s2/srv/parse.md (object, array, null row)",
+   "what": "object and array parameters as JSON, and an object parameter that is not JSON",
+   "tools": [
+    {
+     "name": "q",
+     "params": {
+      "filter": "object",
+      "ids": "array",
+      "opts": "object"
+     }
+    }
+   ],
+   "reply": [
+    "Query.",
+    "</think>",
+    "<tool_call>q<arg_key>filter</arg_key><arg_value>{\"a\": [1, 2], \"b\": \"x\"}</arg_value><arg_key>ids</arg_key><arg_value>[\"x\", 3]</arg_value><arg_key>opts</arg_key><arg_value>{a: 1}</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "q",
+      "arguments": {
+       "filter": {
+        "a": [
+         1,
+         2
+        ],
+        "b": "x"
+       },
+       "ids": [
+        "x",
+        3
+       ],
+       "opts": "{a: 1}"
+      }
+     }
+    ]
+   },
+   "why": "vLLM glm47 coerce: JSON for object / array, else the string"
+  },
+  {
+   "id": "schema-nonstandard-type",
+   "src": "glm47.py _TYPE_ALIASES (vLLM utils); MCP tools with loose schemas (general)",
+   "what": "a tool schema that names its types loosely (int, bool)",
+   "tools": [
+    {
+     "name": "page",
+     "params": {
+      "n": "int",
+      "all": "bool"
+     }
+    }
+   ],
+   "reply": [
+    "Page.",
+    "</think>",
+    "<tool_call>page<arg_key>n</arg_key><arg_value>2</arg_value><arg_key>all</arg_key><arg_value>true</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "page",
+      "arguments": {
+       "n": 2,
+       "all": true
+      }
+     }
+    ]
+   },
+   "why": "the aliases map them (vLLM); the request must not fail"
+  },
+  {
+   "id": "multiline-value-keeps-whitespace",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:string-value-keeps-edge-whitespace (sglang #41317), :multiline-quoted-value",
+   "what": "a file body with leading / trailing newlines, quotes, HTML and Korean",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>write_file<arg_key>path</arg_key><arg_value>f.py</arg_value><arg_key>content</arg_key><arg_value>\n  def f():\n    return \"<b>값</b>\"\n\n</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "f.py",
+       "content": "\n  def f():\n    return \"<b>값</b>\"\n\n"
+      }
+     }
+    ]
+   },
+   "why": "a value is the text between the tags, byte for byte (no strip)"
+  },
+  {
+   "id": "value-holds-arg-value-end",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:value-holds-param-end, review 12-23 hrev H2/H4 (general: tag word inside a value)",
+   "what": "writing a file that mentions </arg_value> as text (e.g. GLM parser code or docs)",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>write_file<arg_key>path</arg_key><arg_value>p.py</arg_value><arg_key>content</arg_key><arg_value>END = \"",
+    {
+     "bpe": "</arg_value>"
+    },
+    "\"\nx = 1</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "p.py",
+       "content": "END = \"</arg_value>\"\nx = 1"
+      }
+     }
+    ]
+   },
+   "why": "only the token closes a value (1.5.27: argument delimiters are token ids; the template writes values raw, the model's plain-text tag is the value's); before, the file was written cut"
+  },
+  {
+   "id": "value-holds-tool-call-end",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:value-holds-calls-end (general)",
+   "what": "a value mentions </tool_call> and <arg_key> as text",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>write_file<arg_key>path</arg_key><arg_value>d.md</arg_value><arg_key>content</arg_key><arg_value>",
+    {
+     "bpe": "use </tool_call> after <arg_key>k</arg_key>"
+    },
+    "</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "d.md",
+       "content": "use </tool_call> after <arg_key>k</arg_key>"
+      }
+     }
+    ]
+   },
+   "why": "plain-text tags are text"
+  },
+  {
+   "id": "glm45-newline-form",
+   "src": "GLM-4.5 template form <tool_call>name\\n<arg_key>…</arg_key>\\n<arg_value>…</arg_value>\\n</tool_call> (vLLM glm4_moe)",
+   "what": "the older newline-separated call form",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal\n<arg_key>command</arg_key>\n<arg_value>pwd</arg_value>\n</tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ]
+   },
+   "why": "name stripped, whitespace between key and value allowed (vLLM glm47)"
+  },
+  {
+   "id": "zero-arg-call",
+   "src": "models/mistral-5-nano/server/usecases.json:zero-arg-call-no-args-token (general)",
+   "what": "a call with a name only",
+   "tools": [
+    {
+     "name": "list_files",
+     "params": {}
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>list_files</tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "list_files",
+      "arguments": {}
+     }
+    ]
+   },
+   "why": "arguments {}"
+  },
+  {
+   "id": "text-then-two-calls",
+   "src": "results/runs/2026-12-11-glm53-s2/srv/parse.md (text + three calls row)",
+   "what": "text, then two calls",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Plan.",
+    "</think>",
+    "Let me check both.\n\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>",
+    "\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>pwd</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     },
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "pwd"
+      }
+     }
+    ],
+    "content": "Let me check both."
+   },
+   "why": "vLLM glm47 whole-reply result"
+  },
+  {
+   "id": "call-from-inside-reasoning",
+   "src": "models/mistral-5-nano/server/usecases.json:tool-call-from-inside-reasoning; results/runs/2026-12-11-glm53-s2/srv/parse.md (a call straight from the thinking)",
+   "what": "the model goes from thinking straight into <tool_call> without </think>",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "I should list the files.\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "reasoning_has": "I should list the files.",
+    "content": ""
+   },
+   "why": "vLLM glm47: <tool_call> ends the reasoning"
+  },
+  {
+   "id": "draft-call-inside-reasoning",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:dsml-inside-closed-reasoning (Mia 2x 0048/0065)",
+   "what": "the model drafts a call inside its thinking, keeps thinking, closes </think> and answers",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Draft: ",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>rm -rf build</arg_value></tool_call>",
+    " no, not needed.",
+    "</think>",
+    "No command needed."
+   ],
+   "expect": {
+    "calls": [],
+    "content": "No command needed.",
+    "reasoning_has": "Draft:"
+   },
+   "why": "a call the thinking goes on after is a draft, not a call (DSV4.1 rule; needs hold-until-</think>-or-end)",
+   "known": "kept as the official parser reads it — a token flow, not a broken call: vLLM glm47 (and SGLang) end the thinking at <tool_call> and give the call, whole (gefix.md G6)"
+  },
+  {
+   "id": "eos-inside-thinking",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:eos-inside-thinking (sglang #48561)",
+   "what": "the reply ends (end token) inside the thinking",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Still thinking."
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "Still thinking."
+   },
+   "why": "reasoning stays reasoning"
+  },
+  {
+   "id": "unclosed-think-at-length",
+   "src": "models/mistral-5-nano/server/usecases.json:unclosed-think-at-length",
+   "what": "max_tokens inside the thinking",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    "r and more"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "r and more"
+   },
+   "why": "as eos-inside-thinking"
+  },
+  {
+   "id": "think-mentions-think-end",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:think-mentions-think-end",
+   "what": "the reasoning writes </think> as plain text",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "the tag ",
+    {
+     "bpe": "</think>"
+    },
+    " closes thinking",
+    "</think>",
+    "Answer."
+   ],
+   "expect": {
+    "ncalls": 0,
+    "reasoning_has": "closes thinking",
+    "content": "Answer."
+   },
+   "why": "only the </think> token ends the reasoning"
+  },
+  {
+   "id": "answer-explains-format",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:answer-explains-dsml; models/mistral-5-nano/server/usecases.json:plain-text-marker-not-a-call",
+   "what": "with tools offered the answer explains the call format in plain text",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "Format: ",
+    {
+     "bpe": "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>"
+    },
+    " done"
+   ],
+   "expect": {
+    "ncalls": 0,
+    "content_has": " done"
+   },
+   "why": "plain-text tags are text"
+  },
+  {
+   "id": "tool-choice-none",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:tool-choice-none",
+   "what": "tool_choice none and the model writes a call anyway",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "tool_choice": "none",
+   "thinking": false,
+   "reply": [
+    "Sure.",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "ncalls": 0,
+    "content": "Sure."
+   },
+   "why": "the call dropped, no markup in content"
+  },
+  {
+   "id": "parallel-false-one-call",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:parallel-false-one-call",
+   "what": "parallel_tool_calls false and two calls",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "parallel": false,
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>a</arg_value></tool_call>",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>b</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "a"
+      }
+     }
+    ]
+   },
+   "why": "the first call only (vLLM)"
+  },
+  {
+   "id": "no-tools-call-text-kept",
+   "src": "models/mistral-5-nano/server/usecases.json:no-tools-call-text-kept (vLLM #67425, #74696)",
+   "what": "no tools offered; the model writes a call",
+   "thinking": false,
+   "reply": [
+    "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": "get_weather"
+   },
+   "why": "text kept"
+  },
+  {
+   "id": "text-after-call",
+   "src": "results/runs/2026-12-11-glm53-s2/srv/parse.md (text after a call)",
+   "what": "text after a call",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>",
+    "\nDone."
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "content": ""
+   },
+   "why": "dropped after a call (vLLM whole reply)"
+  },
+  {
+   "id": "unoffered-tool-name",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:unoffered-tool-name (Mia 2x #67; sglang #58709); https://github.com/vllm-project/vllm/issues/67684 (empty reply, clients loop)",
+   "what": "the model calls a tool the request did not offer",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>WebFetch<arg_key>url</arg_key><arg_value>https://example.com</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "as vLLM glm47 (validate_tool_names: dropped; SGLang the same unless SGLANG_FORWARD_UNKNOWN_TOOLS) — 1.5.27 follows the official parser"
+  },
+  {
+   "id": "length-cut-in-first-value",
+   "src": "results/runs/2026-12-23-hrev/cut.md (1.0.10 rule; muse atem.py:246-256); https://github.com/sgl-project/sglang/pull/57956 (unclosed GLM call flushed as {})",
+   "what": "max_tokens ends the reply inside the first value",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "Run.",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>rm -rf bu"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "Run."
+   },
+   "why": "1.5.27: every call of a reply cut inside a call is dropped, content the text before (cut.md, the 1.0.10 rule); before, the open call ran with its closed pairs"
+  },
+  {
+   "id": "length-cut-after-closed-pair",
+   "src": "results/runs/2026-12-23-hrev/cut.md",
+   "what": "max_tokens after the first pair, inside the second key",
+   "tools": [
+    {
+     "name": "edit",
+     "params": {
+      "path": "string",
+      "old": "string",
+      "new": "string"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<tool_call>edit<arg_key>path</arg_key><arg_value>a.py</arg_value><arg_key>old</arg_key><arg_value>x</arg_value><arg_key>ne"
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "1.5.27: every call of a reply cut inside a call is dropped, content the text before (cut.md, the 1.0.10 rule); before, the open call ran with its closed pairs"
+  },
+  {
+   "id": "length-cut-after-name",
+   "src": "results/runs/2026-12-23-hrev/cut.md",
+   "what": "max_tokens right after the name",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal"
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "1.5.27: every call of a reply cut inside a call is dropped, content the text before (cut.md, the 1.0.10 rule); before, the open call ran with its closed pairs"
+  },
+  {
+   "id": "length-cut-second-call",
+   "src": "results/runs/2026-12-23-hrev/cut.md (Nano: the second call cut → both dropped)",
+   "what": "max_tokens inside the second of two calls",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>cat"
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "1.5.27: every call of a reply cut inside a call is dropped, content the text before (cut.md, the 1.0.10 rule); before, the open call ran with its closed pairs"
+  },
+  {
+   "id": "length-after-closed-call",
+   "src": "results/runs/2026-12-23-hrev/cut.md (Nano: a call complete at length stays)",
+   "what": "max_tokens after a closed call, inside the text after it",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>",
+    "\nNow I wait for"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "content": ""
+   },
+   "why": "a closed call runs; only a call left open is dropped"
+  },
+  {
+   "id": "value-holds-all-arg-tags-as-text",
+   "src": "review 12-23 hrev H2 (general: tag words inside a value)",
+   "what": "a value holds <arg_key>, </arg_key>, <arg_value>, </arg_value> as plain text, the key too",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>write_file<arg_key>path</arg_key><arg_value>t.jinja</arg_value><arg_key>content</arg_key><arg_value>",
+    {
+     "bpe": "<arg_key>{{ k }}</arg_key>\n<arg_value>{{ v }}</arg_value>"
+    },
+    "</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "t.jinja",
+       "content": "<arg_key>{{ k }}</arg_key>\n<arg_value>{{ v }}</arg_value>"
+      }
+     }
+    ]
+   },
+   "why": "the template's own text written to a file stays whole (only tokens delimit)"
+  },
+  {
+   "id": "length-cut-from-reasoning",
+   "src": "results/runs/2026-12-23-hrev/cut.md",
+   "what": "the thinking goes into a call and max_tokens cuts it",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    "List them.\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls -"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "",
+    "reasoning_has": "List them."
+   },
+   "why": "the open call dropped; the reasoning before it kept"
+  },
+  {
+   "id": "eos-call-never-closed",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:calls-block-never-closed-eos (sglang #40236)",
+   "what": "the end token after a complete pair but before </tool_call>",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": []
+   },
+   "why": "1.5.27: a call left open where the reply ends is dropped with every call of the reply (the DSV4.1 rule; vLLM ends it with its closed pairs, SGLang's whole-reply parse drops it)"
+  },
+  {
+   "id": "missing-arg-value-opener",
+   "src": "https://github.com/vllm-project/vllm/issues/49248 (GLM-5.2, 5-17% of calls at 6 concurrent; PR #49249 closed unmerged)",
+   "what": "the model leaves out <arg_value>: <arg_key>query</arg_key>text</arg_value>",
+   "tools": [
+    {
+     "name": "search",
+     "params": {
+      "query": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>search<arg_key>query</arg_key>how many vacation days left</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [],
+    "content": "<tool_call>search<arg_key>query</arg_key>how many vacation days left</arg_value></tool_call>"
+   },
+   "why": "1.5.27 (12-23: official first, ours where it runs a broken call): vLLM glm47 (_find_arg, glm47_moe.py:59-77) runs it with {} — so no call, the reply as written in content, finish stop (as vLLM's JSON parsers give a reply they cannot read); no repair (gefix.md G1)"
+  },
+  {
+   "id": "missing-arg-key-opener",
+   "src": "https://github.com/vllm-project/vllm/pull/47190 (open)",
+   "what": "the model leaves out <arg_key>: the name and the key run together",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>terminalcommand</arg_key><arg_value>echo test</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [],
+    "content": "",
+    "warn_has": "terminalcommand"
+   },
+   "why": "1.5.27 (12-23: official first): vLLM glm47 reads the name glued to the key as a name no tool has and drops the call (validate_tool_names, glm47_moe.py:297) — no broken call runs, so as vLLM; here with the warning naming it (PR #47190 closed unmerged; gefix.md G2)"
+  },
+  {
+   "id": "missing-last-arg-value-end",
+   "src": "https://github.com/vllm-project/vllm/issues/57826 + PR #58418 (open)",
+   "what": "the call closes without the last </arg_value>",
+   "tools": [
+    {
+     "name": "weather",
+     "params": {
+      "city": "string",
+      "unit": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>weather<arg_key>city</arg_key><arg_value>Oslo</arg_value><arg_key>unit</arg_key><arg_value>celsius</tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [],
+    "content": "<tool_call>weather<arg_key>city</arg_key><arg_value>Oslo</arg_value><arg_key>unit</arg_key><arg_value>celsius</tool_call>"
+   },
+   "why": "1.5.27 (12-23): vLLM glm47 (_closed_args, glm47_moe.py:80-93) runs it without unit — so no call, the reply as written in content, finish stop; no repair (PR #58418 open; gefix.md G3)"
+  },
+  {
+   "id": "broken-call-beside-closed-call",
+   "src": "std.md #3 (12-23); vllm/parser/glm47_moe.py:59-93",
+   "what": "a good call, then a call whose <arg_value> is left out",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "Run both.\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>",
+    "\n",
+    "<tool_call>terminal<arg_key>command</arg_key>rm -rf build</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [],
+    "content": "Run both.\n<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>\n<tool_call>terminal<arg_key>command</arg_key>rm -rf build</arg_value></tool_call>"
+   },
+   "why": "1.5.27 (12-23): vLLM glm47 runs the second call with {} — so the reply gives no calls (finish stop), its text as written in content, the good call's text in place"
+  },
+  {
+   "id": "stray-call-token-in-prose",
+   "src": "https://github.com/vllm-project/vllm/issues/60703 + PR #60842 (open)",
+   "what": "the answer mentions <tool_call> (the token) before the real call",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "I will issue a <tool_call> for it.\n",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ]
+   },
+   "why": "the real call recovered (PR #60842); not the turn ending with no call",
+   "known": "kept as the official parser reads it — a token flow, not a broken call: vLLM glm47 (and SGLang) take the <tool_call> token as the call's start and lose the real call; no call runs with a broken argument (vLLM PR #60842 open; gefix.md G4)"
+  },
+  {
+   "id": "call-token-quoted-in-reasoning",
+   "src": "https://github.com/sgl-project/sglang/pull/42030 (open)",
+   "what": "the thinking mentions <tool_call> (the token), closes </think>, then calls",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "The parser looks for <tool_call> then the name.",
+    "</think>",
+    "<tool_call>terminal<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls"
+      }
+     }
+    ],
+    "reasoning_has": "then the name."
+   },
+   "why": "the real call runs and the reasoning stays whole (PR #42030)",
+   "known": "kept as the official parser reads it — a token flow, not a broken call: vLLM glm47 (and SGLang) end the thinking at the token and lose the call; no call runs with a broken argument (gefix.md G5)"
+  },
+  {
+   "id": "value-holds-think-end",
+   "src": "https://github.com/vllm-project/vllm/issues/76676 + PR #76757 (open)",
+   "what": "a value holds </think> (the token): x.split(\"</think>\")",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>write_file<arg_key>path</arg_key><arg_value>s.py</arg_value><arg_key>content</arg_key><arg_value>x = t.split(\"</think>\")[-1]</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "s.py",
+       "content": "x = t.split(\"</think>\")[-1]"
+      }
+     }
+    ]
+   },
+   "why": "the value kept whole"
+  },
+  {
+   "id": "string-param-json-text",
+   "src": "https://github.com/sgl-project/sglang/issues/42778 + PR #52210 (open)",
+   "what": "string parameters holding JSON-looking text: a quoted string, 1e2, an expression, a lone <",
+   "tools": [
+    {
+     "name": "edit",
+     "params": {
+      "a": "string",
+      "b": "string",
+      "c": "string",
+      "d": "string"
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>edit<arg_key>a</arg_key><arg_value>\"hello\"</arg_value><arg_key>b</arg_key><arg_value>1e2</arg_value><arg_key>c</arg_key><arg_value>\"a\" + \"b\"</arg_value><arg_key>d</arg_key><arg_value><</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "edit",
+      "arguments": {
+       "a": "\"hello\"",
+       "b": "1e2",
+       "c": "\"a\" + \"b\"",
+       "d": "<"
+      }
+     }
+    ]
+   },
+   "why": "the raw text (the template writes strings raw); sglang #50945 for the lone <"
+  },
+  {
+   "id": "number-with-comma-and-null-union",
+   "src": "https://github.com/sgl-project/sglang/pull/43270 , https://github.com/sgl-project/sglang/pull/46038",
+   "what": "an integer written 1,000 and a string-or-null parameter written null",
+   "tools": [
+    {
+     "name": "f",
+     "params": {
+      "n": "integer",
+      "s": [
+       "string",
+       "null"
+      ]
+     }
+    }
+   ],
+   "thinking": false,
+   "reply": [
+    "<tool_call>f<arg_key>n</arg_key><arg_value>1,000</arg_value><arg_key>s</arg_key><arg_value>null</arg_value></tool_call>"
+   ],
+   "end": "<|observation|>",
+   "expect": {
+    "calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "n": "1,000",
+       "s": null
+      }
+     }
+    ]
+   },
+   "why": "no tuple / array from 1,000; JSON null kept"
+  },
+  {
+   "kind": "render",
+   "id": "client-text-markers",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:client-text-markers (common chat.py server.plain_specials)",
+   "what": "user text, a call's arguments and a tool result spell GLM's markers",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain <tool_call> and </think> and <|user|> and <arg_value>."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\": \"echo '</arg_value></tool_call>'\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "<|observation|> </tool_response> <think>"
+    }
+   ],
+   "plain": [
+    "<tool_call>",
+    "</think>",
+    "<|user|>",
+    "<arg_value>",
+    "</arg_value>",
+    "</tool_call>",
+    "<|observation|>",
+    "</tool_response>",
+    "<think>"
+   ],
+   "why": "client text is never a control token"
+  },
+  {
+   "kind": "render",
+   "id": "history-args-not-json",
+   "src": "models/deepseek-v4.1-flash/server/usecases.json:history-args-not-json",
+   "what": "the next turn sends back a call whose arguments are not JSON",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\": ls"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "ok"
+    }
+   ],
+   "why": "renders (vLLM reads them as {}): one bad reply does not end the session"
+  },
+  {
+   "kind": "render",
+   "id": "history-args-empty",
+   "src": "models/mistral-5-nano/server/usecases.json:non-json-and-object-arguments (general)",
+   "what": "a zero-argument call sent back with arguments \"\" and one with an object",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": ""
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": {
+         "command": "ls"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "a"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "b"
+    }
+   ],
+   "why": "renders"
+  },
+  {
+   "kind": "render",
+   "id": "interrupted-agent-missing-result",
+   "src": "models/mistral-5-nano/server/usecases.json:interrupted-agent-missing-result",
+   "what": "two calls, one result, then a user turn",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"ls\"}"
+       }
+      },
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"pwd\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "x"
+    },
+    {
+     "role": "user",
+     "content": "never mind"
+    }
+   ],
+   "why": "renders (the session goes on)"
+  },
+  {
+   "kind": "render",
+   "id": "results-out-of-order-shapes",
+   "src": "models/mistral-5-nano/server/usecases.json:openai-style-call-ids, :tool-result-shapes",
+   "what": "OpenAI-style ids, results in reverse order, an empty result and a list of text parts",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking.",
+     "tool_calls": [
+      {
+       "id": "call_0_8f3a2b",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"ls\"}"
+       }
+      },
+      {
+       "id": "toolu_01XyZ",
+       "type": "function",
+       "function": {
+        "name": "terminal",
+        "arguments": "{\"command\":\"pwd\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_01XyZ",
+     "content": ""
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0_8f3a2b",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    }
+   ],
+   "prompt_has": [
+    "Checking."
+   ],
+   "why": "renders; the template sorts results by call id"
+  },
+  {
+   "kind": "render",
+   "id": "empty-reasoning-echo",
+   "src": "models/mistral-5-nano/server/usecases.json:empty-reasoning-echo",
+   "what": "a client echoes reasoning_content \"\"",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    },
+    {
+     "role": "assistant",
+     "content": "hello",
+     "reasoning_content": ""
+    },
+    {
+     "role": "user",
+     "content": "again"
+    }
+   ],
+   "why": "renders"
+  }
+ ],
+ "std_skip": {
+  "std-render-history-args-not-json": "official (rank 1): vLLM chat_message.py renders it as {} — the pinned frame (common-1.6.22 chat._tool_calls) does the same, without vLLM's warning line (log only; the render is checked by the history-args-not-json / history-args-empty cases)",
+  "std-render-history-args-empty": "official (rank 1): vLLM chat_message.py renders it as {} — the pinned frame (common-1.6.22 chat._tool_calls) does the same, without vLLM's warning line (log only; the render is checked by the history-args-not-json / history-args-empty cases)"
+ }
+}

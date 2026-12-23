@@ -82,7 +82,9 @@ and its verify records, ~38 MiB.
   thinking decisions, incremental detokenizing, the reasoning / tool-call parser on token ids. The template is the
   checkpoint's file; its markers are `<think>` / `</think>` and `<tool_call>` name `<arg_key>` k `</arg_key>`
   `<arg_value>` v `</arg_value>` `</tool_call>`, parsed as vLLM's glm47 parsers do, the values typed by the tool's
-  schema.
+  schema — with three rules of `chat_model.Parser`: the argument tags count only as tokens, a call left open at the
+  reply's end drops the reply's calls (only the text before them), a call vLLM would run with an argument lost or
+  empty gives the reply as written (no calls).
 - **Media** (`server/media.py`): images and video to the tower's patch bytes and the prompt's placeholders, by the
   rules of smg's `llm-multimodal` (the frontend vLLM runs for this model); video frames decoded on NVDEC at 2 fps.
 - **Model hooks** (`server/model.py`, `serve.model.toml`): what the server needs from the model (limits, memory

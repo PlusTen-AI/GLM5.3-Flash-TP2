@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.27 — 2026-12-23
+- tool calls: the argument tags (`<arg_key>`, `</arg_key>`, `<arg_value>`, `</arg_value>`) count only as the model's own tokens, as `<tool_call>` / `</tool_call>` already did — a value holding them as plain text (a file about GLM's call format, a template, a parser) stays whole instead of ending at the first written `</arg_value>`; streaming and not
+- tool calls cut by `max_tokens` or left open at the end token: the reply gives no calls (its closed calls too) and only the text before them, the finish staying (`length` when cut), as Meta's muse-inference does and as the DeepSeek-V4.1 and Mistral 5 Nano engines — before, the open call ran with its closed pairs (`{}` or a part of the arguments); calls are now given when the reply ends (a stream gets them at the end)
+- malformed tool calls that vLLM's glm47 parser would run with an argument lost or empty (`<arg_value>` left out → `{}`, the last `</arg_value>` left out → that key gone, a stray argument tag between pairs) give no calls: the reply as written is the content, finish `stop` — before, the broken call ran
+- everything else as vLLM's glm47 parser, the official one: a tool name the request did not offer is dropped (now with a warning that names it; the name glued to a key when `<arg_key>` is left out is such a name), a call written inside the thinking is a call; a history call's arguments that are not a JSON object render as `{}` as before
+- `server/usecases.json`: 46 cases, 3 marked as vLLM reads them (a `<tool_call>` token in the answer or the thinking, a call drafted inside the thinking); the common cases (`usecases_std.json`) pass
+
 ## 1.5.26 — 2026-12-18
 - common: the start check waits while a node's memory comes back after the image was sent to the worker (at most 300 s, only while it rises); outputs unchanged
 - image `glm53f-plus:24f6df8e` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
