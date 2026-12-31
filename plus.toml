@@ -19,6 +19,9 @@ folder = "GLM-5.3-Flash-Plus"
 # model files that replace a common file of the same path (each with its reason). None since iface 1: the tests, the
 # chat frame and server_check are common, the model's part is in its hooks (docs/iface.md §2).
 overrides = [
+  "server/control.py",   # pinned common-1.6.22 copy + the image check by layer digests (common 4da925d9; GLM5.3-Flash-TP2 #1): containerd vs overlay2 give one image two IDs
+  "server/app.py",       # pinned common-1.6.22 copy + response_format json_object / json_schema (the later common's rules; GLM5.3-Flash-TP2 #1)
+  "server/grammar.py",   # pinned common-1.6.22 copy + JsonGuide / After for response_format (later common's form; the pinned scheduler's arm shape)
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): the expert library's EXL3 policy and
 # its test binding (no EXL3 weights here)

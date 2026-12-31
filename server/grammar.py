@@ -10,8 +10,18 @@ next-token bitmask with each draw of that sequence (engine spec_mask: ⌈vocab /
 word id >> 5; a draft round: one a verify row along the drafts, Matcher.rows) and feeds it each drawn token; the
 matcher's end (an end token taken) ends the constraint.
 xgrammar is optional: an image without it (every engine but the ones whose Dockerfile installs it) has the feature off
-(make → None and why)."""
+(make → None and why).
+GLM-5.3-Flash (this file overrides the pinned common-1.6.22 grammar.py — its P808 part above is that copy unchanged):
+response_format json_object / json_schema (make_json, JsonGuide — the later common's form, commits 54e7069d / b218fa34):
+the reply's answer under the JSON schema's grammar (xgrammar compile_json_schema, as vLLM's xgrammar backend;
+json_object = {"type": "object"}) — from the first draw (thinking off: the template closed the thinking in the prompt;
+Matcher), or with thinking from the token after </think> (After: vLLM's structured output after the reasoning, its
+reasoning parser's is_reasoning_end; drawn, or put there by the thinking budget / loop guard). The thinking is never
+constrained. The grammar's end is an end token (generation_config eos). After has the shape the pinned scheduler's
+tool_choice auto arm reads (trig, new(); the scheduler cuts a round at trig and feeds the new matcher the tokens after
+it), so the scheduler is common-1.6.22's unchanged. The vocabulary: chat_model.grammar_vocab(chat)."""
 import json
+import threading
 import time
 
 try:
@@ -33,7 +43,7 @@ def make(chat, vocab, eng):
     """→ (Guide or None, the log line's words). vocab: the engine's (init facts) — the logit row's width."""
     if xgr is None:
         return None, f"off · xgrammar is not importable ({WHY})"
-    if not (callable(getattr(chat, "call_grammar", None)) and callable(getattr(chat, "grammar_vocab", None))):
+    if not (callable(getattr(chat, "call_grammar", None)) and _vocab_fn(chat) is not None):
         return None, "off · the model's chat has no call grammar (call_grammar / grammar_vocab)"
     if not hasattr(eng, "spec_mask"):
         return None, "off · the engine binding has no spec_mask"
@@ -42,15 +52,41 @@ def make(chat, vocab, eng):
     return g, f"xgrammar {version()} · vocabulary {int(vocab):,} · {time.time() - t0:.1f} s"
 
 
+def _vocab_fn(chat):
+    """the chat's grammar_vocab: a Chat method (common-1.6.22's P808 form) or chat_model's grammar_vocab(chat)"""
+    f = getattr(chat, "grammar_vocab", None)
+    if callable(f):
+        return f
+    import chat_model
+    g = getattr(chat_model, "grammar_vocab", None)
+    return (lambda: g(chat)) if callable(g) else None
+
+
+def _compiler(chat, vocab):
+    """the model's raw vocabulary (grammar_vocab: each id's bytes, the end ids) → xgrammar's (TokenizerInfo, compiler)"""
+    enc, stop = _vocab_fn(chat)()
+    if len(enc) > vocab:
+        raise ValueError(f"grammar vocabulary of {len(enc)} tokens > the engine's {vocab}")
+    info = xgr.TokenizerInfo(list(enc), vocab_type=xgr.VocabType.RAW, vocab_size=vocab,
+                             stop_token_ids=sorted(int(t) for t in stop))
+    return info, xgr.GrammarCompiler(info, cache_enabled=True)
+
+
+def make_json(chat, vocab, eng, guide=None):
+    """response_format → (JsonGuide or None, the log line's words). guide: P808's Guide (its compiler is shared)."""
+    if xgr is None:
+        return None, f"off · xgrammar is not importable ({WHY})"
+    if _vocab_fn(chat) is None:
+        return None, "off · the model's chat has no grammar_vocab"
+    if not hasattr(eng, "spec_mask"):
+        return None, "off · the engine binding has no spec_mask"
+    return JsonGuide(chat, int(vocab), guide), f"xgrammar {version()} · json_object / json_schema"
+
+
 class Guide:
     def __init__(self, chat, vocab):
-        enc, stop = chat.grammar_vocab()
-        if len(enc) > vocab:
-            raise ValueError(f"grammar vocabulary of {len(enc)} tokens > the engine's {vocab}")
         self.chat, self.vocab = chat, vocab
-        self.info = xgr.TokenizerInfo(list(enc), vocab_type=xgr.VocabType.RAW, vocab_size=vocab,
-                                      stop_token_ids=sorted(int(t) for t in stop))
-        self.comp = xgr.GrammarCompiler(self.info, cache_enabled=True)
+        self.info, self.comp = _compiler(chat, vocab)
 
     def matcher(self, tools, named, one, force):
         """tools: the request's (normalized) tool list; named: the tool's name or None (required); one: a single call
@@ -79,6 +115,44 @@ class Guide:
         a = Arm(cg, self.vocab, int(self.chat.call), int(self.chat.call_end))
         a.new()  # the opening fits (else the model's hook is wrong: refused here, not mid-reply)
         return a
+
+
+class JsonGuide:
+    """response_format's grammars (module docstring): matcher(schema) — the answer from the first draw; arm(schema,
+    think_end) — from the token after the thinking ends. ValueError: the schema does not compile (a 400, as vLLM).
+    The compiler is made at the first such request (no start cost), shared with P808's when that is on."""
+
+    def __init__(self, chat, vocab, guide=None):
+        self.chat, self.vocab = chat, vocab
+        self.comp = guide.comp if guide is not None else None
+        self.lock = threading.Lock()
+
+    def _compile(self, schema):
+        with self.lock:  # (the first request makes the compiler; later ones share it)
+            if self.comp is None:
+                self.comp = _compiler(self.chat, self.vocab)[1]
+        try:
+            return self.comp.compile_json_schema(json.dumps(schema, ensure_ascii=False))
+        except Exception as e:  # noqa: BLE001  (xgrammar's InvalidJSONError / RuntimeError …)
+            raise ValueError(f"response_format: the JSON schema cannot be used for guided decoding: {e}") from e
+
+    def matcher(self, schema):
+        return Matcher(self._compile(schema), self.vocab)
+
+    def arm(self, schema, think_end):
+        return After(self._compile(schema), self.vocab, int(think_end))
+
+
+class After:
+    """response_format with thinking: no constraint until the reply's thinking ends (trig = </think> — drawn, or put
+    there by the server's budget / loop guard; a round's cap stops at it), then new() → a Matcher from the answer's
+    first token (it takes no trigger token: the grammar is the answer's alone; its end is an end token)."""
+
+    def __init__(self, cg, vocab, trig):
+        self.cg, self.vocab, self.trig = cg, vocab, trig
+
+    def new(self):
+        return Matcher(self.cg, self.vocab)
 
 
 class Arm:

@@ -485,7 +485,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pen_add", &pen_add, nogil());
   // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
   lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
-  m.def("reset", [](int s) { g_sq.erase(s), g_first.erase(s), g_e->reset(s); }, nogil());
+  m.def("reset", [](int s) {
+    g_sq.erase(s), g_first.erase(s), g_e->reset(s);
+    if (g_spec) g_spec->gm_set(s, nullptr, 0);  // (response_format: no mask outlives the slot's sequence)
+  }, nogil());
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, long n) { g_e->set_history(s, n); }, nogil());
   m.def("draft_init", &draft_init, py::arg("kind"), py::arg("args"));  // (releases the GIL around the drafter's set-up)
@@ -519,6 +522,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     q.last = tok, q.drafts.clear(), q.conf.clear(), q.qp.clear(), q.src_ok = false;
     g_first.erase(s);  // (its held row produced the replaced token: no first drafts from it)
   }, py::arg("slot"), py::arg("token"));
+  // iface *opt* spec_mask (response_format, the server's grammar.JsonGuide): the slot's next draw only among the ids
+  // whose bit is set (rows of ⌈vocab / 32⌉ little-endian uint32 words; b"" clears) — core/spec gm_set, used by
+  // spec_begin / spec_round (the server serves it only with draft rounds: run() draws without core/spec)
+  m.def("spec_mask", [](int s, const py::bytes& mask) {
+    const std::string v = mask;
+    py::gil_scoped_release nogil;
+    if (!g_spec) draft_make();
+    g_spec->gm_set(s, v.empty() ? nullptr : v.data(), v.size());
+  }, py::arg("slot"), py::arg("mask"));
   m.def("spec_draft", &spec_draft, nogil());
   m.def("spec_copy", [](int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
     if (!g_spec) draft_make();

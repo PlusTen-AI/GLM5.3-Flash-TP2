@@ -34,7 +34,16 @@ compile is a 400 (vLLM's).
 text or [{"type": "text", "text": …}, …]} — its text, tokenized as plain text (parts apart, at most decode.prediction_max
 tokens: cut there), is a copy-draft source of the request (copy_draft.Pred): drafts only, the reply is the reply without
 it. Another shape, empty text or more than PRED_BYTES is no prediction (never an error); with the setting off the field
-is ignored as before. A request with images / video takes it too (the reply's tokens are drawn the same way)."""
+is ignored as before. A request with images / video takes it too (the reply's tokens are drawn the same way).
+GLM-5.3-Flash (this file overrides the pinned common-1.6.22 app.py; the rest is that copy unchanged): `response_format`
+json_object / json_schema (the later common's rules, commits 54e7069d / bef32440 / b218fa34; this engine's
+grammar.py JsonGuide, xgrammar as vLLM's backend) — the answer under the schema's grammar (json_object: any JSON
+object): with thinking from the token after </think> (the thinking free, as vLLM's structured output after the
+reasoning), thinking off from the first token; /v1/completions: the text from its first token. A schema that does not
+compile is a 400 (vLLM's); with tool_choice required / named a 400 (send one); with tools and tool_choice auto the
+schema's grammar takes the reply (TensorFold's rule, as the later common). Served when the image has xgrammar, the
+binding spec_mask and the server runs draft rounds (core/spec applies the masks; run() draws without them) — else the
+field is refused as before."""
 import asyncio
 import functools
 import hmac
@@ -47,7 +56,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 import copy_draft
-import model  # MODEL: the model's hooks (server/model.py; stdlib, no side effects)
+import model
+import qlog  # MODEL: the model's hooks (server/model.py; stdlib, no side effects)
 import names
 import settings
 from chat import Detok, Parser, TemplateError, normalize_messages, normalize_tools, thinking_mode
@@ -213,6 +223,14 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
     """guide: P808's grammar.Guide (None: tool_choice forcing places the call's opening only); vocab: the engine's
     logit width (init facts) — token ids a client sends must be below it (None: inside int32 only)"""
     think_cfg = think_cfg or {}
+    # response_format (GLM override): grammar.JsonGuide — xgrammar, the binding's spec_mask, draft rounds (core/spec)
+    # (the later common's main.py: a line only when served; off, the field stays a 400 as before)
+    jguide = None
+    if vocab is not None and getattr(sched, "block", 0):
+        import grammar
+        jguide, why = grammar.make_json(chat, vocab, sched.eng, guide)
+        if jguide is not None:
+            qlog.ok("grammar", f"response_format · {why}")
     app = FastAPI()
     media_pool = ThreadPoolExecutor(MEDIA_THREADS, thread_name_prefix="media")
     prep = ThreadPoolExecutor(1, thread_name_prefix="prep")  # render + tokenize: first come, first through
@@ -327,6 +345,25 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
                     d[str(q)] = {"logprob": _lpv(x), "rank": k + 1, "decoded_token": S[q]}
                 pls.append(d)
         return echo, pls
+
+    def rformat(b):
+        """response_format → the JSON schema the answer is held to (json_object: any object), or None: none, "text", or
+        not served (no JSON guide; another type) — sampling() then refuses a non-neutral one as before"""
+        v = b.get("response_format")
+        if v is None or jguide is None or v == {"type": "text"}:
+            return None
+        if not isinstance(v, dict):
+            raise BadRequest("response_format must be an object with a type", "response_format")
+        if v.get("type") == "json_object":
+            return {"type": "object"}
+        if v.get("type") == "json_schema":
+            js = v.get("json_schema")
+            sc = js.get("schema") if isinstance(js, dict) else None
+            if not isinstance(sc, (dict, bool)):
+                raise BadRequest("response_format json_schema needs json_schema.schema (a JSON schema)",
+                                 "response_format")
+            return sc
+        return None
 
     def sampling(b, served=()):
         for k, (v, msg) in UNSUPPORTED.items():
@@ -594,6 +631,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             tc, named = tool_choice(b, tl)
             kw = chat.template_kwargs(b)  # chat_template_kwargs + the model's options from other fields (chat_model)
             one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
+            rf = rformat(b)
+            if rf is not None and tl and tc in ("required", "named"):  # (TensorFold grammar.zig 160-166, later common)
+                raise BadRequest("response_format cannot be combined with tool_choice \"required\" or a named "
+                                 "function: send one", "response_format")
             rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)
             thinking = rd.reasoning  # the reply starts inside <think> (not when continuing a raw last assistant turn)
             th.append(time.time())
@@ -628,6 +669,13 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
                 extra["gm_arm"] = await off(guide.arm, tl)
             if tl and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False):
                 extra["stop_tok"] = chat.call_end  # one tool block, then the reply ends
+            if rf is not None:  # response_format: the answer under the schema's grammar (grammar.JsonGuide)
+                extra.pop("gm_arm", None)  # (tools with auto: the schema's grammar in the calls' place)
+                if thinking:  # (vLLM: structured output after the reasoning — from the token after </think>)
+                    extra["gm_arm"] = await off(jguide.arm, rf, chat.think_end)
+                else:
+                    extra["gm"] = await off(jguide.matcher, rf)
+                extra["lp_fields"] = ("response_format",)  # (served: sampling() lets it through)
             r, q = submit(prompt, b, "chat", thinking, budget, **extra)
         except (TemplateError, ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
@@ -770,6 +818,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
                 attrs = {"lp": max(want[0] or 0, want[1] or 0, 1 if want[0] is not None else 0),
                          "lp_gen": want[0] is not None,
                          "lp_fields": tuple(k for k, v in zip(("logprobs", "prompt_logprobs"), want) if v is not None)}
+            rf = rformat(b)
+            if rf is not None:  # response_format (GLM override): the text under the schema's grammar from its first token
+                attrs["gm"] = await off(jguide.matcher, rf)
+                attrs["lp_fields"] = tuple(attrs.get("lp_fields", ())) + ("response_format",)
             r, q = submit(prompt, b, "completion", arr=arr, **attrs)
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))

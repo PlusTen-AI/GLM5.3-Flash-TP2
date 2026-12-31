@@ -162,3 +162,40 @@ class Parser(glm47.Parser):
             self._emit(ev, "content", self.cws + self.after)
         self.cws = self.after = ""
         return ev
+
+
+# ---- response_format (this engine's server/grammar.py override: grammar.JsonGuide) --------------------------------
+def grammar_vocab(chat):
+    """xgrammar's raw vocabulary for GLM's byte-level BPE tokenizer.json — each id's bytes (a piece as GPT-2's
+    bytes_to_unicode maps it back), every added token (<think>, </think>, <|user|>, the end tokens …) bytes no text
+    has (0xff + its id), so the JSON grammar never takes one — and the end ids (generation_config eos: the grammar's
+    end). The common proto/tokens.byte_level_vocab of later common tags, here as the pinned common-1.6.22 has none."""
+    if getattr(chat, "_gvocab", None) is None:
+        import os
+        with open(os.path.join(chat.model_dir, "tokenizer.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        dec = cfg.get("decoder") or {}
+        kinds = {dec.get("type")} | {d.get("type") for d in dec.get("decoders") or ()}
+        if "ByteLevel" not in kinds:
+            raise ValueError(f"tokenizer.json: decoder {sorted(k for k in kinds if k)}, not byte-level BPE")
+        bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + \
+            list(range(ord("®"), ord("ÿ") + 1))
+        cs, n = list(bs), 0
+        for b in range(256):
+            if b not in bs:
+                bs.append(b)
+                cs.append(256 + n)
+                n += 1
+        byte = {chr(u): b for b, u in zip(bs, cs)}
+        added = {t["id"] for t in cfg.get("added_tokens", [])}
+        out = [b""] * (max([*cfg["model"]["vocab"].values(), *added]) + 1)
+        for piece, i in cfg["model"]["vocab"].items():
+            if i not in added:
+                try:
+                    out[i] = bytes(byte[ch] for ch in piece)
+                except KeyError:  # (a piece outside the byte alphabet: its own text)
+                    out[i] = piece.encode()
+        for i in added:
+            out[i] = b"\xff" + str(i).encode()
+        chat._gvocab = out
+    return chat._gvocab, sorted(chat.eos)
